@@ -1,0 +1,103 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { scheduleStatus } from "./schedule.js";
+import { backgroundJobStatus, noteTrayRunEnd, noteTrayRunStart, rotateLog, trayActive, trayFresh, traySummary, withTrayStandDown } from "./tray.js";
+
+const MIN = 60_000;
+const T0 = Date.UTC(2026, 10, 1, 12);
+const metaStore = () => {
+  const meta = new Map<string, string>();
+  return { meta, getMeta: (k: string) => meta.get(k), setMeta: (k: string, v: string) => void meta.set(k, v) };
+};
+
+test("trayFresh: within 2×interval+5 min, not stale, not far future", () => {
+  const s = metaStore();
+  noteTrayRunStart(s, 15, T0);
+  assert.equal(trayFresh(s, T0 + 35 * MIN - 1), true);
+  assert.equal(trayFresh(s, T0 + 35 * MIN + 1), false);
+  assert.equal(trayFresh(s, T0 - 6 * MIN), false); // heartbeat 6 min in the future
+  assert.equal(trayFresh(metaStore(), T0), false);
+});
+
+test("trayActive: a run where everything failed doesn't stand the server down", () => {
+  const s = metaStore();
+  noteTrayRunStart(s, 15, T0);
+  assert.equal(trayActive(s, T0 + MIN), true); // first run in flight
+  noteTrayRunEnd(s, traySummary([{ house: 1, endpoint: "main", status: "error", error: "401" }], undefined, T0 + MIN));
+  assert.equal(trayActive(s, T0 + 2 * MIN), false);
+  noteTrayRunEnd(s, traySummary([{ house: 1, endpoint: "main", status: "unchanged" }], T0, T0 + 3 * MIN));
+  assert.equal(trayActive(s, T0 + 4 * MIN), true);
+});
+
+test("withTrayStandDown skips while the tray is active, logs once per stretch, resumes", async () => {
+  const s = metaStore();
+  const logs: string[] = [];
+  let runs = 0;
+  let now = T0;
+  const run = withTrayStandDown(s, async () => void runs++, (m) => logs.push(m), () => now);
+  await run();
+  assert.equal(runs, 1);
+  noteTrayRunStart(s, 15, now);
+  await run();
+  await run();
+  assert.equal(runs, 1);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /paused/);
+  now += 40 * MIN; // heartbeat stale
+  await run();
+  assert.equal(runs, 2);
+  assert.match(logs[1], /resumed/);
+});
+
+test("traySummary counts duplicate as unchanged and keeps the first error", () => {
+  const r = traySummary(
+    [
+      { house: 1, endpoint: "main", status: "new" },
+      { house: 1, endpoint: "commodities", status: "duplicate" },
+      { house: 2, endpoint: "main", status: "error", error: "a" },
+      { house: 2, endpoint: "commodities", status: "error", error: "b" },
+    ],
+    T0,
+    T0 + 1000,
+  );
+  assert.deepEqual(r, { finishedAt: new Date(T0 + 1000).toISOString(), newest: new Date(T0).toISOString(), new: 1, unchanged: 1, errors: 2, error: "a" });
+});
+
+test("backgroundJobStatus: win32 reports the tray, others the schedule", () => {
+  const s = metaStore();
+  assert.equal(backgroundJobStatus("linux", s, T0).note, scheduleStatus(s, T0).note);
+  const off = backgroundJobStatus("win32", s, T0);
+  assert.equal(off.status, "off");
+  assert.match(String(off.note), /npm run tray/);
+  noteTrayRunStart(s, 15, T0);
+  const on = backgroundJobStatus("win32", s, T0 + MIN);
+  assert.equal(on.status, "on");
+  assert.equal(on.via, "tray app");
+  assert.equal(on.every, "15 min");
+  assert.equal(on.last_error, undefined);
+  s.setMeta("schedule_state", "on");
+  assert.match(String(backgroundJobStatus("win32", s, T0 + MIN).legacy_task), /npm run unschedule/);
+});
+
+test("trayStatus shows the last error only when the last run failed", () => {
+  const s = metaStore();
+  noteTrayRunStart(s, 15, T0);
+  noteTrayRunEnd(s, traySummary([{ house: 1, endpoint: "main", status: "error", error: "401 Unauthorized" }], undefined, T0 + MIN));
+  const st = backgroundJobStatus("win32", s, T0 + 2 * MIN);
+  assert.equal(st.status, "on");
+  assert.equal(st.last_error, "401 Unauthorized");
+  assert.equal(st.last_check, new Date(T0 + MIN).toISOString());
+});
+
+test("rotateLog renames an oversized log and ignores a missing one", () => {
+  const dir = mkdtempSync(join(tmpdir(), "tray-"));
+  const p = join(dir, "collect.log");
+  writeFileSync(p, "01234567890");
+  rotateLog(p, 10);
+  assert.equal(existsSync(`${p}.1`), true);
+  assert.equal(existsSync(p), false);
+  assert.doesNotThrow(() => rotateLog(join(dir, "missing.log"), 10));
+});
