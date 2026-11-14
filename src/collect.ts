@@ -7,6 +7,8 @@ import { loadAuctionConfig } from "./auction/config.js";
 import { collectOnce, startCollector, type CollectResult } from "./auction/collector.js";
 import { resolveHouses } from "./auction/houses.js";
 import { AuctionStore } from "./auction/store.js";
+import { IDLE_DAYS, idleDecision, markUnscheduled, noteScheduledRun } from "./auction/schedule.js";
+import { currentPlatform, removeSchedule, SCHEDULED_FLAG } from "./maintenance.js";
 
 // Load .env from the project root, regardless of cwd.
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -50,9 +52,17 @@ if (process.argv.includes("--watch")) {
   };
   process.on("SIGINT", quit);
   process.on("SIGTERM", quit);
+} else if (process.argv.includes(SCHEDULED_FLAG) && idleDecision(store).idle) {
+  // Started by `npm run schedule`, but no auction tool has been used for IDLE_DAYS: switch the schedule off.
+  console.error(`[wow-forever-mcp] no auction tool used in ${IDLE_DAYS} days; removing the scheduled job (npm run schedule turns it back on)`);
+  markUnscheduled(store, "idle");
+  store.close();
+  // Last step: on some systems removing the job also stops this run.
+  process.exit(removeSchedule(currentPlatform(), false));
 } else {
   let code = 0;
   try {
+    if (process.argv.includes(SCHEDULED_FLAG)) noteScheduledRun(store);
     const results = await run();
     if (results.length > 0 && results.every((r) => r.status === "error")) code = 1;
   } catch (e) {

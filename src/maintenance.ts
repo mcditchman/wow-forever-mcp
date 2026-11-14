@@ -5,6 +5,8 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadAuctionConfig } from "./auction/config.js";
+import { IDLE_DAYS, markScheduled, markUnscheduled } from "./auction/schedule.js";
+import { AuctionStore } from "./auction/store.js";
 
 export type Platform = "win32" | "darwin" | "linux";
 export interface ScheduleCommand {
@@ -26,6 +28,12 @@ const TASK = "wow-forever-collect";
 const LABEL = "com.wow-forever-mcp.collect";
 const TAG = `# ${TASK}`;
 const NODE_FLAG = "--disable-warning=ExperimentalWarning";
+/** Tells collect.js it was started by the schedule, so it may switch the schedule off when unused. */
+export const SCHEDULED_FLAG = "--scheduled";
+
+export const scheduleDescription = (minutes: number, projectDir: string) =>
+  `WoW Forever MCP: collects auction house prices every ${minutes} min. It switches itself off after ${IDLE_DAYS} days ` +
+  `without an auction tool being used. To remove it now, run npm run unschedule in ${projectDir}`;
 
 const plistPath = (home: string) => `${home}/Library/LaunchAgents/${LABEL}.plist`;
 const xml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -39,12 +47,19 @@ export function scheduleCommands(
   minutes: number,
 ): ScheduleCommand[] {
   if (platform === "win32") {
-    const tr = `"${nodePath}" ${NODE_FLAG} "${collectJs}"`;
-    return [{ cmd: "schtasks", args: ["/Create", "/F", "/SC", "MINUTE", "/MO", String(minutes), "/TN", TASK, "/TR", tr] }];
+    const tr = `"${nodePath}" ${NODE_FLAG} "${collectJs}" ${SCHEDULED_FLAG}`;
+    // schtasks can't set a description, so a second step adds one (shown in Task Scheduler); its failure is harmless.
+    const desc = scheduleDescription(minutes, projectDir).replace(/'/g, "''");
+    const ps = `$t = Get-ScheduledTask -TaskName '${TASK}'; $t.Description = '${desc}'; $t | Set-ScheduledTask | Out-Null`;
+    return [
+      { cmd: "schtasks", args: ["/Create", "/F", "/SC", "MINUTE", "/MO", String(minutes), "/TN", TASK, "/TR", tr] },
+      { cmd: "powershell", args: ["-NoProfile", "-NonInteractive", "-Command", ps], ignoreFailure: true },
+    ];
   }
   if (platform === "darwin") {
     const content = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- ${xml(scheduleDescription(minutes, projectDir))} -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
@@ -54,6 +69,7 @@ export function scheduleCommands(
     <string>${xml(nodePath)}</string>
     <string>${NODE_FLAG}</string>
     <string>${xml(collectJs)}</string>
+    <string>${SCHEDULED_FLAG}</string>
   </array>
   <key>WorkingDirectory</key>
   <string>${xml(projectDir)}</string>
@@ -73,7 +89,7 @@ export function scheduleCommands(
       { cmd: "launchctl", args: ["load", "-w", path], file: { path, content } },
     ];
   }
-  const cronLine = `*/${minutes} * * * * cd "${projectDir}" && "${nodePath}" ${NODE_FLAG} "${collectJs}" ${TAG}`;
+  const cronLine = `*/${minutes} * * * * cd "${projectDir}" && "${nodePath}" ${NODE_FLAG} "${collectJs}" ${SCHEDULED_FLAG} ${TAG}: auction price collector, switches itself off after ${IDLE_DAYS} days unused (npm run unschedule)`;
   return [{ cmd: "crontab", args: ["-"], cronLine }];
 }
 
@@ -163,6 +179,20 @@ export function planReset(dbPath: string, cacheDir: string, all: boolean): Reset
 
 // ---- CLI ----
 
+export const currentPlatform = (): Platform =>
+  process.platform === "win32" || process.platform === "darwin" ? process.platform : "linux";
+
+/** Opens the auction DB for a short bookkeeping write (creating it only if `create`). */
+export function withStore(dbPath: string, create: boolean, fn: (s: AuctionStore) => void): void {
+  if (!create && !existsSync(dbPath)) return;
+  const s = new AuctionStore(dbPath);
+  try {
+    fn(s);
+  } finally {
+    s.close();
+  }
+}
+
 const show = (c: ScheduleCommand) => `${c.cmd} ${c.args.map((a) => (/[\s"]/.test(a) ? JSON.stringify(a) : a)).join(" ")}`;
 
 function run(cmd: string, args: string[], input?: string) {
@@ -187,13 +217,16 @@ function readCrontab(): string | null {
   return null;
 }
 
-function doSchedule(platform: Platform, root: string, minutes: number, dry: boolean): number {
+function doSchedule(platform: Platform, root: string, minutes: number, dbPath: string, dry: boolean): number {
   if (platform === "linux" && (minutes < 1 || minutes > 59)) {
     console.error(`AH_POLL_MINUTES=${minutes} cannot be expressed as a cron "*/N" minute field (needs 1-59); refusing to schedule`);
     return 1;
   }
   const collectJs = join(root, "dist", "collect.js");
   const cmds = scheduleCommands(platform, process.execPath, collectJs, root, homedir(), minutes);
+  // Recorded first: the idle countdown starts now, and get_auction_houses reports the job as on.
+  if (dry) console.log(`[dry-run] would record the schedule in ${dbPath}`);
+  else withStore(dbPath, true, (s) => markScheduled(s, minutes));
   let code = 0;
   for (const c of cmds) {
     if (c.cronLine) {
@@ -219,11 +252,15 @@ function doSchedule(platform: Platform, root: string, minutes: number, dry: bool
     if (dry) console.log(`[dry-run] would run: ${show(c)}${c.ignoreFailure ? " (a failure is ignored)" : ""}`);
     else if (!succeeded(run(c.cmd, c.args)) && !c.ignoreFailure) code = 1;
   }
-  if (!dry && code === 0) console.log(`Scheduled: collecting every ${minutes} min via ${collectJs}`);
+  if (!dry && code === 0) {
+    console.log(`Scheduled: collecting every ${minutes} min via ${collectJs}`);
+    console.log(`It switches itself off after ${IDLE_DAYS} days without an auction tool being used. npm run unschedule removes it now.`);
+  }
   return code;
 }
 
-function doUnschedule(platform: Platform, dry: boolean): number {
+/** Removes the OS job. Used by `npm run unschedule` and by collect.js when the job has gone unused. */
+export function removeSchedule(platform: Platform, dry: boolean): number {
   for (const c of unscheduleCommands(platform, homedir())) {
     if (dry) {
       if (c.cronRemove) console.log(`[dry-run] would run: ${show(c)} with the "${TAG}" line removed from the current crontab`);
@@ -249,6 +286,18 @@ function doUnschedule(platform: Platform, dry: boolean): number {
   }
   if (!dry) console.log("Unscheduled.");
   return 0;
+}
+
+function doUnschedule(platform: Platform, dbPath: string, dry: boolean): number {
+  const code = removeSchedule(platform, dry);
+  if (code === 0 && !dry) {
+    try {
+      withStore(dbPath, false, (s) => markUnscheduled(s, "manual"));
+    } catch (e) {
+      console.error(`(could not record the change in ${dbPath}: ${e instanceof Error ? e.message : String(e)})`);
+    }
+  }
+  return code;
 }
 
 function sizeOf(p: string): string {
@@ -277,7 +326,7 @@ function main(): number {
   const [cmd, ...rest] = process.argv.slice(2);
   const dry = rest.includes("--dry-run");
   const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-  const platform = process.platform === "win32" || process.platform === "darwin" ? process.platform : "linux";
+  const platform = currentPlatform();
   const config = () => {
     const envPath = resolve(root, ".env");
     if (existsSync(envPath)) process.loadEnvFile(envPath);
@@ -286,9 +335,9 @@ function main(): number {
   try {
     switch (cmd) {
       case "schedule":
-        return doSchedule(platform, root, config().pollMinutes, dry);
+        return doSchedule(platform, root, config().pollMinutes, config().dbPath, dry);
       case "unschedule":
-        return doUnschedule(platform, dry);
+        return doUnschedule(platform, config().dbPath, dry);
       case "reset-data":
         return doReset(config().dbPath, join(root, ".cache"), rest.includes("--all"), dry);
       default:

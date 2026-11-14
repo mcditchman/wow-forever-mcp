@@ -4,7 +4,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AuctionStore } from "./store.js";
-import { characterArg, findAuctionDeals, getItemPrices, getPriceHistory, type AuctionDeps } from "./tools.js";
+import { characterArg, findAuctionDeals, getItemPrices, getPriceHistory, registerAuctionTools, type AuctionDeps } from "./tools.js";
 import { ItemNames } from "./items.js";
 
 const INDEX = { auctions: [{ id: 113, name: "Horde Auction House" }, { id: 110, name: "Alliance Auction House" }] };
@@ -177,4 +177,18 @@ test("find_auction_deals skips short history and says so, then finds a deal with
   const empty: any = await findAuctionDeals(setup().deps, { house: 113 });
   assert.equal(empty.status, "no data yet");
   assert.equal(empty.isError, undefined);
+});
+
+test("every registered auction tool records its use; get_auction_houses reports the background job", async () => {
+  const { deps, store } = setup();
+  const handlers = new Map<string, (a: any) => Promise<unknown>>();
+  registerAuctionTools(((name: string, _d: string, _s: unknown, run: (a: any) => Promise<unknown>) => void handlers.set(name, run)) as any, deps);
+  for (const name of ["get_item_prices", "get_price_history", "find_auction_deals", "get_auction_houses", "plan_profession_leveling", "find_crafting_profit"]) {
+    assert.ok(handlers.has(name), name);
+  }
+  assert.equal(store.getMeta("last_tool_use"), undefined);
+  const r: any = await handlers.get("get_auction_houses")!({});
+  assert.ok(Number(store.getMeta("last_tool_use")) > Date.now() - 60_000);
+  assert.equal(r.background_job.status, "off");
+  assert.match(r.background_job.note, /^Not scheduled/);
 });

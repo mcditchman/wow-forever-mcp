@@ -25,16 +25,28 @@ test("crontabWithout removes only the tagged line", () => {
   assert.equal(crontabWithout(""), "");
 });
 
-test("scheduleCommands win32 builds schtasks args", () => {
-  const [c] = scheduleCommands("win32", "C:\\Program Files\\nodejs\\node.exe", "C:\\My Games\\wow\\dist\\collect.js", "C:\\My Games\\wow", "C:\\Users\\u", 15);
+test("scheduleCommands win32 builds schtasks args, then adds a description (ignoring failure)", () => {
+  const [c, d] = scheduleCommands("win32", "C:\\Program Files\\nodejs\\node.exe", "C:\\My Games\\wow\\dist\\collect.js", "C:\\My Games\\wow", "C:\\Users\\u", 15);
   assert.equal(c.cmd, "schtasks");
   const i = c.args.indexOf("/TN");
   assert.equal(c.args[i + 1], "wow-forever-collect");
   assert.equal(c.args[c.args.indexOf("/MO") + 1], "15");
   assert.equal(
     c.args[c.args.indexOf("/TR") + 1],
-    '"C:\\Program Files\\nodejs\\node.exe" --disable-warning=ExperimentalWarning "C:\\My Games\\wow\\dist\\collect.js"',
+    '"C:\\Program Files\\nodejs\\node.exe" --disable-warning=ExperimentalWarning "C:\\My Games\\wow\\dist\\collect.js" --scheduled',
   );
+  assert.equal(d.cmd, "powershell");
+  assert.equal(d.ignoreFailure, true);
+  const ps = d.args[d.args.length - 1];
+  assert.ok(ps.includes("Get-ScheduledTask -TaskName 'wow-forever-collect'"));
+  assert.ok(ps.includes("switches itself off after 14 days"));
+  assert.ok(ps.includes("npm run unschedule in C:\\My Games\\wow'"));
+  assert.ok(!ps.includes('"'), "no double quotes inside the PowerShell command");
+});
+
+test("the Windows task description escapes single quotes for PowerShell", () => {
+  const [, d] = scheduleCommands("win32", "n", "c", "C:\\Bob's Games", "h", 15);
+  assert.ok(d.args[d.args.length - 1].includes("C:\\Bob''s Games'"));
 });
 
 test("scheduleCommands darwin unloads any old job (ignoring failure), then writes a plist and loads it", () => {
@@ -53,6 +65,8 @@ test("scheduleCommands darwin unloads any old job (ignoring failure), then write
   assert.ok(f.content.includes("<string>/proj</string>"));
   assert.ok(f.content.includes("<string>--disable-warning=ExperimentalWarning</string>"));
   assert.ok(f.content.includes("/proj/.cache/collect.log"));
+  assert.ok(f.content.includes("<string>--scheduled</string>"));
+  assert.match(f.content, /<!-- WoW Forever MCP: .*switches itself off after 14 days/);
   assert.ok(cmds.some((c) => c.cmd === "launchctl" && c.args.includes("load") && c.args.includes("-w")));
 });
 
@@ -60,7 +74,9 @@ test("scheduleCommands linux writes a tagged crontab line", () => {
   const [c] = scheduleCommands("linux", "/usr/bin/node", "/p/dist/collect.js", "/p", "/home/u", 10);
   assert.equal(c.cmd, "crontab");
   assert.ok(c.cronLine!.startsWith('*/10 * * * * cd "/p" && "/usr/bin/node"'));
-  assert.ok(c.cronLine!.endsWith(TAG));
+  assert.ok(c.cronLine!.includes(`"/p/dist/collect.js" --scheduled ${TAG}`));
+  assert.match(c.cronLine!, /switches itself off after 14 days unused/);
+  assert.ok(!c.cronLine!.includes("%"), "cron treats % specially");
 });
 
 test("unscheduleCommands per platform", () => {

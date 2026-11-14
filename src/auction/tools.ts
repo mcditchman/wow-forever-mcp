@@ -10,6 +10,7 @@ import { registerCraftTools } from "./craftTools.js";
 import type { ItemNames } from "./items.js";
 import type { RecipeBook } from "./recipes.js";
 import type { AuctionStore } from "./store.js";
+import { noteToolUse, scheduleStatus } from "./schedule.js";
 
 export interface AuctionDeps {
   api: BlizzardClient;
@@ -279,8 +280,14 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
   return out;
 }
 
-export function registerAuctionTools(tool: ToolFn, deps: AuctionDeps): void {
+export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void {
   const { api, store, cfg, defaultCharacter } = deps;
+  // Every auction tool call counts as use; the scheduled job switches itself off after IDLE_DAYS without one.
+  const tool = (<S extends z.ZodRawShape>(name: string, description: string, shape: S, run: (a: z.infer<z.ZodObject<S>>) => Promise<unknown>) =>
+    untracked(name, description, shape, async (a) => {
+      noteToolUse(store);
+      return run(a);
+    })) as ToolFn;
   const houseShape = {
     house: z
       .union([z.string(), z.number()])
@@ -330,7 +337,7 @@ export function registerAuctionTools(tool: ToolFn, deps: AuctionDeps): void {
 
   tool(
     "get_auction_houses",
-    "List every auction house (id, name, faction, set, latest listing count, whether it is being collected, last snapshot time, days of history), why the collected houses were chosen, the price-history DB size, and how the collector runs.",
+    "List every auction house (id, name, faction, set, latest listing count, whether it is being collected, last snapshot time, days of history), why the collected houses were chosen, the price-history DB size, how the collector runs, and whether a scheduled background job is collecting (last run, and the date it switches itself off after 14 days without an auction tool being used).",
     {},
     async () => {
       const resolved = await resolveHouses(api, store, cfg, defaultCharacter);
@@ -364,8 +371,9 @@ export function registerAuctionTools(tool: ToolFn, deps: AuctionDeps): void {
         default_character_faction: characterFactionName ?? null,
         db_size_mb: Math.round((store.sizeBytes() / 1_048_576) * 10) / 10,
         collector: cfg.collect
-          ? `collects every ${cfg.pollMinutes} min, only while this server runs; see README for always-on collection`
-          : "disabled (AH_COLLECT=off); run the collect CLI to gather data",
+          ? `collects every ${cfg.pollMinutes} min while this server runs`
+          : "disabled in this server (AH_COLLECT=off)",
+        background_job: scheduleStatus(store, now),
       };
     },
   );
