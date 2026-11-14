@@ -1,0 +1,198 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AuctionStore } from "./store.js";
+import type { AuctionDeps } from "./tools.js";
+import type { ProfessionState, Recipe } from "./recipes.js";
+import { findCraftingProfit, planProfessionLeveling, resetProfessionGuard } from "./craftTools.js";
+
+const INDEX = { auctions: [{ id: 113, name: "Horde Auction House" }] };
+const LEVELS = { yellow: 50, green: 60, gray: 70 };
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const recipe = (over: Partial<Recipe> = {}): Recipe => ({
+  recipeId: 1,
+  name: "Copper Rod",
+  craftedItemId: 900,
+  craftedQty: 1,
+  reagents: [{ itemId: 500, name: "Copper Bar", quantity: 1 }],
+  skill: LEVELS,
+  ...over,
+});
+const state = (recipes: Recipe[], skill = 10, maxSkill = 75): ProfessionState => ({
+  professionId: 164,
+  name: "Blacksmithing",
+  skill,
+  maxSkill,
+  recipes,
+  missingSkill: [],
+});
+
+function setup(book: any, guardMs = 1000, vendor: Record<number, number> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "craft-"));
+  const store = new AuctionStore(join(dir, "a.db"));
+  const api = { defaultRegion: "us", get: async (p: string) => (p.includes("auctions/index") ? INDEX : {}) } as any;
+  const cfg = { dbPath: "", houses: [113], hourlyDays: 14, dailyDays: 0, pollMinutes: 30, collect: false } as any;
+  const items = {
+    names: async (ids: number[]) => new Map(ids.map((i) => [i, `Item ${i}`])),
+    name: async (i: number) => `Item ${i}`,
+    vendorPrice: async (i: number) => vendor[i],
+  } as any;
+  const deps = { api, store, cfg, cacheDir: dir, items, recipes: book, guardMs, defaultCharacter: { name: "Test", surname: "Char" } } as unknown as AuctionDeps;
+  return { store, deps };
+}
+
+const item = (id: number, low: number) => ({ itemKey: String(id), itemId: id, low, median: low, quantity: 10, listings: 2 });
+function snap(store: AuctionStore, lows: Record<number, number>, ladders: Record<number, { price: number; quantity: number }[]> = {}) {
+  store.saveSnapshot(113, "main", Date.now() - 60_000, {
+    items: Object.entries(lows).map(([id, low]) => item(Number(id), low)),
+    ladders: new Map(Object.entries(ladders)),
+  });
+}
+
+test("guard returns loading when the lookup outlasts it, and the next call reuses the result", async () => {
+  resetProfessionGuard();
+  let calls = 0;
+  const book = {
+    profession: async (_c: any, _p: string, onProgress: (d: number, t: number) => void) => {
+      calls++;
+      onProgress(3, 10);
+      await sleep(80);
+      return state([recipe()]);
+    },
+    recipesOnly: async () => undefined,
+  };
+  const { deps, store } = setup(book, 20);
+  snap(store, { 500: 100 }, { 500: [{ price: 100, quantity: 50 }] });
+  const first: any = await planProfessionLeveling(deps, { profession: "Blacksmithing", name: "Load", surname: "Test", house: 113 });
+  assert.equal(first.status, "loading");
+  assert.equal(first.fetched, 3);
+  assert.equal(first.total, 10);
+  assert.match(first.message, /Ask again in about 35 seconds/);
+  await sleep(100);
+  const second: any = await planProfessionLeveling(deps, { profession: "Blacksmithing", name: "Load", surname: "Test", house: 113 });
+  assert.ok(second.steps.length > 0);
+  assert.equal(calls, 1);
+});
+
+test("a rejected lookup returns its message and is not cached", async () => {
+  resetProfessionGuard();
+  let calls = 0;
+  const book = {
+    profession: async () => {
+      calls++;
+      throw new Error("Test Char doesn't know Alchemy. Known: Mining");
+    },
+    recipesOnly: async () => undefined,
+  };
+  const { deps, store } = setup(book);
+  snap(store, { 500: 100 });
+  const a: any = await planProfessionLeveling(deps, { profession: "Alchemy", house: 113 });
+  assert.match(a.error, /doesn't know Alchemy/);
+  const b: any = await findCraftingProfit(deps, { profession: "Alchemy", house: 113 });
+  assert.match(b.error, /doesn't know Alchemy/);
+  assert.equal(calls, 2);
+});
+
+test("plan_profession_leveling prices the route from the ladder", async () => {
+  resetProfessionGuard();
+  const book = { profession: async () => state([recipe()], 10, 75), recipesOnly: async () => undefined };
+  const { deps, store } = setup(book);
+  snap(store, { 500: 100, 900: 1000 }, { 500: [{ price: 100, quantity: 100 }] });
+  const r: any = await planProfessionLeveling(deps, { profession: "Blacksmithing", target: 12, house: 113 });
+  assert.equal(r.skill, "10/75");
+  assert.equal(r.steps.length, 1);
+  assert.equal(r.steps[0].range, "10→12");
+  assert.equal(r.steps[0].crafts, 2);
+  assert.equal(r.steps[0].cost, "0g 2s 0c");
+  assert.equal(r.total, "0g 2s 0c");
+  assert.equal(r.shopping[0].item, "Item 500");
+  assert.equal(r.shopping[0].quantity, 2);
+  assert.equal(r.resale_fyi[0].total, "0g 20s 0c");
+  assert.equal(r.top_choices_now[0].cost_per_point, "0g 1s 0c");
+});
+
+test("plan_profession_leveling with no house data says so", async () => {
+  resetProfessionGuard();
+  const { deps } = setup({ profession: async () => state([]), recipesOnly: async () => undefined });
+  const r: any = await planProfessionLeveling(deps, { profession: "Blacksmithing", house: 113 });
+  assert.equal(r.status, "no data yet");
+});
+
+test("find_crafting_profit: 1000 product, 500 reagents, 5% cut gives 450", async () => {
+  resetProfessionGuard();
+  const book = { profession: async () => state([recipe()]), recipesOnly: async () => undefined };
+  const { deps, store } = setup(book);
+  snap(store, { 500: 500, 900: 1000 });
+  const r: any = await findCraftingProfit(deps, { profession: "Blacksmithing", house: 113 });
+  assert.equal(r.recipes[0].recipe, "Copper Rod");
+  assert.equal(r.recipes[0].material_cost, "0g 5s 0c");
+  assert.equal(r.recipes[0].profit, "0g 4s 50c");
+  assert.equal(r.recipes[0].profit_copper, 450);
+});
+
+test("find_crafting_profit lists an unpriced reagent as profit null, last", async () => {
+  resetProfessionGuard();
+  const rare = recipe({ recipeId: 2, name: "Rare Thing", craftedItemId: 901, reagents: [{ itemId: 777, name: "Mystery Dust", quantity: 1 }] });
+  const book = { profession: async () => state([rare, recipe()]), recipesOnly: async () => undefined };
+  const { deps, store } = setup(book);
+  snap(store, { 500: 500, 900: 1000, 901: 5000 });
+  const r: any = await findCraftingProfit(deps, { profession: "Blacksmithing", house: 113 });
+  assert.equal(r.recipes.length, 2);
+  assert.equal(r.recipes[1].recipe, "Rare Thing");
+  assert.equal(r.recipes[1].profit, null);
+  assert.deepEqual(r.recipes[1].unpriced, ["Mystery Dust"]);
+});
+
+test("both craft tools name the character, and reject a name without a surname", async () => {
+  resetProfessionGuard();
+  const book = { profession: async () => state([recipe()]), recipesOnly: async () => undefined };
+  const { deps, store } = setup(book);
+  snap(store, { 500: 500, 900: 1000 }, { 500: [{ price: 500, quantity: 10 }] });
+  const plan: any = await planProfessionLeveling(deps, { profession: "Blacksmithing", target: 11, house: 113 });
+  assert.equal(plan.character, "Test Char");
+  const profit: any = await findCraftingProfit(deps, { profession: "Blacksmithing", house: 113, name: "Other", surname: "Person" });
+  assert.equal(profit.character, "Other Person");
+  for (const f of [planProfessionLeveling, findCraftingProfit]) {
+    const r: any = await f(deps, { profession: "Blacksmithing", house: 113, name: "Other" });
+    assert.match(r.error, /Provide both name and surname/);
+  }
+});
+
+test("find_crafting_profit treats items missing from the newest snapshot as not listed", async () => {
+  resetProfessionGuard();
+  const book = { profession: async () => state([recipe()]), recipesOnly: async () => undefined };
+  const { deps, store } = setup(book);
+  const t = Math.floor((Date.now() - 2 * 3_600_000) / 1000) * 1000;
+  store.saveSnapshot(113, "main", t, { items: [item(500, 500), item(900, 1000)], ladders: new Map() });
+  store.saveSnapshot(113, "main", t + 3_600_000, { items: [item(500, 400)], ladders: new Map() }); // product 900 gone
+  const r: any = await findCraftingProfit(deps, { profession: "Blacksmithing", house: 113 });
+  assert.equal(r.recipes[0].product_low, null);
+  assert.equal(r.recipes[0].profit, null);
+  assert.equal(r.recipes[0].note, "product not listed on the AH");
+  assert.equal(r.recipes[0].material_cost, "0g 4s 0c");
+});
+
+test("resale_fyi counts crafted quantity", async () => {
+  resetProfessionGuard();
+  const book = { profession: async () => state([recipe({ craftedQty: 5 })], 10, 75), recipesOnly: async () => undefined };
+  const { deps, store } = setup(book);
+  snap(store, { 500: 100, 900: 1000 }, { 500: [{ price: 100, quantity: 100 }] });
+  const r: any = await planProfessionLeveling(deps, { profession: "Blacksmithing", target: 12, house: 113 });
+  assert.equal(r.resale_fyi[0].crafts, 2);
+  assert.equal(r.resale_fyi[0].items_made, 10);
+  assert.equal(r.resale_fyi[0].total, "1g 0s 0c");
+});
+
+test("find_crafting_profit estimates an off-AH reagent from its vendor price", async () => {
+  resetProfessionGuard();
+  const r1 = recipe({ reagents: [{ itemId: 777, name: "Flux", quantity: 2 }] });
+  const book = { profession: async () => state([r1]), recipesOnly: async () => undefined };
+  const { deps, store } = setup(book, 1000, { 777: 50 });
+  snap(store, { 900: 1000 });
+  const r: any = await findCraftingProfit(deps, { profession: "Blacksmithing", house: 113 });
+  assert.equal(r.recipes[0].profit_copper, 850);
+  assert.deepEqual(r.recipes[0].vendor_estimated, ["Flux"]);
+});

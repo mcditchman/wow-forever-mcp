@@ -1,0 +1,58 @@
+import { join, resolve } from "node:path";
+
+export interface AuctionConfig {
+  dbPath: string;
+  houses: "auto" | "all" | number[];
+  hourlyDays: number;
+  dailyDays: number;
+  pollMinutes: number;
+  collect: boolean;
+}
+
+/** Auction house cut taken from the sale price. */
+export const AH_CUT = 0.05;
+
+/** A day's worth of minutes; a longer poll interval is almost certainly a typo. */
+export const MAX_POLL_MINUTES = 1440;
+
+function intVar(env: NodeJS.ProcessEnv, name: string, def: number, min: number, max = Number.MAX_SAFE_INTEGER): number {
+  const raw = env[name]?.trim();
+  if (!raw) return def;
+  const n = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n) || n < min || n > max) {
+    const range = max === Number.MAX_SAFE_INTEGER ? `>= ${min}` : `from ${min} to ${max}`;
+    throw new Error(`${name} must be an integer ${range}, got "${raw}"`);
+  }
+  return n;
+}
+
+function parseHouses(raw: string | undefined): AuctionConfig["houses"] {
+  const v = raw?.trim().toLowerCase();
+  if (!v || v === "auto") return "auto";
+  if (v === "all") return "all";
+  const parts = v.split(",").map((s) => s.trim());
+  if (!parts.every((p) => /^\d+$/.test(p) && Number.isSafeInteger(Number(p)))) {
+    throw new Error(`AH_HOUSES must be "auto", "all", or a comma-separated list of ids, got "${raw}"`);
+  }
+  return parts.map(Number);
+}
+
+function parseCollect(raw: string | undefined): boolean {
+  const v = raw?.trim().toLowerCase();
+  if (!v || v === "on") return true;
+  if (v === "off") return false;
+  throw new Error(`AH_COLLECT must be "on" or "off", got "${raw}"`);
+}
+
+export function loadAuctionConfig(env: NodeJS.ProcessEnv, projectRoot: string): AuctionConfig {
+  const dbPath = env.AH_DB_PATH?.trim();
+  return {
+    // Relative to the project folder, not to whatever cwd the MCP host starts us in.
+    dbPath: dbPath ? resolve(projectRoot, dbPath) : join(projectRoot, ".cache", "auction.db"),
+    houses: parseHouses(env.AH_HOUSES),
+    hourlyDays: intVar(env, "AH_HOURLY_DAYS", 14, 0),
+    dailyDays: intVar(env, "AH_DAILY_DAYS", 0, 0),
+    pollMinutes: intVar(env, "AH_POLL_MINUTES", 15, 1, MAX_POLL_MINUTES),
+    collect: parseCollect(env.AH_COLLECT),
+  };
+}

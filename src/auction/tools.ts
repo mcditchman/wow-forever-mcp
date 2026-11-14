@@ -1,0 +1,374 @@
+import { z } from "zod";
+import type { BlizzardClient } from "../blizzard.js";
+import type { FanDb } from "../fandb.js";
+import * as fmt from "../format.js";
+import type { ToolFn } from "../toolkit.js";
+import type { AuctionConfig } from "./config.js";
+import { characterFaction, houseArg, resolveHouses } from "./houses.js";
+import { findDeals } from "./deals.js";
+import { registerCraftTools } from "./craftTools.js";
+import type { ItemNames } from "./items.js";
+import type { RecipeBook } from "./recipes.js";
+import type { AuctionStore } from "./store.js";
+
+export interface AuctionDeps {
+  api: BlizzardClient;
+  store: AuctionStore;
+  cfg: AuctionConfig;
+  fanDb: FanDb;
+  cacheDir: string;
+  items: ItemNames;
+  recipes: RecipeBook;
+  /** Test hook: how long a recipe lookup may take before the tools answer "loading" (default 45 s). */
+  guardMs?: number;
+  defaultCharacter?: { name: string; surname: string };
+}
+
+const DAY = 86_400_000;
+
+export interface HouseArgs {
+  house?: string | number;
+  name?: string;
+  surname?: string;
+}
+
+export type Who = { name: string; surname: string };
+
+/**
+ * The character a tool call is about: both name and surname, or neither (the default character).
+ * Exactly one of them is an error rather than a silent fallback to the default character.
+ */
+export function characterArg(args: HouseArgs, defaultCharacter?: Who): { who?: Who } | { error: string } {
+  const name = args.name?.trim();
+  const surname = args.surname?.trim();
+  if (name && surname) return { who: { name, surname } };
+  if (name || surname) {
+    return { error: `Provide both name and surname (WoW Forever characters are "Name Surname"), or neither to use the default character; got only ${name ? `name "${name}"` : `surname "${surname}"`}.` };
+  }
+  return { who: defaultCharacter };
+}
+
+/** Shared house resolution for every auction tool. */
+export async function pickHouse(
+  deps: AuctionDeps,
+  args: HouseArgs,
+): Promise<{ id: number; name: string; faction: string } | { error: string }> {
+  const { api, store, cfg, defaultCharacter } = deps;
+  const character = characterArg(args, defaultCharacter);
+  if ("error" in character) return character;
+  const resolved = await resolveHouses(api, store, cfg, defaultCharacter);
+  const who = character.who;
+  let faction: "alliance" | "horde" | undefined;
+  if (who) {
+    try {
+      faction = await characterFaction(api, who);
+    } catch {
+      faction = undefined;
+    }
+  }
+  const id = houseArg(args.house, resolved, faction);
+  const info = resolved.all.find((h) => h.id === id);
+  const name = info?.name ?? `house ${id}`;
+  if (!resolved.ids.includes(id)) {
+    return { error: `House ${id} (${name}) is not being collected. Set AH_HOUSES in .env (see README) and restart.` };
+  }
+  return { id, name, faction: info?.faction ?? "unknown" };
+}
+
+type ItemInput = number | string;
+type Resolved = { id: number } | { input: ItemInput };
+
+async function resolveItems(deps: AuctionDeps, inputs: ItemInput[]): Promise<Resolved[]> {
+  const out: Resolved[] = [];
+  for (const input of inputs) {
+    if (typeof input === "number") out.push({ id: input });
+    else if (/^\d+$/.test(input.trim())) out.push({ id: Number(input.trim()) });
+    else {
+      const found = await deps.items.find(input, 1);
+      out.push(found.length ? { id: found[0].id } : { input });
+    }
+  }
+  return out;
+}
+
+const variantLabel = (key: string) => (key.includes(":") ? `bonus ${key.slice(key.indexOf(":") + 1)}` : "base");
+const pct = (now: number, then: number | undefined) =>
+  then ? `${now >= then ? "+" : ""}${Math.round(((now - then) / then) * 100)}%` : undefined;
+const iso = (ms: number) => new Date(ms).toISOString();
+
+export interface ItemPricesArgs extends HouseArgs {
+  items?: ItemInput[];
+  item?: ItemInput;
+}
+
+export async function getItemPrices(deps: AuctionDeps, args: ItemPricesArgs): Promise<unknown> {
+  const house = await pickHouse(deps, args);
+  if ("error" in house) return house;
+  const { store, items } = deps;
+  const inputs = args.items ?? (args.item !== undefined ? [args.item] : []);
+  if (inputs.length === 0) throw new Error("Provide items (or item).");
+  const houseOut = { id: house.id, name: house.name };
+  const first = store.firstSnapshot(house.id);
+  if (store.lastSnapshot(house.id) === undefined) {
+    return { house: houseOut, status: "no data yet", collecting_since: null, items: [] };
+  }
+  const now = Date.now();
+  const results: unknown[] = [];
+  for (const r of await resolveItems(deps, inputs)) {
+    if (!("id" in r)) {
+      results.push({ input: r.input, status: "not_found" });
+      continue;
+    }
+    const name = await items.name(r.id);
+    const keys = store.itemKeysForItem(house.id, r.id);
+    const latest = store.latest(house.id, keys);
+    if (latest.size === 0) {
+      results.push({
+        name,
+        id: r.id,
+        status: "no data yet for this item",
+        collecting_since: first === undefined ? null : iso(first),
+      });
+      continue;
+    }
+    const m7 = store.medianSince(house.id, keys, now - 7 * DAY);
+    const m30 = store.medianSince(house.id, keys, now - 30 * DAY);
+    // A row whose snapshot is older than its endpoint's newest one is no longer listed:
+    // show its last-seen price and time instead of passing it off as current.
+    const rows = [...latest.values()].map((l) => ({
+      variant: variantLabel(l.itemKey),
+      ...(l.listedNow ? {} : { status: "not listed now" }),
+      low: fmt.money(l.low),
+      median: fmt.money(l.median),
+      quantity: l.quantity,
+      median_7d: m7.has(l.itemKey) ? fmt.money(m7.get(l.itemKey)!.median) : null,
+      median_30d: m30.has(l.itemKey) ? fmt.money(m30.get(l.itemKey)!.median) : null,
+      vs_7d: (l.listedNow ? pct(l.median, m7.get(l.itemKey)?.median) : undefined) ?? null,
+      ...(l.listedNow ? { as_of: iso(l.at) } : { last_seen: iso(l.at) }),
+    }));
+    if (rows.length === 1) {
+      const { variant: _v, ...flat } = rows[0];
+      results.push({ name, id: r.id, ...flat });
+    } else {
+      const listed = [...latest.values()].filter((l) => l.listedNow).map((l) => l.low);
+      results.push({ name, id: r.id, variants: rows, all_variants: { low: listed.length ? fmt.money(Math.min(...listed)) : null } });
+    }
+  }
+  return { house: houseOut, items: results };
+}
+
+export interface PriceHistoryArgs extends HouseArgs {
+  item: ItemInput;
+  days?: number;
+  granularity?: "hourly" | "daily";
+}
+
+export async function getPriceHistory(deps: AuctionDeps, args: PriceHistoryArgs): Promise<unknown> {
+  const house = await pickHouse(deps, args);
+  if ("error" in house) return house;
+  const { store, items, cfg } = deps;
+  const houseOut = { id: house.id, name: house.name };
+  const [r] = await resolveItems(deps, [args.item]);
+  if (!("id" in r)) return { house: houseOut, input: r.input, status: "not_found" };
+  const name = await items.name(r.id);
+  const days = args.days ?? 7;
+  const granularity = args.granularity ?? (cfg.hourlyDays === 0 || days <= cfg.hourlyDays ? "hourly" : "daily");
+  const keys = store.itemKeysForItem(house.id, r.id);
+  if (keys.length === 0) {
+    const first = store.firstSnapshot(house.id);
+    return {
+      house: houseOut,
+      name,
+      id: r.id,
+      status: first === undefined ? "no data yet" : "no data yet for this item",
+      collecting_since: first === undefined ? null : iso(first),
+    };
+  }
+  const key = keys.includes(String(r.id)) ? String(r.id) : keys[0];
+  const pts = store.history(house.id, key, Date.now() - days * DAY, granularity);
+  const notes: string[] = [];
+  if (cfg.hourlyDays > 0 && days > cfg.hourlyDays) notes.push(`hourly data is kept for ${cfg.hourlyDays} days`);
+  if (keys.length > 1) {
+    notes.push(`showing variant "${variantLabel(key)}"; other variants: ${keys.filter((k) => k !== key).map(variantLabel).join(", ")}`);
+  }
+  const out: Record<string, unknown> = { house: houseOut, name, id: r.id, granularity, days };
+  if (pts.length === 0) {
+    out.status = "no data in this range";
+  } else {
+    const lows = pts.map((p) => p.low);
+    out.points = pts.map((p) => ({ at: iso(p.at), low: fmt.money(p.low), median: fmt.money(p.median), quantity: p.quantity }));
+    out.min = fmt.money(Math.min(...lows));
+    out.max = fmt.money(Math.max(...lows));
+    out.change = pct(lows[lows.length - 1], lows[0]);
+    out.first_to_last = `${fmt.money(lows[0])} -> ${fmt.money(lows[lows.length - 1])}`;
+  }
+  if (notes.length) out.notes = notes;
+  return out;
+}
+
+export interface DealsArgs extends HouseArgs {
+  threshold?: number;
+  min_days?: number;
+  max_price_copper?: number;
+  flip?: boolean;
+  limit?: number;
+}
+
+export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Promise<unknown> {
+  const house = await pickHouse(deps, args);
+  if ("error" in house) return house;
+  const { store, items } = deps;
+  const houseOut = { id: house.id, name: house.name };
+  const last = store.lastSnapshot(house.id);
+  if (last === undefined) return { house: houseOut, status: "no data yet" };
+  const threshold = args.threshold ?? 0.3;
+  const minDays = args.min_days ?? 3;
+  const limit = args.limit ?? 20;
+  const flip = args.flip ?? false;
+  const from = Date.now() - 7 * DAY;
+  const ladders = store.allLadders(house.id);
+  const medians = store.allMediansSince(house.id, from);
+  const stability = flip ? store.hourlyMedianCV(house.id, from) : undefined;
+  let skipped = 0;
+  for (const key of ladders.keys()) {
+    const m = medians.get(key);
+    if (!m || m.days < minDays) skipped++;
+  }
+  const deals = findDeals(ladders, medians, {
+    threshold,
+    minDays,
+    maxPrice: args.max_price_copper,
+    flip,
+    stability,
+  });
+  const top = deals.slice(0, limit);
+  const names = await items.names([...new Set(top.map((d) => d.itemId))]);
+  const out: Record<string, unknown> = {
+    house: houseOut,
+    as_of: iso(last),
+    threshold,
+    deals: top.map((d) => {
+      const row: Record<string, unknown> = {
+        name: names.get(d.itemId) ?? `item ${d.itemId}`,
+        id: d.itemId,
+      };
+      if (d.itemKey.includes(":")) row.variant = variantLabel(d.itemKey);
+      row.price = fmt.money(d.price);
+      row.quantity_at_price = d.quantityAtPrice;
+      row.deeper_steps = d.deeperSteps;
+      row.median_7d = fmt.money(d.median7d);
+      row.discount = `-${Math.round(d.discount * 100)}%`;
+      if (d.flip) {
+        row.flip = {
+          resale: fmt.money(d.flip.resale),
+          profit_each: fmt.money(Math.round(d.flip.profitEach)),
+          supply_below_resale: d.flip.supplyBelowResale,
+          stability: d.flip.stability === undefined ? null : Math.round(d.flip.stability * 100) / 100,
+        };
+      }
+      return row;
+    }),
+    skipped_short_history: skipped,
+  };
+  const notes: string[] = [];
+  if (flip) notes.push("Blizzard provides no sales data; resale speed is unknown.");
+  if (deals.length === 0 && ladders.size > 0 && skipped === ladders.size) {
+    notes.push(`not enough history yet (need ${minDays} days)`);
+  }
+  if (notes.length) out.note = flip && notes.length === 1 ? notes[0] : notes.join(" ");
+  return out;
+}
+
+export function registerAuctionTools(tool: ToolFn, deps: AuctionDeps): void {
+  const { api, store, cfg, defaultCharacter } = deps;
+  const houseShape = {
+    house: z
+      .union([z.string(), z.number()])
+      .optional()
+      .describe('House id, or "alliance"/"horde"/"blackwater" (default: the default character\'s faction)'),
+    name: z.string().optional().describe("Character first name, to use that character's faction house; give it together with surname"),
+    surname: z.string().optional().describe("Character surname; give it together with name"),
+  };
+  const itemInput = z.union([z.number().int(), z.string()]);
+
+  tool(
+    "get_item_prices",
+    "Current auction price for items from the collected price history: lowest price, median, quantity, 7-day and 30-day medians, and the current median versus the 7-day median. Items are ids or names. Variants (e.g. random-enchant suffixes) are reported separately.",
+    {
+      items: z.array(itemInput).optional().describe("Item ids or names"),
+      item: itemInput.optional().describe("A single item id or name"),
+      ...houseShape,
+    },
+    async (a) => getItemPrices(deps, a),
+  );
+
+  tool(
+    "get_price_history",
+    "Price history for one item: points (low, median, quantity) with min, max and the change from first to last. Hourly granularity by default for up to 14 days, otherwise daily.",
+    {
+      item: itemInput.describe("Item id or name"),
+      days: z.number().int().min(1).optional().describe("Days back (default 7)"),
+      granularity: z.enum(["hourly", "daily"]).optional(),
+      ...houseShape,
+    },
+    async (a) => getPriceHistory(deps, a),
+  );
+
+  tool(
+    "find_auction_deals",
+    "Find items currently listed well below their 7-day median price. Each item shows its cheapest qualifying step (price, quantity at that price, how many deeper steps also qualify). With flip=true, also shows resale value after the 5% cut, profit each, supply below resale, and price stability. Items with too little history are skipped.",
+    {
+      threshold: z.number().min(0).max(1).optional().describe("Minimum discount vs the 7-day median (default 0.30)"),
+      min_days: z.number().int().min(0).optional().describe("Minimum days of history (default 3)"),
+      max_price_copper: z.number().int().min(0).optional().describe("Per-unit price cap in copper"),
+      flip: z.boolean().optional().describe("Show resale profit after the auction house cut"),
+      limit: z.number().int().min(1).optional().describe("Max deals (default 20)"),
+      ...houseShape,
+    },
+    async (a) => findAuctionDeals(deps, a),
+  );
+
+  tool(
+    "get_auction_houses",
+    "List every auction house (id, name, faction, set, latest listing count, whether it is being collected, last snapshot time, days of history), why the collected houses were chosen, the price-history DB size, and how the collector runs.",
+    {},
+    async () => {
+      const resolved = await resolveHouses(api, store, cfg, defaultCharacter);
+      const counts = store.houseListingCounts();
+      const now = Date.now();
+      let characterFactionName: string | undefined;
+      if (defaultCharacter) {
+        try {
+          characterFactionName = await characterFaction(api, defaultCharacter);
+        } catch {
+          /* faction is informational only */
+        }
+      }
+      return {
+        houses: resolved.all.map((h) => {
+          const last = store.lastSnapshot(h.id);
+          const first = store.firstSnapshot(h.id);
+          return {
+            id: h.id,
+            name: h.name,
+            faction: h.faction,
+            set: h.set,
+            listings: counts.get(h.id) ?? null,
+            collected: resolved.ids.includes(h.id),
+            last_snapshot: last === undefined ? null : new Date(last).toISOString(),
+            history_days: first === undefined ? null : Math.floor((now - first) / DAY),
+          };
+        }),
+        collected_houses: resolved.ids,
+        selection: resolved.reason,
+        default_character_faction: characterFactionName ?? null,
+        db_size_mb: Math.round((store.sizeBytes() / 1_048_576) * 10) / 10,
+        collector: cfg.collect
+          ? `collects every ${cfg.pollMinutes} min, only while this server runs; see README for always-on collection`
+          : "disabled (AH_COLLECT=off); run the collect CLI to gather data",
+      };
+    },
+  );
+
+  registerCraftTools(tool, deps);
+}

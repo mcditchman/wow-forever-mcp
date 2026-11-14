@@ -1,0 +1,41 @@
+{
+  "name": "wow-forever-mcp",
+  "version": "0.1.0",
+  "description": "Local MCP server for the WoW Forever (Blizzard) API: character and game data, plus auction house price history and profession planning",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mcditchman/wow-forever-mcp.git"
+  },
+  "homepage": "https://github.com/mcditchman/wow-forever-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/mcditchman/wow-forever-mcp/issues"
+  },
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node --disable-warning=ExperimentalWarning dist/index.js",
+    "test": "tsc && node --disable-warning=ExperimentalWarning --test \"dist/**/*.test.js\"",
+    "collect": "node --disable-warning=ExperimentalWarning dist/collect.js",
+    "schedule": "node --disable-warning=ExperimentalWarning dist/maintenance.js schedule",
+    "unschedule": "node --disable-warning=ExperimentalWarning dist/maintenance.js unschedule",
+    "reset-data": "node --disable-warning=ExperimentalWarning dist/maintenance.js reset-data",
+    "probe": "node --env-file=.env scripts/probe.mjs"
+  },
+  "author": "",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "typescript": "^7.0.2"
+  },
+  "bin": {
+    "wow-forever-mcp": "dist/index.js"
+  }
+}

@@ -1,0 +1,65 @@
+import { AH_CUT } from "./config.js";
+import type { LadderStep } from "./summarize.js";
+
+export interface Deal {
+  itemKey: string;
+  itemId: number;
+  price: number;
+  quantityAtPrice: number;
+  /** Further ladder steps (dearer than `price`) that also qualify. */
+  deeperSteps: number;
+  median7d: number;
+  discount: number;
+  flip?: { resale: number; profitEach: number; supplyBelowResale: number; stability?: number };
+}
+
+export interface DealOpts {
+  threshold: number;
+  minDays: number;
+  /** Per-unit price cap in copper. */
+  maxPrice?: number;
+  flip?: boolean;
+  /** Coefficient of variation of 7-day hourly medians, per item key. */
+  stability?: Map<string, number>;
+}
+
+/** Ladder steps priced at or below median x (1 - threshold); each item yields its cheapest such step. */
+export function findDeals(
+  latestLadders: Map<string, LadderStep[]>,
+  medians: Map<string, { median: number; days: number }>,
+  opts: DealOpts,
+): Deal[] {
+  const deals: Deal[] = [];
+  for (const [itemKey, steps] of latestLadders) {
+    const m = medians.get(itemKey);
+    if (!m || m.days < opts.minDays || m.median <= 0) continue;
+    const limit = m.median * (1 - opts.threshold);
+    const qualifying = steps
+      .filter((s) => s.price > 0 && s.price <= limit)
+      .filter((s) => opts.maxPrice === undefined || s.price <= opts.maxPrice)
+      .filter((s) => !opts.flip || m.median * (1 - AH_CUT) - s.price > 0)
+      .sort((a, b) => a.price - b.price);
+    if (qualifying.length === 0) continue;
+    const best = qualifying[0];
+    const deal: Deal = {
+      itemKey,
+      itemId: parseInt(itemKey, 10),
+      price: best.price,
+      quantityAtPrice: best.quantity,
+      deeperSteps: qualifying.length - 1,
+      median7d: m.median,
+      discount: (m.median - best.price) / m.median,
+    };
+    if (opts.flip) {
+      deal.flip = {
+        resale: m.median,
+        profitEach: m.median * (1 - AH_CUT) - best.price,
+        supplyBelowResale: steps.filter((s) => s.price < m.median).reduce((a, s) => a + s.quantity, 0),
+        stability: opts.stability?.get(itemKey),
+      };
+    }
+    deals.push(deal);
+  }
+  const score = (d: Deal) => d.discount * d.price * d.quantityAtPrice;
+  return deals.sort((a, b) => score(b) - score(a));
+}
