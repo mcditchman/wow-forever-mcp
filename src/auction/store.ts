@@ -62,6 +62,8 @@ export interface GameScanMeta {
   auctions: number;
 }
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
+/** Meta key: first UTC day whose hourly rows have never been pruned. */
+const HOURLY_KEPT_FROM = "hourly_kept_from_day";
 const BLIZZARD_LADDERS = "SELECT item_key, price, quantity FROM ladder WHERE house=?1 AND endpoint=?2 ORDER BY item_key, price";
 
 const dayStart = (ms: number): number => Math.floor(ms / DAY) * DAY;
@@ -87,6 +89,32 @@ interface Row {
   [k: string]: number | string | null;
 }
 
+const HOUR_S = 3600;
+/** The clock hour of a row's `at_s`, as a range on `hourly`'s primary key. */
+const IN_HOUR = (t: string) => `hourly.at_s>=${t}.at_s/${HOUR_S}*${HOUR_S} AND hourly.at_s<${t}.at_s/${HOUR_S}*${HOUR_S}+${HOUR_S}`;
+/**
+ * Baseline observations: at most one per key per clock hour, its Blizzard row if it has one, else the
+ * hour's newest game row, so several in-game scans in an evening weigh no more than an hour of
+ * Blizzard data. `gameCte` is the game half for house ?1 since ?2 (and before ?3 with `upper`), as CTE
+ * `gobs(key_id, at_s, low, median, quantity)`: the game rows that count.
+ */
+const gameCte = (upper: boolean) => `WITH g AS (
+    SELECT game_hourly.key_id AS key_id, game_hourly.at_s AS at_s, game_hourly.low AS low, game_hourly.median AS median, game_hourly.quantity AS quantity,
+      ROW_NUMBER() OVER (PARTITION BY game_hourly.key_id, game_hourly.at_s/${HOUR_S} ORDER BY game_hourly.at_s DESC) AS rn
+    FROM keys k JOIN game_hourly ON game_hourly.key_id=k.id AND game_hourly.at_s>=?2${upper ? " AND game_hourly.at_s<?3" : ""}
+    WHERE k.house=?1
+  ), gobs AS (
+    SELECT key_id, at_s, low, median, quantity FROM g
+    WHERE rn=1 AND NOT EXISTS (SELECT 1 FROM hourly WHERE hourly.key_id=g.key_id AND ${IN_HOUR("g")})
+  )`;
+/** Both halves as CTE `obs(key_id, at_s, low, median, quantity)` (see gameCte). */
+const baselineCte = (upper: boolean) => `${gameCte(upper)}, obs AS (
+    SELECT k.id AS key_id, hourly.at_s AS at_s, hourly.low AS low, hourly.median AS median, hourly.quantity AS quantity
+    FROM keys k JOIN hourly ON hourly.key_id=k.id AND hourly.at_s>=?2${upper ? " AND hourly.at_s<?3" : ""} WHERE k.house=?1
+    UNION ALL
+    SELECT key_id, at_s, low, median, quantity FROM gobs
+  ) `;
+
 /**
  * Hot-path SQL, exported so tests can assert their query plans (no full `SCAN hourly`).
  * `hourly` is never aliased, so a scan of it shows up as "SCAN hourly" in EXPLAIN QUERY PLAN.
@@ -97,10 +125,30 @@ export const STORE_SQL = {
   /** Sargable on (house, item_id); sorted in JS, because ORDER BY item_key would tempt the planner into the (house, item_key) index. */
   itemKeysForItem: `SELECT k.item_key FROM keys k INDEXED BY keys_item WHERE k.house=?1 AND k.item_id=?2
     AND (EXISTS (SELECT 1 FROM hourly WHERE hourly.key_id=k.id) OR EXISTS (SELECT 1 FROM daily WHERE daily.key_id=k.id))`,
-  /** One closed UTC day of one house, aggregated per key; medians come back as a list for JS. */
-  rollupDay: `SELECT k.id AS key_id, MIN(hourly.low) AS low, MAX(hourly.quantity) AS max_quantity, group_concat(hourly.median) AS medians
-    FROM keys k JOIN hourly ON hourly.key_id=k.id AND hourly.at_s>=?2 AND hourly.at_s<?3
-    WHERE k.house=?1 GROUP BY k.item_key`,
+  /** CTE prefix `obs`: the house's (?1) baseline observations since ?2, one per key per hour (see gameCte). */
+  baselineObs: baselineCte(false),
+  /** One key's (?1) baseline observations since ?2, one per hour, in time order. */
+  baselineKey: `WITH g AS (
+      SELECT game_hourly.at_s AS at_s, game_hourly.low AS low, game_hourly.median AS median, game_hourly.quantity AS quantity,
+        ROW_NUMBER() OVER (PARTITION BY game_hourly.at_s/${HOUR_S} ORDER BY game_hourly.at_s DESC) AS rn
+      FROM game_hourly WHERE game_hourly.key_id=?1 AND game_hourly.at_s>=?2
+    )
+    SELECT hourly.at_s AS at_s, hourly.low AS low, hourly.median AS median, hourly.quantity AS quantity
+    FROM hourly WHERE hourly.key_id=?1 AND hourly.at_s>=?2
+    UNION ALL
+    SELECT at_s, low, median, quantity FROM g
+    WHERE rn=1 AND NOT EXISTS (SELECT 1 FROM hourly WHERE hourly.key_id=?1 AND ${IN_HOUR("g")})
+    ORDER BY at_s`,
+  /** A key's (?1) oldest row in either hourly table. */
+  oldestObs: `SELECT MIN(m) AS m FROM (SELECT MIN(hourly.at_s) AS m FROM hourly WHERE hourly.key_id=?1
+    UNION ALL SELECT MIN(game_hourly.at_s) FROM game_hourly WHERE game_hourly.key_id=?1)`,
+  /** One closed UTC day [?2, ?3) of one house, aggregated per key from its baseline observations; medians come back as a list for JS. */
+  rollupDay: `${baselineCte(true)}SELECT key_id, MIN(low) AS low, MAX(quantity) AS max_quantity, group_concat(median) AS medians
+    FROM obs GROUP BY key_id`,
+  /** Drops one day's (?2) daily rows of a house's keys, before that day is rolled again. */
+  dropDailyDay: "DELETE FROM daily WHERE key_id IN (SELECT id FROM keys WHERE house=?1) AND day=?2",
+  /** Whether any key of house ?1 has a daily row for day ?2. */
+  dayRolled: "SELECT 1 AS x FROM keys k JOIN daily ON daily.key_id=k.id AND daily.day=?2 WHERE k.house=?1 LIMIT 1",
   pruneHourly: "DELETE FROM hourly WHERE key_id IN (SELECT id FROM keys WHERE house=?1) AND at_s<?2",
   pruneDaily: "DELETE FROM daily WHERE key_id IN (SELECT id FROM keys WHERE house=?1) AND day<?2",
   pruneGameHourly: "DELETE FROM game_hourly WHERE key_id IN (SELECT id FROM keys WHERE house=?1) AND at_s<?2",
@@ -110,14 +158,23 @@ export const STORE_SQL = {
   latestGameHourly: "SELECT at_s, low, median, quantity, listings FROM game_hourly WHERE key_id=?1 ORDER BY at_s DESC LIMIT 1",
   /** Every game ladder step of one endpoint of a house. */
   gameLadders: "SELECT item_key, price, quantity FROM game_ladder WHERE house=?1 AND endpoint=?2 ORDER BY item_key, price",
-  /** Per key: hourly medians since ?2 (seconds), how many there are, and the number of distinct UTC days they cover. */
-  mediansHourly: `SELECT k.item_key AS item_key, group_concat(hourly.median) AS medians, COUNT(*) AS n, COUNT(DISTINCT hourly.at_s/${DAY_S}) AS days
+  /**
+   * Per key: the Blizzard half of the baseline since ?2 (seconds): its hourly medians and the UTC days
+   * they cover. Grouped apart from mediansGame (and merged in JS) because grouping their union needs a
+   * sort of every row, several times slower on a large house.
+   */
+  mediansHourly: `SELECT k.item_key AS item_key, group_concat(hourly.median) AS medians, group_concat(DISTINCT hourly.at_s/${DAY_S}) AS days
     FROM keys k JOIN hourly ON hourly.key_id=k.id AND hourly.at_s>=?2
     WHERE k.house=?1 GROUP BY k.item_key`,
-  /** Per key: daily medians since day ?2, only for days before the key's oldest hourly row (no day counts twice). */
+  /** Per key: the game half of the baseline since ?2 (one per hour without a Blizzard row), like mediansHourly. */
+  mediansGame: `${gameCte(false)} SELECT k.item_key AS item_key, group_concat(gobs.median) AS medians, group_concat(DISTINCT gobs.at_s/${DAY_S}) AS days
+    FROM gobs JOIN keys k ON k.id=gobs.key_id GROUP BY gobs.key_id`,
+  /** Per key: daily medians since day ?2, only for days before the key's oldest row in either hourly table (no day counts twice). */
   mediansDaily: `SELECT k.item_key AS item_key, group_concat(daily.median) AS medians, COUNT(*) AS days
     FROM keys k JOIN daily ON daily.key_id=k.id AND daily.day>=?2
-    WHERE k.house=?1 AND daily.day < COALESCE((SELECT MIN(hourly.at_s) FROM hourly WHERE hourly.key_id=k.id)/${DAY_S}, ${MAX_SAFE})
+    WHERE k.house=?1 AND daily.day < MIN(
+      COALESCE((SELECT MIN(hourly.at_s) FROM hourly WHERE hourly.key_id=k.id), ${MAX_SAFE}),
+      COALESCE((SELECT MIN(game_hourly.at_s) FROM game_hourly WHERE game_hourly.key_id=k.id), ${MAX_SAFE}))/${DAY_S}
     GROUP BY k.item_key`,
 } as const;
 
@@ -373,6 +430,7 @@ export class AuctionStore {
           for (const st of steps) lad.run(house, EP_NAME[k.ep], itemKey, st.price, st.quantity);
         }
       }
+      this.rerollIfRolled(house, atS);
       this.db.exec("COMMIT");
       this.localWrites++;
       return true;
@@ -452,11 +510,19 @@ export class AuctionStore {
     return out;
   }
 
+  /**
+   * `"hourly"`: every row of both sources since `fromMs`, merged by time (each game scan shows; a
+   * Blizzard row first on a tie). `"daily"`: daily rollups, plus days not rolled yet aggregated
+   * from baseline observations (one per hour) like the rollup.
+   */
   history(house: number, itemKey: string, fromMs: number, granularity: "hourly" | "daily"): PricePoint[] {
     const id = this.keyId(house, itemKey);
     if (id === undefined) return [];
     if (granularity === "hourly") {
-      const rows = this.st("SELECT at_s, low, median, quantity FROM hourly WHERE key_id=? AND at_s>=? ORDER BY at_s").all(id, toS(fromMs)) as Row[];
+      const rows = this.st(
+        `SELECT at_s, low, median, quantity, 0 AS src FROM hourly WHERE key_id=?1 AND at_s>=?2
+         UNION ALL SELECT at_s, low, median, quantity, 1 AS src FROM game_hourly WHERE key_id=?1 AND at_s>=?2 ORDER BY at_s, src`,
+      ).all(id, toS(fromMs)) as Row[];
       return rows.map((r) => ({
         at: Number(r.at_s) * 1000,
         low: Number(r.low),
@@ -476,13 +542,10 @@ export class AuctionStore {
     return [...points.values()].sort((a, b) => a.at - b.at);
   }
 
-  /** Aggregates one key's hourly rows (at >= fromMs) by UTC day, using the rollup formulas. */
+  /** Aggregates one key's baseline observations (at >= fromMs, one per hour) by UTC day, using the rollup formulas. */
   private aggregateHourly(keyId: number, fromMs: number): Map<number, HourlyAgg> {
     const days = new Map<number, HourlyAgg>();
-    for (const r of this.st("SELECT at_s, low, median, quantity FROM hourly WHERE key_id=? AND at_s>=? ORDER BY at_s").iterate(
-      keyId,
-      toS(fromMs),
-    ) as Iterable<Row>) {
+    for (const r of this.st(STORE_SQL.baselineKey).iterate(keyId, toS(fromMs)) as Iterable<Row>) {
       const d = dayStart(Number(r.at_s) * 1000);
       let a = days.get(d);
       if (!a) {
@@ -497,15 +560,16 @@ export class AuctionStore {
   }
 
   /**
-   * Median of every hourly median since `fromMs` (one value per snapshot), plus the daily medians of
-   * days before the key's oldest hourly row; `days` counts distinct UTC days with data and `hours` the
-   * hours of history (one per hourly snapshot, 24 per daily rollup).
+   * Median of every baseline median since `fromMs` (one per hour: Blizzard's, else the hour's newest
+   * game scan), plus the daily medians of days before the key's oldest row in either hourly table;
+   * `days` counts distinct UTC days with data and `hours` the hours of history (one per observation,
+   * 24 per daily rollup).
    */
   medianSince(house: number, itemKeys: string[], fromMs: number): Map<string, MedianStat> {
     const out = new Map<string, MedianStat>();
-    const oldest = this.st("SELECT MIN(at_s) AS m FROM hourly WHERE key_id=?");
+    const oldest = this.st(STORE_SQL.oldestObs);
     const dailyStmt = this.st("SELECT day, median FROM daily WHERE key_id=? AND day>=? AND day<?");
-    const hourlyStmt = this.st("SELECT at_s, median FROM hourly WHERE key_id=? AND at_s>=?");
+    const hourlyStmt = this.st(STORE_SQL.baselineKey);
     for (const key of itemKeys) {
       const id = this.keyId(house, key);
       if (id === undefined) continue;
@@ -572,22 +636,21 @@ export class AuctionStore {
     return out;
   }
 
-  /** `medianSince` for every key of the house: two grouped, index-driven queries, streamed. */
+  /** `medianSince` for every key of the house: three grouped, index-driven queries (daily, Blizzard, game). */
   allMediansSince(house: number, fromMs: number): Map<string, MedianStat> {
     const daily = new Map<string, { values: number[]; days: number }>();
     for (const r of this.st(STORE_SQL.mediansDaily).iterate(house, dayNum(fromMs)) as Iterable<Row>) {
       daily.set(String(r.item_key), { values: numbers(r.medians), days: Number(r.days) });
     }
     const out = new Map<string, MedianStat>();
-    for (const r of this.st(STORE_SQL.mediansHourly).iterate(house, toS(fromMs)) as Iterable<Row>) {
-      const key = String(r.item_key);
-      const values = numbers(r.medians);
-      let days = Number(r.days);
-      let hours = Number(r.n);
+    for (const [key, h] of this.hourlyBaselines(house, fromMs)) {
+      const values = h.values;
+      let days = h.days.length;
+      let hours = values.length;
       const d = daily.get(key);
       if (d) {
         for (const v of d.values) values.push(v);
-        days += d.days; // daily days are all before the oldest hourly day, so they never overlap
+        days += d.days; // daily days are all before the oldest hourly or game day, so they never overlap
         hours += d.days * HOURS_PER_DAILY;
         daily.delete(key);
       }
@@ -597,16 +660,34 @@ export class AuctionStore {
     return out;
   }
 
-  /** Coefficient of variation (population stddev / mean) of hourly medians since `fromMs`; needs 2+ points. */
+  /** Coefficient of variation (population stddev / mean) of baseline medians (one per hour) since `fromMs`; needs 2+ points. */
   hourlyMedianCV(house: number, fromMs: number): Map<string, number> {
     const out = new Map<string, number>();
-    for (const r of this.st(STORE_SQL.mediansHourly).iterate(house, toS(fromMs)) as Iterable<Row>) {
-      const v = numbers(r.medians);
+    for (const [key, { values: v }] of this.hourlyBaselines(house, fromMs)) {
       if (v.length < 2) continue;
       const mean = v.reduce((a, b) => a + b, 0) / v.length;
       if (mean <= 0) continue;
       const variance = v.reduce((a, b) => a + (b - mean) ** 2, 0) / v.length;
-      out.set(String(r.item_key), Math.sqrt(variance) / mean);
+      out.set(key, Math.sqrt(variance) / mean);
+    }
+    return out;
+  }
+
+  /** Per key: baseline medians since `fromMs` (one per hour, both sources) and the distinct UTC days they cover. */
+  private hourlyBaselines(house: number, fromMs: number): Map<string, { values: number[]; days: number[] }> {
+    const out = new Map<string, { values: number[]; days: number[] }>();
+    for (const r of this.st(STORE_SQL.mediansHourly).iterate(house, toS(fromMs)) as Iterable<Row>) {
+      out.set(String(r.item_key), { values: numbers(r.medians), days: numbers(r.days) });
+    }
+    for (const r of this.st(STORE_SQL.mediansGame).iterate(house, toS(fromMs)) as Iterable<Row>) {
+      const key = String(r.item_key);
+      const b = out.get(key);
+      if (!b) {
+        out.set(key, { values: numbers(r.medians), days: numbers(r.days) });
+        continue;
+      }
+      for (const v of numbers(r.medians)) b.values.push(v);
+      b.days = [...new Set([...b.days, ...numbers(r.days)])];
     }
     return out;
   }
@@ -642,8 +723,9 @@ export class AuctionStore {
   }
 
   /**
-   * Rolls every closed UTC day (before the day of `nowMs`) that is not rolled yet into `daily`,
-   * then prunes (0 retention = keep forever). Returns at once unless a new UTC day has closed
+   * Rolls every closed UTC day (before the day of `nowMs`) that is not rolled yet into `daily`, from
+   * baseline observations of both sources, then prunes (0 retention = keep forever). A game scan saved
+   * late for a rolled day re-rolls that day in saveGameScan. Returns at once unless a new UTC day has closed
    * or the retention changed. Works one house per transaction to keep lock times short.
    */
   rollupAndPrune(nowMs: number, hourlyDays: number, dailyDays: number): void {
@@ -653,26 +735,18 @@ export class AuctionStore {
     let start = rolledRaw === undefined ? undefined : Number(rolledRaw);
     if (start !== undefined && start >= today && this.getMeta("pruned") === pruneKey) return;
     if (start === undefined) {
-      const first = this.st("SELECT MIN(last_modified) AS m FROM snapshots").get() as Row;
-      start = first.m === null || first.m === undefined ? today : dayNum(Number(first.m));
+      const first = this.st(
+        "SELECT MIN(m) AS m FROM (SELECT MIN(last_modified)/1000 AS m FROM snapshots UNION ALL SELECT MIN(at_s) FROM game_scans)",
+      ).get() as Row;
+      start = first.m === null || first.m === undefined ? today : Math.floor(Number(first.m) / DAY_S);
     }
     const houses = (this.st("SELECT DISTINCT house FROM keys").all() as Row[]).map((r) => Number(r.house));
 
     if (start < today) {
-      const agg = this.st(STORE_SQL.rollupDay);
-      const ins = this.st(
-        "INSERT OR IGNORE INTO daily (key_id, day, low, median, avg_median, max_quantity) VALUES (?,?,?,?,?,?)",
-      );
       for (const house of houses) {
         this.db.exec("BEGIN IMMEDIATE");
         try {
-          for (let d = start; d < today; d++) {
-            for (const r of agg.iterate(house, d * DAY_S, (d + 1) * DAY_S) as Iterable<Row>) {
-              const meds = numbers(r.medians);
-              const avg = Math.round(meds.reduce((a, b) => a + b, 0) / meds.length);
-              ins.run(Number(r.key_id), d, Number(r.low), median(meds), avg, Number(r.max_quantity));
-            }
-          }
+          for (let d = start; d < today; d++) this.rollDay(house, d, false);
           this.db.exec("COMMIT");
         } catch (e) {
           this.rollback();
@@ -683,6 +757,8 @@ export class AuctionStore {
     this.setMeta("rolled_end_day", String(Math.max(start, today)));
 
     let deleted = 0;
+    // Recorded before the rows go, so a late game scan never re-rolls a day whose hourly rows are gone.
+    if (hourlyDays > 0 && today - hourlyDays > this.hourlyKeptFrom()) this.setMeta(HOURLY_KEPT_FROM, String(today - hourlyDays));
     if (hourlyDays > 0 || dailyDays > 0) {
       const pruneH = this.st(STORE_SQL.pruneHourly);
       const pruneD = this.st(STORE_SQL.pruneDaily);
@@ -704,6 +780,40 @@ export class AuctionStore {
     }
     this.setMeta("pruned", pruneKey);
     if (deleted > 0) this.db.exec("PRAGMA incremental_vacuum");
+  }
+
+  /** Rolls day `d` of `house` into `daily` from its baseline observations; `replace` drops the day's rows first. Call inside a transaction. */
+  private rollDay(house: number, d: number, replace: boolean): void {
+    if (replace) this.st(STORE_SQL.dropDailyDay).run(house, d);
+    const ins = this.st("INSERT OR IGNORE INTO daily (key_id, day, low, median, avg_median, max_quantity) VALUES (?,?,?,?,?,?)");
+    for (const r of this.st(STORE_SQL.rollupDay).iterate(house, d * DAY_S, (d + 1) * DAY_S) as Iterable<Row>) {
+      const meds = numbers(r.medians);
+      const avg = Math.round(meds.reduce((a, b) => a + b, 0) / meds.length);
+      ins.run(Number(r.key_id), d, Number(r.low), median(meds), avg, Number(r.max_quantity));
+    }
+  }
+
+  /**
+   * First UTC day whose hourly rows have never been pruned (-Infinity if none ever were). A DB from
+   * before this was recorded falls back to the last prune's cutoff.
+   */
+  private hourlyKeptFrom(): number {
+    const kept = this.getMeta(HOURLY_KEPT_FROM);
+    if (kept !== undefined) return Number(kept);
+    const [today, hourlyDays] = (this.getMeta("pruned") ?? "").split(":").map(Number);
+    return hourlyDays > 0 ? today - hourlyDays : -Infinity;
+  }
+
+  /**
+   * A scan sent late (the addon keeps unsent scans until a reload or logout) may fall in a day already
+   * rolled into `daily`: roll that day of the house again, unless its hourly rows were pruned (then the
+   * rollup has data this could not rebuild). Call inside saveGameScan's transaction.
+   */
+  private rerollIfRolled(house: number, atS: number): void {
+    const d = Math.floor(atS / DAY_S);
+    const rolledEnd = this.getMeta("rolled_end_day");
+    const rolled = (rolledEnd !== undefined && d < Number(rolledEnd)) || this.st(STORE_SQL.dayRolled).get(house, d) !== undefined;
+    if (rolled && d >= this.hourlyKeptFrom()) this.rollDay(house, d, true);
   }
 
   /**

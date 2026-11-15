@@ -280,12 +280,13 @@ test("EXPLAIN QUERY PLAN: no hot query scans hourly or daily", () => {
     for (let h = 0; h < 3; h++) {
       s.saveSnapshot(110, "main", T0 + h * HOUR, snap([item("2840", 1, 1), item("4417:12742", 2, 2), item("4417", 3, 3)]));
       s.saveSnapshot(113, "commodities", T0 + h * HOUR, snap([item("2840", 1, 1)]));
+      s.saveGameScan(meta(`p${h}`, T0 + h * HOUR + HOUR / 2), snap([item("2840", 1, 1), item("4417", 3, 3)]), kindsOf({ "2840": "c", "4417": "i" }));
     }
     s.rollupAndPrune(T0 + 2 * DAY, 14, 0);
     s.close();
     const noFullScan = (name: keyof typeof STORE_SQL) => {
       const p = plan(dbPath, STORE_SQL[name]);
-      assert.ok(!p.some((d) => /SCAN (hourly|daily|keys|k)\b/.test(d)), `${name}: ${JSON.stringify(p)}`);
+      assert.ok(!p.some((d) => /SCAN (hourly|game_hourly|daily|keys|k)\b/.test(d)), `${name}: ${JSON.stringify(p)}`);
       return p;
     };
     // houseListingCounts: only the small snapshots table, no hourly rows and no correlated subquery.
@@ -307,6 +308,14 @@ test("EXPLAIN QUERY PLAN: no hot query scans hourly or daily", () => {
     searches("gameLadders", /SEARCH game_ladder USING PRIMARY KEY \(house=\? AND endpoint=\?\)/);
     assert.ok(noFullScan("mediansHourly").some((d) => /SEARCH hourly USING PRIMARY KEY \(key_id=\? AND at_s>\?\)/.test(d)));
     assert.ok(noFullScan("mediansDaily").some((d) => /SEARCH daily USING PRIMARY KEY \(key_id=\? AND day>\? AND day<\?\)/.test(d)));
+    // One observation per key per hour: game rows come in by index too, and so does the Blizzard-hour check.
+    for (const name of ["mediansGame", "rollupDay", "baselineKey"] as const) {
+      const p = noFullScan(name);
+      assert.ok(p.some((d) => /SEARCH game_hourly USING PRIMARY KEY \(key_id=\? AND at_s>\?/.test(d)), `${name}: ${JSON.stringify(p)}`);
+      assert.ok(p.some((d) => /SEARCH hourly USING PRIMARY KEY \(key_id=\? AND at_s>\? AND at_s<\?\)/.test(d)), `${name}: ${JSON.stringify(p)}`);
+    }
+    assert.ok(noFullScan("mediansDaily").some((d) => /SEARCH game_hourly USING PRIMARY KEY \(key_id=\?\)/.test(d)));
+    assert.ok(noFullScan("dropDailyDay").some((d) => /SEARCH daily USING PRIMARY KEY \(key_id=\? AND day=\?\)/.test(d)));
   });
 });
 
@@ -682,5 +691,117 @@ test("the game scan is current per endpoint and only when strictly newer by the 
     s.saveGameScan(meta("x", T0, 120), snap([item("2840", 5, 5)], { "2840": [[5, 1]] }), kindsOf({ "2840": "c" }));
     assert.equal(s.currentSource(120, "main")!.kind, "game");
     assert.deepEqual(s.latest(120, ["2840"]).get("2840")!.listedNow, true);
+  });
+});
+
+// ---- One observation per item per hour ----
+
+const D1 = Date.UTC(2026, 1, 1);
+
+/** 24 Blizzard hours of 2840 at 100 (each hour's :17 of D1 except 10:00, plus 00:17 the next day) and 6 game scans 10:05…10:55 at 40. */
+function scansInOneHour(s: AuctionStore): number[] {
+  for (let h = 0; h <= 24; h++) {
+    if (h !== 10) s.saveSnapshot(110, "commodities", D1 + h * HOUR + 17 * MIN, snap([item("2840", 100, 100)]));
+  }
+  const ats = [5, 15, 25, 35, 45, 55].map((m) => D1 + 10 * HOUR + m * MIN);
+  for (const at of ats) s.saveGameScan(meta(`s${at}`, at), snap([item("2840", 40, 40)]), kindsOf({ "2840": "c" }));
+  return ats;
+}
+
+test("six game scans in one hour count as one observation", () => {
+  withStore((_p, open) => {
+    const s = open();
+    scansInOneHour(s);
+    assert.deepEqual(s.allMediansSince(110, D1).get("2840"), { median: 100, days: 2, hours: 25 });
+    assert.deepEqual(s.medianSince(110, ["2840"], D1).get("2840"), { median: 100, days: 2, hours: 25 });
+  });
+});
+
+test("a game row in an hour with a Blizzard row is ignored for baselines", () => {
+  withStore((_p, open) => {
+    const s = open();
+    for (const [h, m] of [[10, 90], [11, 110], [12, 100]]) s.saveSnapshot(110, "commodities", D1 + h * HOUR + 17 * MIN, snap([item("2840", m, m)]));
+    const before = { all: s.allMediansSince(110, D1).get("2840"), one: s.medianSince(110, ["2840"], D1).get("2840"), cv: s.hourlyMedianCV(110, D1).get("2840") };
+    s.saveGameScan(meta("g", D1 + 12 * HOUR + 40 * MIN), snap([item("2840", 1, 1)]), kindsOf({ "2840": "c" }));
+    assert.deepEqual(before.all, { median: 100, days: 1, hours: 3 });
+    assert.deepEqual(s.allMediansSince(110, D1).get("2840"), before.all);
+    assert.deepEqual(s.medianSince(110, ["2840"], D1).get("2840"), before.one);
+    assert.equal(s.hourlyMedianCV(110, D1).get("2840"), before.cv);
+  });
+});
+
+test("daily rollup uses one observation per hour", () => {
+  withStore((dbPath, open) => {
+    const s = open();
+    s.saveSnapshot(110, "commodities", D1 + 1 * HOUR + 17 * MIN, snap([item("2840", 100, 100, 5)]));
+    s.saveSnapshot(110, "commodities", D1 + 2 * HOUR + 17 * MIN, snap([item("2840", 100, 100, 5)]));
+    for (const m of [5, 20, 35, 50]) s.saveGameScan(meta(`g${m}`, D1 + 3 * HOUR + m * MIN), snap([item("2840", 10, 10, 7)]), kindsOf({ "2840": "c" }));
+    const onTheFly = s.history(110, "2840", 0, "daily");
+    s.rollupAndPrune(D1 + DAY + HOUR, 0, 0);
+    assert.deepEqual(rows(dbPath, "SELECT day, low, median, avg_median, max_quantity FROM daily"), [
+      { day: D1 / DAY, low: 10, median: 100, avg_median: 70, max_quantity: 7 },
+    ]);
+    // The on-the-fly daily point of an unrolled day uses the same rule.
+    assert.deepEqual(onTheFly, [{ at: D1, low: 10, median: 100, quantity: 7 }]);
+    assert.deepEqual(s.history(110, "2840", 0, "daily"), onTheFly);
+  });
+});
+
+test("hourly history shows every game scan", () => {
+  withStore((_p, open) => {
+    const s = open();
+    const ats = scansInOneHour(s);
+    const h = s.history(110, "2840", D1, "hourly");
+    assert.equal(h.length, 30);
+    assert.deepEqual(h.map((p) => p.at), [...h.map((p) => p.at)].sort((a, b) => a - b));
+    assert.deepEqual(h.filter((p) => p.median === 40).map((p) => p.at), ats);
+  });
+});
+
+test("a game scan sent late for a day already rolled up re-rolls that day", () => {
+  withStore((dbPath, open) => {
+    const s = open();
+    s.saveSnapshot(110, "commodities", D1 + 1 * HOUR, snap([item("2840", 50, 100)]));
+    s.saveSnapshot(110, "commodities", D1 + 2 * HOUR, snap([item("2840", 60, 200)]));
+    s.saveSnapshot(111, "commodities", D1 + 2 * HOUR, snap([item("2840", 9, 9)]));
+    s.rollupAndPrune(D1 + DAY + HOUR, 14, 0);
+    const daily = () => rows(dbPath, "SELECT k.house, daily.day, daily.low, daily.median, daily.avg_median FROM daily JOIN keys k ON k.id=daily.key_id ORDER BY k.house");
+    assert.deepEqual(daily(), [
+      { house: 110, day: D1 / DAY, low: 50, median: 150, avg_median: 150 },
+      { house: 111, day: D1 / DAY, low: 9, median: 9, avg_median: 9 },
+    ]);
+    // Scanned at 05:30 on D1, sent the next day; 5:00 has no Blizzard row.
+    s.saveGameScan(meta("late", D1 + 5 * HOUR + 30 * MIN), snap([item("2840", 40, 600)]), kindsOf({ "2840": "c" }));
+    s.rollupAndPrune(D1 + DAY + 2 * HOUR, 14, 0);
+    assert.deepEqual(daily(), [
+      { house: 110, day: D1 / DAY, low: 40, median: 200, avg_median: 300 },
+      { house: 111, day: D1 / DAY, low: 9, median: 9, avg_median: 9 },
+    ]);
+    assert.deepEqual(s.history(110, "2840", 0, "daily"), [{ at: D1, low: 40, median: 200, quantity: 10 }]);
+  });
+});
+
+test("a late game scan for a day whose hourly rows are pruned leaves its daily row alone", () => {
+  withStore((dbPath, open) => {
+    const s = open();
+    s.saveSnapshot(110, "commodities", D1 + 1 * HOUR, snap([item("2840", 50, 100)]));
+    s.saveSnapshot(110, "commodities", D1 + 2 * HOUR, snap([item("2840", 60, 200)]));
+    s.rollupAndPrune(D1 + 3 * DAY, 1, 0); // D1's hourly rows are gone; only its daily row is left
+    assert.equal(s.history(110, "2840", 0, "hourly").length, 0);
+    s.saveGameScan(meta("late", D1 + 5 * HOUR), snap([item("2840", 1, 1)]), kindsOf({ "2840": "c" }));
+    assert.deepEqual(rows(dbPath, "SELECT low, median, avg_median FROM daily"), [{ low: 50, median: 150, avg_median: 150 }]);
+  });
+});
+
+test("a game-only house's days are rolled into daily and not counted twice", () => {
+  withStore((dbPath, open) => {
+    const s = open();
+    s.saveGameScan(meta("a", D1 + 1 * HOUR), snap([item("2840", 10, 10)]), kindsOf({ "2840": "c" }));
+    s.saveGameScan(meta("b", D1 + 2 * HOUR), snap([item("2840", 30, 30)]), kindsOf({ "2840": "c" }));
+    s.rollupAndPrune(D1 + DAY + HOUR, 0, 0);
+    assert.deepEqual(rows(dbPath, "SELECT day, low, median, avg_median FROM daily"), [{ day: D1 / DAY, low: 10, median: 20, avg_median: 20 }]);
+    // The game rows are still kept, so the daily row must not count as well.
+    assert.deepEqual(s.allMediansSince(110, D1).get("2840"), { median: 20, days: 1, hours: 2 });
+    assert.deepEqual(s.medianSince(110, ["2840"], D1).get("2840"), { median: 20, days: 1, hours: 2 });
   });
 });
