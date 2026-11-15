@@ -163,6 +163,7 @@ The project will be published on GitHub for other players to download, so nothin
 - SQLite via built-in `node:sqlite`, which requires Node ≥ 22.13.
 - Poll every 15 min with conditional requests.
 - Deal threshold 30% below 7-day median, 3 days of history minimum.
+  - Update 2026-11-15: the minimum is now 24 hours of history (one per hourly snapshot, a daily rollup counts as 24), parameter `min_hours`. Snapshots come hourly, so a day of them is enough for the baseline; counting calendar days made the wait needlessly long.
 - Variants (random suffixes) tracked separately.
 
 ## Left to the builder

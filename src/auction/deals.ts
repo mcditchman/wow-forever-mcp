@@ -15,7 +15,8 @@ export interface Deal {
 
 export interface DealOpts {
   threshold: number;
-  minDays: number;
+  /** Hours of price history an item needs (one per hourly snapshot). */
+  minHours: number;
   /** Per-unit price cap in copper. */
   maxPrice?: number;
   flip?: boolean;
@@ -26,13 +27,13 @@ export interface DealOpts {
 /** Ladder steps priced at or below median x (1 - threshold); each item yields its cheapest such step. */
 export function findDeals(
   latestLadders: Map<string, LadderStep[]>,
-  medians: Map<string, { median: number; days: number }>,
+  medians: Map<string, { median: number; hours: number }>,
   opts: DealOpts,
 ): Deal[] {
   const deals: Deal[] = [];
   for (const [itemKey, steps] of latestLadders) {
     const m = medians.get(itemKey);
-    if (!m || m.days < opts.minDays || m.median <= 0) continue;
+    if (!m || m.hours < opts.minHours || m.median <= 0) continue;
     const limit = m.median * (1 - opts.threshold);
     const qualifying = steps
       .filter((s) => s.price > 0 && s.price <= limit)

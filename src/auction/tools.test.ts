@@ -154,7 +154,7 @@ test("get_price_history retention note and default granularity follow cfg.hourly
   assert.equal(short.notes, undefined);
 });
 
-test("find_auction_deals skips short history and says so, then finds a deal with min_days 0", async () => {
+test("find_auction_deals skips short history and says so, then finds a deal with min_hours 0", async () => {
   const { deps, store } = setup();
   const now = Date.now();
   const mk = (low: number) => ({
@@ -167,8 +167,8 @@ test("find_auction_deals skips short history and says so, then finds a deal with
   const r: any = await findAuctionDeals(deps, { house: 113 });
   assert.equal(r.skipped_short_history, 1);
   assert.deepEqual(r.deals, []);
-  assert.match(r.note, /not enough history yet \(need 3 days\)/);
-  const r2: any = await findAuctionDeals(deps, { house: 113, min_days: 0, flip: true });
+  assert.match(r.note, /not enough history yet \(need 24 hours\)/);
+  const r2: any = await findAuctionDeals(deps, { house: 113, min_hours: 0, flip: true });
   assert.equal(r2.deals.length, 1);
   assert.equal(r2.deals[0].name, "Copper Bar");
   assert.equal(r2.deals[0].discount, "-50%");
@@ -212,4 +212,19 @@ test("get_auction_houses names each house's ruleset where it is confirmed", asyn
   const house = (id: number) => r.houses.find((h: any) => h.id === id);
   assert.equal(house(114)?.ruleset, "Normal");
   assert.equal(house(113)?.ruleset, "unconfirmed");
+});
+
+test("find_auction_deals needs only a day of hourly snapshots by default", async () => {
+  const { deps, store } = setup();
+  const now = Date.now();
+  const mk = (low: number) => ({
+    items: [{ itemKey: "2840", itemId: 2840, low, median: low, quantity: 5, listings: 1 }],
+    ladders: new Map([["2840", [{ price: low, quantity: 5 }]]]),
+  });
+  for (let h = 24; h >= 2; h--) store.saveSnapshot(113, "commodities", now - h * 3_600_000, mk(1000));
+  store.saveSnapshot(113, "commodities", now - 3_600_000, mk(500));
+  const r: any = await findAuctionDeals(deps, { house: 113 });
+  assert.equal(r.skipped_short_history, 0);
+  assert.equal(r.deals.length, 1);
+  assert.equal(r.deals[0].discount, "-50%");
 });

@@ -354,20 +354,20 @@ test("daily rollup uses mean of medians for avg and medianSince blends hourly an
     assert.equal(s.history(110, "2840", 0, "hourly").length, 2);
     const m = s.medianSince(110, ["2840", "missing"], d1).get("2840");
     // daily median d1 = 200, hourly medians d2 = 400, 600 -> median of [200,400,600] = 400
-    assert.deepEqual(m, { median: 400, days: 2 });
+    assert.deepEqual(m, { median: 400, days: 2, hours: 26 }); // a daily rollup stands for 24 hours
     assert.equal(s.medianSince(110, ["missing"], d1).size, 0);
   });
 });
 
-test("medianSince days counts distinct days with data", () => {
+test("medianSince counts distinct days and hours (snapshots) with data", () => {
   withStore((_p, open) => {
     const s = open();
     const base = Date.UTC(2026, 0, 1);
     s.saveSnapshot(110, "commodities", base + HOUR, snap([item("2840", 1, 10)]));
     s.saveSnapshot(110, "commodities", base + 5 * HOUR, snap([item("2840", 1, 30)]));
     s.saveSnapshot(110, "commodities", base + DAY + HOUR, snap([item("2840", 1, 20)]));
-    assert.deepEqual(s.medianSince(110, ["2840"], base).get("2840"), { median: 20, days: 2 });
-    assert.deepEqual(s.medianSince(110, ["2840"], base + DAY).get("2840"), { median: 20, days: 1 });
+    assert.deepEqual(s.medianSince(110, ["2840"], base).get("2840"), { median: 20, days: 2, hours: 3 });
+    assert.deepEqual(s.medianSince(110, ["2840"], base + DAY).get("2840"), { median: 20, days: 1, hours: 1 });
   });
 });
 
@@ -417,7 +417,7 @@ test("allMediansSince matches medianSince for every key", () => {
       assert.deepEqual([...all.keys()].sort(), ["100", "2840"].filter((k) => s.medianSince(110, [k], from).has(k)));
       for (const k of ["2840", "100"]) assert.deepEqual(all.get(k), s.medianSince(110, [k], from).get(k));
     }
-    assert.deepEqual(s.allMediansSince(110, d1).get("2840"), { median: 400, days: 2 });
+    assert.deepEqual(s.allMediansSince(110, d1).get("2840"), { median: 400, days: 2, hours: 26 });
   });
 });
 

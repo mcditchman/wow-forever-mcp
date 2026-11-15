@@ -18,6 +18,10 @@ export type LatestRow = ItemSummary & { at: number; listedNow: boolean };
 
 const DAY = 86_400_000;
 const DAY_S = 86_400;
+/** A daily rollup summarises a day of hourly snapshots, so it counts as 24 hours of history. */
+const HOURS_PER_DAILY = 24;
+/** A median over a window: its value, distinct UTC days with data, and hours of history. */
+export type MedianStat = { median: number; days: number; hours: number };
 const ENDPOINTS: Endpoint[] = ["main", "commodities"];
 const EP_CODE: Record<Endpoint, number> = { main: 0, commodities: 1 };
 /** Bump when the schema changes; an older DB is dropped and recreated (no users to migrate yet). */
@@ -64,8 +68,8 @@ export const STORE_SQL = {
     WHERE k.house=?1 GROUP BY k.item_key`,
   pruneHourly: "DELETE FROM hourly WHERE key_id IN (SELECT id FROM keys WHERE house=?1) AND at_s<?2",
   pruneDaily: "DELETE FROM daily WHERE key_id IN (SELECT id FROM keys WHERE house=?1) AND day<?2",
-  /** Per key: hourly medians since ?2 (seconds) and the number of distinct UTC days they cover. */
-  mediansHourly: `SELECT k.item_key AS item_key, group_concat(hourly.median) AS medians, COUNT(DISTINCT hourly.at_s/${DAY_S}) AS days
+  /** Per key: hourly medians since ?2 (seconds), how many there are, and the number of distinct UTC days they cover. */
+  mediansHourly: `SELECT k.item_key AS item_key, group_concat(hourly.median) AS medians, COUNT(*) AS n, COUNT(DISTINCT hourly.at_s/${DAY_S}) AS days
     FROM keys k JOIN hourly ON hourly.key_id=k.id AND hourly.at_s>=?2
     WHERE k.house=?1 GROUP BY k.item_key`,
   /** Per key: daily medians since day ?2, only for days before the key's oldest hourly row (no day counts twice). */
@@ -341,10 +345,11 @@ export class AuctionStore {
 
   /**
    * Median of every hourly median since `fromMs` (one value per snapshot), plus the daily medians of
-   * days before the key's oldest hourly row; `days` counts distinct UTC days with data.
+   * days before the key's oldest hourly row; `days` counts distinct UTC days with data and `hours` the
+   * hours of history (one per hourly snapshot, 24 per daily rollup).
    */
-  medianSince(house: number, itemKeys: string[], fromMs: number): Map<string, { median: number; days: number }> {
-    const out = new Map<string, { median: number; days: number }>();
+  medianSince(house: number, itemKeys: string[], fromMs: number): Map<string, MedianStat> {
+    const out = new Map<string, MedianStat>();
     const oldest = this.st("SELECT MIN(at_s) AS m FROM hourly WHERE key_id=?");
     const dailyStmt = this.st("SELECT day, median FROM daily WHERE key_id=? AND day>=? AND day<?");
     const hourlyStmt = this.st("SELECT at_s, median FROM hourly WHERE key_id=? AND at_s>=?");
@@ -353,18 +358,21 @@ export class AuctionStore {
       if (id === undefined) continue;
       const values: number[] = [];
       const days = new Set<number>();
+      let hours = 0;
       const m = (oldest.get(id) as Row).m;
       const dailyLimit = m === null || m === undefined ? MAX_SAFE : Math.floor(Number(m) / DAY_S);
       for (const r of dailyStmt.iterate(id, dayNum(fromMs), dailyLimit) as Iterable<Row>) {
         values.push(Number(r.median));
         days.add(Number(r.day));
+        hours += HOURS_PER_DAILY;
       }
       for (const r of hourlyStmt.iterate(id, toS(fromMs)) as Iterable<Row>) {
         values.push(Number(r.median));
         days.add(Math.floor(Number(r.at_s) / DAY_S));
+        hours++;
       }
       if (values.length === 0) continue;
-      out.set(key, { median: median(values), days: days.size });
+      out.set(key, { median: median(values), days: days.size, hours });
     }
     return out;
   }
@@ -396,25 +404,27 @@ export class AuctionStore {
   }
 
   /** `medianSince` for every key of the house: two grouped, index-driven queries, streamed. */
-  allMediansSince(house: number, fromMs: number): Map<string, { median: number; days: number }> {
+  allMediansSince(house: number, fromMs: number): Map<string, MedianStat> {
     const daily = new Map<string, { values: number[]; days: number }>();
     for (const r of this.st(STORE_SQL.mediansDaily).iterate(house, dayNum(fromMs)) as Iterable<Row>) {
       daily.set(String(r.item_key), { values: numbers(r.medians), days: Number(r.days) });
     }
-    const out = new Map<string, { median: number; days: number }>();
+    const out = new Map<string, MedianStat>();
     for (const r of this.st(STORE_SQL.mediansHourly).iterate(house, toS(fromMs)) as Iterable<Row>) {
       const key = String(r.item_key);
       const values = numbers(r.medians);
       let days = Number(r.days);
+      let hours = Number(r.n);
       const d = daily.get(key);
       if (d) {
         for (const v of d.values) values.push(v);
         days += d.days; // daily days are all before the oldest hourly day, so they never overlap
+        hours += d.days * HOURS_PER_DAILY;
         daily.delete(key);
       }
-      out.set(key, { median: median(values), days });
+      out.set(key, { median: median(values), days, hours });
     }
-    for (const [key, d] of daily) out.set(key, { median: median(d.values), days: d.days });
+    for (const [key, d] of daily) out.set(key, { median: median(d.values), days: d.days, hours: d.days * HOURS_PER_DAILY });
     return out;
   }
 

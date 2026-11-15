@@ -29,6 +29,8 @@ export interface AuctionDeps {
 }
 
 const DAY = 86_400_000;
+/** Snapshots come hourly, so a day of them gives a usable 7-day median baseline. */
+const DEAL_MIN_HOURS = 24;
 
 export interface HouseArgs {
   house?: string | number;
@@ -212,7 +214,7 @@ export async function getPriceHistory(deps: AuctionDeps, args: PriceHistoryArgs)
 
 export interface DealsArgs extends HouseArgs {
   threshold?: number;
-  min_days?: number;
+  min_hours?: number;
   max_price_copper?: number;
   flip?: boolean;
   limit?: number;
@@ -226,7 +228,7 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
   const last = store.lastSnapshot(house.id);
   if (last === undefined) return { house: houseOut, status: "no data yet" };
   const threshold = args.threshold ?? 0.3;
-  const minDays = args.min_days ?? 3;
+  const minHours = args.min_hours ?? DEAL_MIN_HOURS;
   const limit = args.limit ?? 20;
   const flip = args.flip ?? false;
   const from = Date.now() - 7 * DAY;
@@ -236,11 +238,11 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
   let skipped = 0;
   for (const key of ladders.keys()) {
     const m = medians.get(key);
-    if (!m || m.days < minDays) skipped++;
+    if (!m || m.hours < minHours) skipped++;
   }
   const deals = findDeals(ladders, medians, {
     threshold,
-    minDays,
+    minHours,
     maxPrice: args.max_price_copper,
     flip,
     stability,
@@ -277,7 +279,7 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
   const notes: string[] = [];
   if (flip) notes.push("Blizzard provides no sales data; resale speed is unknown.");
   if (deals.length === 0 && ladders.size > 0 && skipped === ladders.size) {
-    notes.push(`not enough history yet (need ${minDays} days)`);
+    notes.push(`not enough history yet (need ${minHours} hours)`);
   }
   if (notes.length) out.note = flip && notes.length === 1 ? notes[0] : notes.join(" ");
   return out;
@@ -329,7 +331,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
     "Find items currently listed well below their 7-day median price. Each item shows its cheapest qualifying step (price, quantity at that price, how many deeper steps also qualify). With flip=true, also shows resale value after the 5% cut, profit each, supply below resale, and price stability. Items with too little history are skipped.",
     {
       threshold: z.number().min(0).max(1).optional().describe("Minimum discount vs the 7-day median (default 0.30)"),
-      min_days: z.number().int().min(0).optional().describe("Minimum days of history (default 3)"),
+      min_hours: z.number().int().min(0).optional().describe(`Minimum hours of price history, one per hourly snapshot (default ${DEAL_MIN_HOURS}, about a day)`),
       max_price_copper: z.number().int().min(0).optional().describe("Per-unit price cap in copper"),
       flip: z.boolean().optional().describe("Show resale profit after the auction house cut"),
       limit: z.number().int().min(1).optional().describe("Max deals (default 20)"),
