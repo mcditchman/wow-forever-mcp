@@ -9,7 +9,7 @@ import { findDeals } from "./deals.js";
 import { registerCraftTools } from "./craftTools.js";
 import type { ItemNames } from "./items.js";
 import type { RecipeBook } from "./recipes.js";
-import { LAST_SKIPS, findSaveFiles, importGameScans } from "./gameImport.js";
+import { LAST_SKIPS, changedSaveFiles, findSaveFiles, importGameScans } from "./gameImport.js";
 import type { AuctionStore, PriceSource } from "./store.js";
 import { noteToolUse } from "./schedule.js";
 import { backgroundJobStatus } from "./tray.js";
@@ -27,8 +27,17 @@ export interface AuctionDeps {
   defaultCharacter?: { name: string; surname: string };
   /** Which background job get_auction_houses describes (default: this OS). */
   platform?: NodeJS.Platform;
-  /** Imports new in-game scans; the tool wrapper awaits it before each auction tool runs. Never throws (see gameImporter). */
-  importGame?: () => Promise<void>;
+  /**
+   * Imports new in-game scans; the tool wrapper awaits it before each auction tool runs. Never throws
+   * (see gameImporter). Resolves to the number of save files found, when it got that far.
+   */
+  importGame?: () => Promise<GameImportStatus | void>;
+  /** Where the tool wrapper logs import errors (default: stderr with the server's prefix). */
+  log?: (m: string) => void;
+}
+
+export interface GameImportStatus {
+  saveFiles: number;
 }
 
 const stderr = (m: string) => console.error(`[wow-forever-mcp] ${m}`);
@@ -55,42 +64,56 @@ export interface GameImporterOptions {
 }
 
 /**
- * `AuctionDeps.importGame`: imports new scans from the addon's save files. Without a save file it
- * returns before resolving houses (which may ask Blizzard for the house index); with one, the house
- * list comes from resolveHouses' cache, which the tool's own pickHouse reuses. Never throws: an error
- * (a busy DB, a failed house lookup) is logged once per distinct message.
+ * `AuctionDeps.importGame`: imports new scans from the addon's save files. It stats each save file
+ * once, and resolves houses (which may ask Blizzard for the house index) only when one changed since
+ * the last import; the house list then comes from resolveHouses' cache, which pickHouse reuses.
+ * Never throws: an error (a busy DB, a failed house lookup) is logged once per distinct message.
  */
-export function gameImporter(o: GameImporterOptions): () => Promise<void> {
+export function gameImporter(o: GameImporterOptions): () => Promise<GameImportStatus | void> {
   const log = o.log ?? stderr;
   const logError = onceLogger(log);
   return async () => {
     try {
       const wowDir = o.cfg.wowDir;
-      if (!wowDir || findSaveFiles(wowDir).length === 0) return;
-      const { all } = await resolveHouses(o.api, o.store, o.cfg, o.defaultCharacter);
-      importGameScans({ store: o.store, houses: all, wowDir, region: o.region, hourlyDays: o.cfg.hourlyDays, dailyDays: o.cfg.dailyDays, log });
+      if (!wowDir) return { saveFiles: 0 };
+      const { count, changed } = changedSaveFiles(o.store, wowDir);
+      if (changed.length > 0) {
+        const { all } = await resolveHouses(o.api, o.store, o.cfg, o.defaultCharacter);
+        importGameScans({
+          store: o.store,
+          houses: all,
+          wowDir,
+          files: changed,
+          region: o.region,
+          hourlyDays: o.cfg.hourlyDays,
+          dailyDays: o.cfg.dailyDays,
+          log,
+        });
+      }
+      return { saveFiles: count };
     } catch (e) {
       logError(`in-game scan import failed: ${errorText(e)}`);
     }
   };
 }
 
-/** Errors that escape an `importGame` (it shouldn't throw, but the tool must answer anyway). */
-const logImportError = onceLogger(stderr);
-
 /**
- * Where the house's current prices come from, with their age in whole minutes: the newer of the two
- * endpoints' current sources. "no data yet" when there is none (the tools answer "no data yet" before asking).
+ * Where the house's current prices come from, with their age in whole minutes. When one endpoint's
+ * current source is an in-game scan and the other's a Blizzard snapshot, both, per endpoint; otherwise
+ * the newer source. "no data yet" when there is none (the tools answer "no data yet" before asking).
  */
 export function pricesFrom(store: AuctionStore, houseId: number, nowMs: number): string {
-  let src: PriceSource | undefined;
-  for (const ep of ["main", "commodities"] as const) {
-    const s = store.currentSource(houseId, ep);
-    if (s && (!src || s.at > src.at)) src = s;
+  const label = (s: PriceSource) => {
+    const n = Math.max(0, Math.floor((nowMs - s.at) / 60_000));
+    return s.kind === "game" ? `in-game scan by ${s.character}, ${n} min ago` : `Blizzard snapshot, ${n} min ago`;
+  };
+  const main = store.currentSource(houseId, "main");
+  const commodities = store.currentSource(houseId, "commodities");
+  if (main && commodities && main.kind !== commodities.kind) {
+    return `${label(main)} (gear and other items); ${label(commodities)} (materials and other stackables)`;
   }
-  if (!src) return "no data yet";
-  const n = Math.max(0, Math.floor((nowMs - src.at) / 60_000));
-  return src.kind === "game" ? `in-game scan by ${src.character}, ${n} min ago` : `Blizzard snapshot, ${n} min ago`;
+  const newer = main && commodities ? (commodities.at > main.at ? commodities : main) : (main ?? commodities);
+  return newer ? label(newer) : "no data yet";
 }
 
 /** The recently skipped in-game scans (meta written by importGameScans), read defensively. */
@@ -371,14 +394,19 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
 
 export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void {
   const { api, store, cfg, defaultCharacter } = deps;
+  /** Errors that escape `importGame` (it shouldn't throw, but the tool must answer anyway), once each. */
+  const logImportError = onceLogger(deps.log ?? stderr);
+  /** Save files counted by the latest call's import, for get_auction_houses. */
+  let saveFiles: number | undefined;
   // Every auction tool call counts as use; the scheduled job switches itself off after IDLE_DAYS without one.
   const tool = (<S extends z.ZodRawShape>(name: string, description: string, shape: S, run: (a: z.infer<z.ZodObject<S>>) => Promise<unknown>) =>
     untracked(name, description, shape, async (a) => {
       noteToolUse(store);
       // Scans sent from the game since the last call count before the tool answers.
       try {
-        await deps.importGame?.();
+        saveFiles = (await deps.importGame?.())?.saveFiles;
       } catch (e) {
+        saveFiles = undefined;
         logImportError(`in-game scan import failed: ${errorText(e)}`);
       }
       return run(a);
@@ -477,7 +505,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
         background_job: backgroundJobStatus(deps.platform ?? process.platform, store, now),
         game_scans: {
           wow_dir: cfg.wowDir || null,
-          save_files: cfg.wowDir ? findSaveFiles(cfg.wowDir).length : 0,
+          save_files: saveFiles ?? (cfg.wowDir ? findSaveFiles(cfg.wowDir).length : 0),
           recent_skips: recentSkips(store),
         },
       };

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { findSaveFiles, importGameScans } from "./gameImport.js";
+import { changedSaveFiles, findSaveFiles, importGameScans } from "./gameImport.js";
 import type { GameScanRecord } from "./gameFormat.js";
 import type { HouseInfo } from "./houses.js";
 import { AuctionStore } from "./store.js";
@@ -67,6 +67,24 @@ function withWow(fn: (c: Ctx) => void): void {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test("changedSaveFiles lists only save files changed since their last import", () => {
+  withWow(({ wowDir, store, write, run }) => {
+    assert.deepEqual(changedSaveFiles(store, wowDir), { count: 0, changed: [] });
+    const a = write("ACC1", savedVariables([scan()]));
+    write("ACC1", savedVariables([scan()]), "WoWForeverMCP.lua.bak");
+    const first = changedSaveFiles(store, wowDir);
+    assert.equal(first.count, 1);
+    assert.deepEqual(first.changed.map((f) => f.path), [a]);
+    importGameScans({ store, houses: HOUSES, wowDir, region: "us", hourlyDays: 30, dailyDays: 365, log: () => {}, nowMs: NOW, files: first.changed });
+    assert.equal(store.hasGameScan("s1"), true);
+    assert.deepEqual(changedSaveFiles(store, wowDir), { count: 1, changed: [] });
+    const b = write("ACC2", savedVariables([scan({ id: "s2" })]));
+    assert.deepEqual(changedSaveFiles(store, wowDir).changed.map((f) => f.path), [b]);
+    run();
+    assert.deepEqual(changedSaveFiles(store, wowDir), { count: 2, changed: [] });
+  });
+});
 
 test("imports finished scans from every account folder once", () => {
   withWow(({ wowDir, store, logs, write, run }) => {

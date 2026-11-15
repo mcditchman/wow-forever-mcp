@@ -29,10 +29,21 @@ export interface GameImportOptions {
   dailyDays: number;
   log: (m: string) => void;
   nowMs?: number;
+  /** The save files to read, from `changedSaveFiles` (default: stat every save file under `wowDir` now). */
+  files?: SaveFileStat[];
 }
 
+export interface SaveFileStat {
+  path: string;
+  mtimeMs: number;
+  size: number;
+}
+
+const fileKey = (f: SaveFileStat) => `game_file:${f.path}`;
+const fileSig = (f: SaveFileStat) => `${f.mtimeMs}:${f.size}`;
+
 /** Every account's save file with its stat (one stat per file); [] when any directory is missing. */
-function saveFileStats(wowDir: string): { path: string; mtimeMs: number; size: number }[] {
+function saveFileStats(wowDir: string): SaveFileStat[] {
   const root = join(wowDir, "_forever_", "WTF", "Account");
   let accounts;
   try {
@@ -40,7 +51,7 @@ function saveFileStats(wowDir: string): { path: string; mtimeMs: number; size: n
   } catch {
     return [];
   }
-  const out: { path: string; mtimeMs: number; size: number }[] = [];
+  const out: SaveFileStat[] = [];
   for (const a of accounts) {
     if (!a.isDirectory()) continue;
     const path = join(root, a.name, "SavedVariables", SAVE_FILE);
@@ -58,6 +69,15 @@ function saveFileStats(wowDir: string): { path: string; mtimeMs: number; size: n
 /** Every `_forever_/WTF/Account/<account>/SavedVariables/WoWForeverMCP.lua` (never `.bak`). */
 export function findSaveFiles(wowDir: string): string[] {
   return saveFileStats(wowDir).map((f) => f.path);
+}
+
+/**
+ * One stat per save file: how many there are, and those whose size or mtime differs from the last
+ * import (pass them to `importGameScans` as `files`). Nothing changed means nothing to import.
+ */
+export function changedSaveFiles(store: Pick<AuctionStore, "getMeta">, wowDir: string): { count: number; changed: SaveFileStat[] } {
+  const all = saveFileStats(wowDir);
+  return { count: all.length, changed: all.filter((f) => store.getMeta(fileKey(f)) !== fileSig(f)) };
 }
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -97,9 +117,9 @@ export function importGameScans(o: GameImportOptions): GameImportResult {
     result.imported.push({ house: mapped.house, scanId, atMs: meta.atMs, auctions: meta.auctions, character: meta.character });
   };
 
-  for (const f of saveFileStats(o.wowDir)) {
-    const key = `game_file:${f.path}`;
-    const sig = `${f.mtimeMs}:${f.size}`;
+  for (const f of o.files ?? saveFileStats(o.wowDir)) {
+    const key = fileKey(f);
+    const sig = fileSig(f);
     if (store.getMeta(key) === sig) continue;
     let scans: GameScanRecord[];
     try {

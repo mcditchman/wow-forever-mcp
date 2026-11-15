@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as fmt from "../format.js";
+import { clearHouseCache } from "./houses.js";
 import { AuctionStore } from "./store.js";
 import {
   characterArg,
@@ -278,7 +279,7 @@ test("get_item_prices says a Blizzard snapshot is the source, in whole minutes",
   assert.equal(r.prices_from, "Blizzard snapshot, 41 min ago");
 });
 
-test("pricesFrom uses the newer endpoint's source", () => {
+test("pricesFrom names the newer source, or both when the endpoints' sources differ", () => {
   const { store } = setup();
   const now = Date.UTC(2026, 10, 15, 12);
   assert.equal(pricesFrom(store, 113, now), "no data yet");
@@ -286,7 +287,10 @@ test("pricesFrom uses the newer endpoint's source", () => {
   store.saveSnapshot(113, "commodities", now - 10 * MIN, { items: [], ladders: new Map() });
   assert.equal(pricesFrom(store, 113, now), "Blizzard snapshot, 10 min ago");
   gameScan(store, "g1", now - 20 * MIN, { "2840": 5 }); // newer than main's snapshot only
-  assert.equal(pricesFrom(store, 113, now), "Blizzard snapshot, 10 min ago");
+  assert.equal(
+    pricesFrom(store, 113, now),
+    "in-game scan by Zug, 20 min ago (gear and other items); Blizzard snapshot, 10 min ago (materials and other stackables)",
+  );
   gameScan(store, "g2", now - 3 * MIN - 59_000, { "2840": 5 }, "Thrall");
   assert.equal(pricesFrom(store, 113, now), "in-game scan by Thrall, 3 min ago");
 });
@@ -332,12 +336,30 @@ test("find_auction_deals finds a deal from the game scan", async () => {
   assert.equal(r.as_of, new Date(at).toISOString());
 });
 
-test("a failing importGame does not fail the tool", async () => {
+test("find_auction_deals names both sources when main is from a game scan and commodities from Blizzard", async () => {
+  const { deps, store } = setup();
+  const now = Date.now();
+  snap(store, now - HOUR, [["4417", 900, 900]]); // main
+  gameScan(store, "g1", Math.floor((now - 10 * MIN) / 1000) * 1000, { "2840": 40 });
+  store.saveSnapshot(113, "commodities", now - 2 * MIN, {
+    items: [{ itemKey: "2840", itemId: 2840, low: 50, median: 50, quantity: 5, listings: 1 }],
+    ladders: new Map([["2840", [{ price: 50, quantity: 5 }]]]),
+  });
+  const r: any = await findAuctionDeals(deps, { house: 113 });
+  assert.equal(
+    r.prices_from,
+    "in-game scan by Zug, 10 min ago (gear and other items); Blizzard snapshot, 2 min ago (materials and other stackables)",
+  );
+});
+
+test("a failing importGame does not fail the tool, and its error is logged once", async () => {
   const { deps, store } = setup();
   snap(store, Date.now() - HOUR, [["2840", 900, 900]]);
   let calls = 0;
+  const logs: string[] = [];
   const call = handlersFor({
     ...deps,
+    log: (m) => logs.push(m),
     importGame: async () => {
       calls++;
       throw new Error("database is locked");
@@ -345,7 +367,9 @@ test("a failing importGame does not fail the tool", async () => {
   });
   const r = await call("get_item_prices", { items: [2840], house: 113 });
   assert.equal(r.items[0].low, "0g 9s 0c");
-  assert.equal(calls, 1);
+  await call("get_item_prices", { items: [2840], house: 113 });
+  assert.equal(calls, 2);
+  assert.deepEqual(logs, ["in-game scan import failed: database is locked"]);
 });
 
 test("every auction tool imports in-game scans before it answers", async () => {
@@ -389,6 +413,9 @@ test("get_auction_houses reports each house's last in-game scan and the save fil
   store.setMeta("game_last_skips", "{not json");
   const bad = await handlersFor({ ...deps, cfg: { ...deps.cfg, wowDir: "" } })("get_auction_houses");
   assert.deepEqual(bad.game_scans, { wow_dir: null, save_files: 0, recent_skips: [] });
+  // With an importer, the count comes from its stat of the save files rather than another one.
+  const counted = await handlersFor({ ...deps, cfg: { ...deps.cfg, wowDir: dir }, importGame: async () => ({ saveFiles: 7 }) })("get_auction_houses");
+  assert.equal(counted.game_scans.save_files, 7);
 });
 
 /** A SavedVariables file with one finished Horde scan on the Normal ruleset (see gameImport.test.ts). */
@@ -404,7 +431,7 @@ function saveFile(dir: string, endedAtS: number): void {
   writeFileSync(join(sv, "WoWForeverMCP.lua"), `WOWFOREVERMCP_DB = {\n\t["version"] = 1,\n\t["scans"] = {\n\t\t{\n${body}\n\t\t}, -- [1]\n\t},\n}\n`);
 }
 
-test("gameImporter imports a save file, and skips the house lookup when there is none", async () => {
+test("gameImporter imports a save file, and looks up houses only when a save file changed", async () => {
   const { deps, store } = setup();
   const horde = { auctions: [{ id: 113, name: "Horde Auction House" }, { id: 114, name: "Horde Auction House" }] };
   let lookups = 0;
@@ -412,12 +439,19 @@ test("gameImporter imports a save file, and skips the house lookup when there is
   const dir = mkdtempSync(join(tmpdir(), "wow-"));
   const logs: string[] = [];
   const run = gameImporter({ api, store, cfg: { ...deps.cfg, houses: [114], wowDir: dir }, region: "us", log: (m) => logs.push(m) });
-  await run();
+  assert.deepEqual(await run(), { saveFiles: 0 });
   assert.equal(lookups, 0);
   saveFile(dir, Math.floor(Date.now() / 1000) - 120);
-  await run();
+  assert.deepEqual(await run(), { saveFiles: 1 });
   assert.equal(lookups, 1);
   assert.equal(store.lastGameScan(114)?.character, "Zug");
+  // Nothing changed since: no house lookup, even with the house cache cleared.
+  clearHouseCache();
+  assert.deepEqual(await run(), { saveFiles: 1 });
+  assert.equal(lookups, 1);
+  saveFile(dir, Math.floor(Date.now() / 1000) - 60); // rewritten: looked up again
+  await run();
+  assert.equal(lookups, 2);
   assert.equal(logs.length, 0, logs.join("; "));
   await gameImporter({ api, store, cfg: { ...deps.cfg, wowDir: "" }, region: "us", log: (m) => logs.push(m) })();
   assert.equal(logs.length, 0, logs.join("; "));
