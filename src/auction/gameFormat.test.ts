@@ -11,6 +11,7 @@ const fengari = require("fengari");
 const { lua, lauxlib, lualib, to_luastring, to_jsstring } = fengari;
 
 const ENCODE_LUA = fileURLToPath(new URL("../../addon/WoWForeverMCP/Encode.lua", import.meta.url));
+const SETTINGS_LUA = fileURLToPath(new URL("../../addon/WoWForeverMCP/Settings.lua", import.meta.url));
 
 /** Runs a Lua chunk after loading Encode.lua; the chunk's `return` value (a string) comes back. */
 function runLua(chunk: string): string {
@@ -139,4 +140,85 @@ test("encoder prints prices above 2^31 copper as plain integers", () => {
     return agg:Encode()
   `);
   assert.equal(encoded, "19019|i|3000000000:1:1");
+});
+
+// ---- Settings.lua: pure defaults, retention and chat rules
+
+/** Runs a Lua chunk after loading Encode.lua and Settings.lua; the chunk returns a string. */
+function runSettings(chunk: string): string {
+  const L = lauxlib.luaL_newstate();
+  lualib.luaL_openlibs(L);
+  const source = readFileSync(ENCODE_LUA, "utf8") + "\n" + readFileSync(SETTINGS_LUA, "utf8") + "\n" + chunk;
+  const status = lauxlib.luaL_dostring(L, to_luastring(source));
+  if (status !== lua.LUA_OK) throw new Error(to_jsstring(lua.lua_tostring(L, -1)));
+  return to_jsstring(lua.lua_tostring(L, -1));
+}
+
+const SHOW = `local function show(s) return string.format("%s|%s|%s|%.0f", tostring(s.autoScan), tostring(s.passive), s.chat, s.keep) end `;
+
+test("NormalizeSettings fills in the defaults", () => {
+  const defaults = "true|true|results|3";
+  assert.equal(runSettings(SHOW + `return show(WFM.DefaultSettings())`), defaults);
+  assert.equal(runSettings(SHOW + `return show(WFM.NormalizeSettings({}))`), defaults);
+  assert.equal(runSettings(SHOW + `return show(WFM.NormalizeSettings(nil))`), defaults);
+});
+
+test("NormalizeSettings clamps keep to 1-5 and rejects an unknown chat value", () => {
+  assert.equal(runSettings(SHOW + `return show(WFM.NormalizeSettings({ keep = 9, chat = "loud" }))`), "true|true|results|5");
+  assert.equal(runSettings(SHOW + `return show(WFM.NormalizeSettings({ keep = 0 }))`), "true|true|results|1");
+  assert.equal(runSettings(SHOW + `return show(WFM.NormalizeSettings({ keep = 2.7 }))`), "true|true|results|2");
+  assert.equal(runSettings(SHOW + `return show(WFM.NormalizeSettings({ keep = "x", autoScan = "yes" }))`), "true|true|results|3");
+});
+
+test("NormalizeSettings keeps valid values and fixes the table in place", () => {
+  assert.equal(
+    runSettings(SHOW + `return show(WFM.NormalizeSettings({ autoScan = false, passive = false, chat = "none", keep = 4 }))`),
+    "false|false|none|4",
+  );
+  assert.equal(runSettings(`local t = {} local r = WFM.NormalizeSettings(t) return tostring(r == t) .. t.chat`), "trueresults");
+});
+
+test("TrimScans keeps one unfinished scan and counts only finished scans against the limit", () => {
+  const run = (list: string, keep: number) =>
+    runSettings(`
+      local scans = {}
+      for id, fin in string.gmatch("${list}", "(%a+)(.)") do scans[#scans + 1] = { id = id, finished = fin == "+" } end
+      WFM.TrimScans(scans, ${keep})
+      local out = {}
+      for i, s in ipairs(scans) do out[i] = s.id end
+      return table.concat(out, ",")`);
+  // a+ b+ c+ d+: oldest finished go first
+  assert.equal(run("a+b+c+d+", 3), "b,c,d");
+  // an unfinished scan does not evict a finished one
+  assert.equal(run("a+b+c+d-", 3), "a,b,c,d");
+  // only the newest unfinished scan stays
+  assert.equal(run("a-b+c-d+", 3), "b,c,d");
+  assert.equal(run("a-b-c-", 3), "c");
+  assert.equal(run("a+b+c+d+e-", 2), "c,d,e");
+});
+
+test("ChatAllows follows the chat setting; replies to slash commands always print", () => {
+  const f = (chat: string, kind: string) => runSettings(`return tostring(WFM.ChatAllows("${chat}", "${kind}"))`);
+  assert.equal(f("all", "progress"), "true");
+  assert.equal(f("all", "result"), "true");
+  assert.equal(f("results", "progress"), "false");
+  assert.equal(f("results", "result"), "true");
+  assert.equal(f("none", "result"), "false");
+  assert.equal(f("none", "progress"), "false");
+  assert.equal(f("none", "reply"), "true");
+  assert.equal(f("all", "reply"), "true");
+});
+
+test("every addon Lua file listed in the .toc compiles", () => {
+  const dir = fileURLToPath(new URL("../../addon/WoWForeverMCP/", import.meta.url));
+  const files = readFileSync(dir + "WoWForeverMCP.toc", "utf8")
+    .split(/\r?\n/)
+    .filter((line) => /\.lua$/.test(line.trim()))
+    .map((line) => line.trim());
+  assert.deepEqual(files, ["Encode.lua", "Settings.lua", "Core.lua", "Options.lua"]);
+  for (const file of files) {
+    const L = lauxlib.luaL_newstate();
+    const status = lauxlib.luaL_loadstring(L, to_luastring(readFileSync(dir + file, "utf8")));
+    assert.equal(status, lua.LUA_OK, `${file}: ${status === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(L, -1))}`);
+  }
 });

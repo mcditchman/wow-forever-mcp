@@ -1,0 +1,191 @@
+-- The options panel: Options > AddOns > WoW Forever MCP (or /wf options). Built once when the
+-- addon loads; the widgets are only refreshed when the panel is shown or a scan changes the status.
+-- Settings live in WOWFOREVERMCP_DB.settings (defaults and limits: Settings.lua).
+-- Lua 5.1: no goto, no //.
+local NAME = "WoW Forever MCP"
+
+local CHAT_CHOICES = {
+  { value = "all", label = "Everything" },
+  { value = "results", label = "Scan results only" },
+  { value = "none", label = "Nothing" },
+}
+local KEEP_CHOICES = {
+  { value = 1, label = "1" }, { value = 2, label = "2" }, { value = 3, label = "3" },
+  { value = 4, label = "4" }, { value = 5, label = "5" },
+}
+
+local function Warn(msg)
+  print("WF: " .. msg)
+end
+
+-- The saved settings; nil until the addon has loaded.
+local function Cfg()
+  return WOWFOREVERMCP_DB and WOWFOREVERMCP_DB.settings
+end
+
+local panel = CreateFrame("Frame")
+panel.name = NAME
+
+local widgets = {} -- refreshed from the settings by Refresh()
+
+local function Label(parent, template, text)
+  local fs = parent:CreateFontString(nil, "ARTWORK", template)
+  fs:SetText(text)
+  return fs
+end
+
+local title = Label(panel, "GameFontNormalLarge", NAME)
+title:SetPoint("TOPLEFT", 16, -16)
+
+local intro = Label(panel, "GameFontHighlight",
+  "Scans the auction house so Claude sees prices from moments ago. Changes apply at once.")
+intro:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8)
+
+-- A check box with its label to the right.
+local function CheckBox(anchor, text, key)
+  local box = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
+  box:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", -4, -8)
+  local label = Label(panel, "GameFontHighlight", text)
+  label:SetPoint("LEFT", box, "RIGHT", 4, 0)
+  box:SetScript("OnClick", function(self)
+    local cfg = Cfg()
+    if cfg then
+      cfg[key] = self:GetChecked() and true or false
+    end
+  end)
+  widgets[#widgets + 1] = function(cfg)
+    box:SetChecked(cfg[key])
+  end
+  return box
+end
+
+-- One-of-several choices as a row of check boxes that behave like radio buttons.
+local function ChoiceRow(anchor, heading, choices, key)
+  local head = Label(panel, "GameFontNormal", heading)
+  head:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 4, -12)
+  local previousLabel
+  local boxes = {}
+  for i = 1, #choices do
+    local choice = choices[i]
+    local box = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
+    if previousLabel then
+      box:SetPoint("LEFT", previousLabel, "RIGHT", 16, 0)
+    else
+      box:SetPoint("TOPLEFT", head, "BOTTOMLEFT", -4, -4)
+    end
+    local label = Label(panel, "GameFontHighlight", choice.label)
+    label:SetPoint("LEFT", box, "RIGHT", 4, 0)
+    previousLabel = label
+    box:SetScript("OnClick", function()
+      local cfg = Cfg()
+      if cfg then
+        cfg[key] = choice.value
+      end
+      for j = 1, #boxes do
+        boxes[j].box:SetChecked(cfg and cfg[key] == boxes[j].value)
+      end
+    end)
+    boxes[i] = { box = box, value = choice.value }
+  end
+  widgets[#widgets + 1] = function(cfg)
+    for j = 1, #boxes do
+      boxes[j].box:SetChecked(cfg[key] == boxes[j].value)
+    end
+  end
+  return boxes[1].box
+end
+
+local autoBox = CheckBox(intro, "Scan automatically when the auction house opens", "autoScan")
+local passiveBox = CheckBox(autoBox, "Also read copies other addons asked the game for", "passive")
+local chatRow = ChoiceRow(passiveBox, "Chat messages", CHAT_CHOICES, "chat")
+local keepRow = ChoiceRow(chatRow, "Scans to keep until sent", KEEP_CHOICES, "keep")
+
+local scanButton = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+scanButton:SetSize(120, 24)
+scanButton:SetPoint("TOPLEFT", keepRow, "BOTTOMLEFT", 4, -16)
+scanButton:SetText("Scan now")
+scanButton:SetScript("OnClick", function()
+  WFM.ScanNow()
+end)
+
+local scanHint = Label(panel, "GameFontDisableSmall", "Open the auction house to scan.")
+scanHint:SetPoint("LEFT", scanButton, "RIGHT", 8, 0)
+
+local sendButton = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+sendButton:SetSize(210, 24)
+sendButton:SetPoint("TOPLEFT", scanButton, "BOTTOMLEFT", 0, -8)
+sendButton:SetText("Send to Claude (reloads UI)")
+sendButton:SetScript("OnClick", function()
+  WFM.Send()
+end)
+
+local statusHead = Label(panel, "GameFontNormal", "Status")
+statusHead:SetPoint("TOPLEFT", sendButton, "BOTTOMLEFT", 0, -16)
+
+local statusText = Label(panel, "GameFontHighlightSmall", "")
+statusText:SetPoint("TOPLEFT", statusHead, "BOTTOMLEFT", 0, -4)
+statusText:SetPoint("RIGHT", panel, "RIGHT", -16, 0)
+statusText:SetJustifyH("LEFT")
+statusText:SetJustifyV("TOP")
+
+local function Refresh()
+  local cfg = Cfg()
+  if not cfg then
+    return
+  end
+  for i = 1, #widgets do
+    widgets[i](cfg)
+  end
+  local open = WFM.AHOpen and WFM.AHOpen()
+  scanButton:SetEnabled(open and true or false)
+  if open then
+    scanHint:Hide()
+  else
+    scanHint:Show()
+  end
+  local ok, lines = pcall(WFM.StatusLines)
+  statusText:SetText(ok and table.concat(lines, "\n") or "no status yet")
+end
+
+panel:SetScript("OnShow", Refresh)
+
+-- Core calls this after each scan, and when the auction house opens or closes.
+function WFM.OnScanChanged()
+  if panel:IsShown() then
+    Refresh()
+  end
+end
+
+---------------------------------------------------------------- registering
+
+local category
+if Settings and Settings.RegisterCanvasLayoutCategory and Settings.RegisterAddOnCategory then
+  local ok, made = pcall(Settings.RegisterCanvasLayoutCategory, panel, NAME)
+  if ok and made then
+    category = made
+    pcall(Settings.RegisterAddOnCategory, category)
+  end
+end
+local legacy = false
+if not category and type(InterfaceOptions_AddCategory) == "function" then
+  legacy = pcall(InterfaceOptions_AddCategory, panel)
+end
+if not category and not legacy then
+  Warn("this game has no options panel API; use the /wf commands instead")
+end
+
+function WFM.OpenOptions()
+  if category and Settings and Settings.OpenToCategory then
+    local id = category.GetID and category:GetID() or category.ID
+    local ok, err = pcall(Settings.OpenToCategory, id)
+    if not ok then
+      Warn("couldn't open the options panel: " .. tostring(err))
+    end
+  elseif legacy and type(InterfaceOptionsFrame_OpenToCategory) == "function" then
+    -- The first call only opens the window on the wrong page in some clients.
+    InterfaceOptionsFrame_OpenToCategory(panel)
+    InterfaceOptionsFrame_OpenToCategory(panel)
+  else
+    Warn("this game has no options panel API; use the /wf commands instead")
+  end
+end

@@ -11,7 +11,6 @@ local CHUNK = 500        -- auctions read per frame
 local LOAD_WAIT = 10     -- seconds, in total, to wait for auctions whose item isn't loaded yet
 local RETRY_EVERY = 1    -- seconds between passes over those auctions
 local SAME_COPY = 120    -- another REPLICATE_ITEM_LIST_UPDATE this soon is the same copy again
-local KEEP_SCANS = 3
 local DB_VERSION = 1
 
 -- SPIKE: settle in game. The neutral (Blackwater) auction houses: Booty Bay (Stranglethorn Vale),
@@ -45,8 +44,19 @@ local session = {
 
 ---------------------------------------------------------------- helpers
 
-local function Say(msg)
+-- kind: "progress", "result" (the default) or "reply" to a slash command; see WFM.ChatAllows.
+local function Say(msg, kind)
+  if db and db.settings and not WFM.ChatAllows(db.settings.chat, kind or "result") then
+    return
+  end
   print("WF: " .. msg)
+end
+
+-- Tells the options panel (if it is built) that the status changed.
+local function Changed()
+  if WFM.OnScanChanged then
+    pcall(WFM.OnScanChanged)
+  end
 end
 
 -- WoW may hand out "secret" values that can't be compared: treat them as missing.
@@ -339,9 +349,7 @@ local function Finish(ahStillOpen)
   rec.data = finished and r.agg:Encode() or ""
   local scans = db.scans
   scans[#scans + 1] = rec
-  while #scans > KEEP_SCANS do
-    table.remove(scans, 1)
-  end
+  WFM.TrimScans(scans, db.settings.keep)
   session.unsent = session.unsent + 1
   local seconds = GetTime() - r.clock
   session.lastRead = { total = r.total, noBuyout = r.noBuyout, seconds = seconds }
@@ -355,6 +363,7 @@ local function Finish(ahStillOpen)
   else
     Say(string.format("scan cut short (%s/%s); it won't be sent", Num(done), Num(r.total)))
   end
+  Changed()
 end
 
 -- One frame's work: first a pass over the whole copy, then passes over the unloaded ones.
@@ -417,6 +426,10 @@ local function StartRead()
     return false
   end
   local record = NewRecord(ServerTime())
+  if record.ahFaction ~= "Alliance" and record.ahFaction ~= "Horde" and record.ahFaction ~= "Neutral" then
+    Say("couldn't tell which auction house this is; scan not saved")
+    return false
+  end
   read = {
     api = api, total = total, record = record, agg = WFM.NewAggregator(),
     next = 0,            -- next 0-based index of the first pass
@@ -428,7 +441,7 @@ local function StartRead()
     clock = GetTime(),
   }
   sendAnyway = false
-  Say(string.format("scanning the %s AH\226\128\166", record.ahFaction)) -- "…"
+  Say(string.format("scanning the %s AH\226\128\166", record.ahFaction), "progress") -- "…"
   reader:SetScript("OnUpdate", Step)
   return true
 end
@@ -450,12 +463,12 @@ end
 local function AskForCopy(manual)
   local api = C_AuctionHouse
   if not (api and api.ReplicateItems) then
-    Say("this game has no C_AuctionHouse.ReplicateItems; can't scan")
+    Say("this game has no C_AuctionHouse.ReplicateItems; can't scan", manual and "reply" or "result")
     return
   end
   local ok, err = pcall(api.ReplicateItems)
   if not ok then
-    Say("asking for a scan failed: " .. tostring(err))
+    Say("asking for a scan failed: " .. tostring(err), manual and "reply" or "result")
     return
   end
   db.lastAsk = time()
@@ -473,12 +486,18 @@ local function AskForCopy(manual)
       -- Without a copy seen, the wait is unknown: say the game's limit.
       local left = CooldownLeft()
       local minutes = left > 0 and math.ceil(left / 60) or COOLDOWN / 60
-      Say(string.format("the game said not now; next full scan allowed in %.0f min", minutes))
+      Say(string.format("the game said not now; next full scan allowed in %.0f min", minutes), "reply")
     end
   end)
 end
 
 local function OnCopy()
+  -- The game answered whatever was pending, even when this is a repeat or a read is under way.
+  local ours = ask ~= nil
+  ask = nil
+  if ours then
+    session.lastAsk = "answered"
+  end
   if read then
     return -- one read at a time
   end
@@ -486,13 +505,15 @@ local function OnCopy()
   if session.readAt and now - session.readAt < SAME_COPY then
     return -- the copy just read, announced again
   end
-  local ours = ask ~= nil
-  ask = nil
   db.lastCopy = now
   if not ours then
     db.lastAsk = math.max(db.lastAsk or 0, now) -- another addon asked: its 15 minutes count for us too
+    if not db.settings.passive then
+      session.lastAsk = "another addon's copy (ignored)"
+      return
+    end
+    session.lastAsk = "another addon's copy"
   end
-  session.lastAsk = ours and "answered" or "another addon's copy"
   if ahOpen and StartRead() then
     session.readAt = now
   end
@@ -500,12 +521,13 @@ end
 
 local function OnShow()
   ahOpen = true
-  if read or ask or AutoLeft() > 0 then
+  Changed()
+  if not db.settings.autoScan or read or ask or AutoLeft() > 0 then
     return
   end
   -- A moment after opening, so the auction house's own first queries go first.
   Later(1, function()
-    if ahOpen and not read and not ask and AutoLeft() == 0 then
+    if ahOpen and db.settings.autoScan and not read and not ask and AutoLeft() == 0 then
       AskForCopy(false)
     end
   end)
@@ -514,7 +536,9 @@ end
 local function OnClosed()
   ahOpen = false
   if read then
-    Finish(false)
+    Finish(false) -- tells the panel
+  else
+    Changed()
   end
 end
 
@@ -536,31 +560,36 @@ local function Escaped(link)
   return (string.gsub(link, "|", "||"))
 end
 
-local function Status()
+-- The status block: one string per line, shown by /wf and on the options panel.
+local function StatusLines()
+  local lines = {}
+  local function Add(msg)
+    lines[#lines + 1] = msg
+  end
   local scans = db.scans
   local last = scans[#scans]
   if last then
     local data = last.data or ""
     local items = data == "" and 0 or Count(data, ";") + 1
     local commodities = Count(data, "|c|")
-    Say(string.format("last scan %s (%s): %s, %s items / %s auctions, %s commodity-flagged, %s unloaded, data %.0f KB, read %.0f s",
+    Add(string.format("last scan %s (%s): %s, %s items / %s auctions, %s commodity-flagged, %s unloaded, data %.0f KB, read %.0f s",
       date("%H:%M:%S", last.startedAt), Ago(last.startedAt), last.finished and "finished" or "NOT finished",
       Num(items), Num(last.auctions or 0), Num(commodities), Num(last.unloaded or 0), #data / 1024,
       (last.endedAt or 0) - (last.startedAt or 0)))
-    Say(string.format("  ruleset %s, region %s, AH %s (player %s), map %.0f %s / %s, by %s",
+    Add(string.format("  ruleset %s, region %s, AH %s (player %s), map %.0f %s / %s, by %s",
       tostring(last.ruleset), tostring(last.region), tostring(last.ahFaction), tostring(last.playerFaction),
       last.mapID or 0, tostring(last.zone), tostring(last.subzone), tostring(last.character)))
   else
-    Say("no scan yet: open the auction house, or /wf scan there")
+    Add("no scan yet: open the auction house, or /wf scan there")
   end
-  Say(string.format("unsent scans %.0f (kept %.0f of %.0f) · next full scan allowed in %s · auto scan in %s · last ask: %s",
-    math.min(session.unsent, #scans), #scans, KEEP_SCANS, MinSec(CooldownLeft()), MinSec(AutoLeft()), session.lastAsk))
+  Add(string.format("unsent scans %.0f (kept %.0f of %.0f) · next full scan allowed in %s · auto scan in %s · last ask: %s",
+    math.min(session.unsent, #scans), #scans, db.settings.keep, MinSec(CooldownLeft()), MinSec(AutoLeft()), session.lastAsk))
   if read then
-    Say(string.format("reading now: %s/%s", Num(read.next), Num(read.total)))
+    Add(string.format("reading now: %s/%s", Num(read.next), Num(read.total)))
   end
   local lr = session.lastRead
   if lr then
-    Say(string.format("this session's last read: %s in the game's copy, %s without buyout, %.1f s",
+    Add(string.format("this session's last read: %s in the game's copy, %s without buyout, %.1f s",
       Num(lr.total), Num(lr.noBuyout), lr.seconds))
   end
   local label, source, rules = Ruleset()
@@ -570,38 +599,45 @@ local function Status()
     parts[i] = RULES[i] .. "=" .. (on == nil and "?" or tostring(on))
   end
   local mapID, zone, subzone = Location()
-  Say(string.format("now: ruleset %s (%s: %s), region %s, AH here %s, map %.0f %s / %s, interface %.0f, addon %s",
+  Add(string.format("now: ruleset %s (%s: %s), region %s, AH here %s, map %.0f %s / %s, interface %.0f, addon %s",
     label, source, table.concat(parts, " "), Region(), AHFaction(mapID, zone, subzone), mapID, zone, subzone,
     Interface(), AddonVersion()))
   local api = C_AuctionHouse
-  Say(string.format("APIs: ReplicateItems %s, GetNumReplicateItems %s, GetReplicateItemInfo %s, GetReplicateItemLink %s, GetItemCommodityStatus %s, C_GameRules.IsGameRuleActive %s, IsRuleActive %s, C_Map.GetBestMapForUnit %s",
+  Add(string.format("APIs: ReplicateItems %s, GetNumReplicateItems %s, GetReplicateItemInfo %s, GetReplicateItemLink %s, GetItemCommodityStatus %s, C_GameRules.IsGameRuleActive %s, IsRuleActive %s, C_Map.GetBestMapForUnit %s",
     Has(api, "ReplicateItems"), Has(api, "GetNumReplicateItems"), Has(api, "GetReplicateItemInfo"),
     Has(api, "GetReplicateItemLink"), Has(api, "GetItemCommodityStatus"), Has(C_GameRules, "IsGameRuleActive"),
     type(IsRuleActive) == "function" and "yes" or "no", Has(C_Map, "GetBestMapForUnit")))
   if #session.missingEvents > 0 then
-    Say("events the game doesn't know: " .. table.concat(session.missingEvents, ", "))
+    Add("events the game doesn't know: " .. table.concat(session.missingEvents, ", "))
   end
   if session.commodityError then
-    Say("GetItemCommodityStatus(itemID) failed: " .. session.commodityError)
+    Add("GetItemCommodityStatus(itemID) failed: " .. session.commodityError)
   end
   if session.readError then
-    Say("reading an auction failed: " .. session.readError)
+    Add("reading an auction failed: " .. session.readError)
   end
   if session.sampleBonus then
-    Say("sample with bonus ids: " .. Escaped(session.sampleBonus.link) .. " -> " .. session.sampleBonus.key)
+    Add("sample with bonus ids: " .. Escaped(session.sampleBonus.link) .. " -> " .. session.sampleBonus.key)
   end
   if session.sampleSuffix then
-    Say("sample with a suffix id: " .. Escaped(session.sampleSuffix.link) .. " -> " .. session.sampleSuffix.key)
+    Add("sample with a suffix id: " .. Escaped(session.sampleSuffix.link) .. " -> " .. session.sampleSuffix.key)
+  end
+  return lines
+end
+
+local function Status()
+  for _, line in ipairs(StatusLines()) do
+    Say(line, "reply")
   end
 end
 
 local function ManualScan()
   if read then
-    Say(string.format("already reading a scan (%s/%s)", Num(read.next), Num(read.total)))
+    Say(string.format("already reading a scan (%s/%s)", Num(read.next), Num(read.total)), "reply")
   elseif not ahOpen then
-    Say("open the auction house first")
+    Say("open the auction house first", "reply")
   elseif ask then
-    Say("already asked; waiting for the game")
+    Say("already asked; waiting for the game", "reply")
   else
     AskForCopy(true)
   end
@@ -611,16 +647,24 @@ local function Send()
   if read and not sendAnyway then
     sendAnyway = true
     Say(string.format("still reading a scan (%s/%s): wait for the \"scanned\" line, or /wf send again to reload now",
-      Num(read.next), Num(read.total)))
+      Num(read.next), Num(read.total)), "reply")
     return
   end
   ReloadUI()
 end
 
+-- What the options panel calls.
+WFM.StatusLines = StatusLines
+WFM.ScanNow = ManualScan
+WFM.Send = Send
+function WFM.AHOpen()
+  return ahOpen
+end
+
 SLASH_WOWFOREVERMCP1 = "/wf"
 SlashCmdList["WOWFOREVERMCP"] = function(msg)
   if not db then
-    Say("not loaded yet")
+    Say("not loaded yet", "reply")
     return
   end
   local cmd = string.lower(string.match(msg or "", "^%s*(%S*)") or "")
@@ -630,8 +674,14 @@ SlashCmdList["WOWFOREVERMCP"] = function(msg)
     ManualScan()
   elseif cmd == "send" then
     Send()
+  elseif cmd == "options" then
+    if WFM.OpenOptions then
+      WFM.OpenOptions()
+    else
+      Say("the options panel isn't available", "reply")
+    end
   else
-    Say("/wf (status), /wf scan (scan the auction house now), /wf send (save and reload, so Claude gets it)")
+    Say("/wf (status), /wf scan (scan the auction house now), /wf send (save and reload, so Claude gets it), /wf options", "reply")
   end
 end
 
@@ -658,13 +708,15 @@ events:SetScript("OnEvent", function(_, event, arg1)
       return
     end
     events:UnregisterEvent("ADDON_LOADED")
+    local oldSettings = type(WOWFOREVERMCP_DB) == "table" and WOWFOREVERMCP_DB.settings or nil
     if type(WOWFOREVERMCP_DB) ~= "table" or WOWFOREVERMCP_DB.version ~= DB_VERSION then
-      WOWFOREVERMCP_DB = { version = DB_VERSION, scans = {} }
+      WOWFOREVERMCP_DB = { version = DB_VERSION, scans = {}, settings = oldSettings }
     end
     db = WOWFOREVERMCP_DB
     if type(db.scans) ~= "table" then
       db.scans = {}
     end
+    db.settings = WFM.NormalizeSettings(db.settings)
     if #session.missingEvents > 0 then
       Say("this game doesn't know " .. table.concat(session.missingEvents, ", ") .. "; scans may not work (see /wf)")
     end
