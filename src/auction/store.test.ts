@@ -297,6 +297,14 @@ test("EXPLAIN QUERY PLAN: no hot query scans hourly or daily", () => {
     assert.ok(noFullScan("pruneDaily").some((d) => /SEARCH daily USING PRIMARY KEY \(key_id=\? AND day<\?\)/.test(d)));
     const pg = plan(dbPath, STORE_SQL.pruneGameHourly);
     assert.ok(pg.some((d) => /SEARCH game_hourly USING PRIMARY KEY \(key_id=\? AND at_s<\?\)/.test(d)), JSON.stringify(pg));
+    // Run on every tool call (and per key for latestGameHourly): index searches, no sort, no full scan.
+    const searches = (name: keyof typeof STORE_SQL, re: RegExp) => {
+      const p = plan(dbPath, STORE_SQL[name]);
+      assert.ok(!p.some((d) => /SCAN|TEMP B-TREE/.test(d)) && p.some((d) => re.test(d)), `${name}: ${JSON.stringify(p)}`);
+    };
+    searches("lastGameScan", /SEARCH game_scans USING INDEX game_scans_house \(house=\?\)/);
+    searches("latestGameHourly", /SEARCH game_hourly USING PRIMARY KEY \(key_id=\?\)/);
+    searches("gameLadders", /SEARCH game_ladder USING PRIMARY KEY \(house=\? AND endpoint=\?\)/);
     assert.ok(noFullScan("mediansHourly").some((d) => /SEARCH hourly USING PRIMARY KEY \(key_id=\? AND at_s>\?\)/.test(d)));
     assert.ok(noFullScan("mediansDaily").some((d) => /SEARCH daily USING PRIMARY KEY \(key_id=\? AND day>\? AND day<\?\)/.test(d)));
   });
@@ -583,5 +591,96 @@ test("rollupAndPrune prunes game_hourly with the hourly retention and keeps game
     s.rollupAndPrune(d0 + 5 * DAY + 2 * HOUR, 2, 0);
     assert.deepEqual(rows(dbPath, "SELECT at_s FROM game_hourly"), [{ at_s: (d0 + 5 * DAY + HOUR) / 1000 }]);
     assert.equal(s.hasGameScan("old"), true);
+  });
+});
+
+// ---- Current prices come from the newest source ----
+
+test("a game scan newer than Blizzard becomes current", () => {
+  withStore((_p, open) => {
+    const s = open();
+    s.saveSnapshot(110, "commodities", T0, snap([item("2840", 60, 60)], { "2840": [[60, 5]] }));
+    assert.equal(s.currentSource(110, "commodities")!.kind, "blizzard");
+    s.saveGameScan(meta("g", T0 + 20 * MIN), snap([item("2840", 50, 50)], { "2840": [[50, 3]] }), kindsOf({ "2840": "c" }));
+    assert.equal(s.allLadders(110).get("2840")![0].price, 50);
+    assert.deepEqual(s.ladder(110, "2840"), [{ price: 50, quantity: 3 }]);
+    const l = s.latest(110, ["2840"]).get("2840")!;
+    assert.deepEqual({ low: l.low, listedNow: l.listedNow, at: l.at }, { low: 50, listedNow: true, at: T0 + 20 * MIN });
+    assert.deepEqual(s.currentSource(110, "commodities"), { kind: "game", at: T0 + 20 * MIN, character: "Tester-Realm" });
+    // Blizzard's own ladder is still there for those who want it.
+    assert.deepEqual(s.blizzardLadders(110).get("2840"), [{ price: 60, quantity: 5 }]);
+  });
+});
+
+test("a Blizzard snapshot published before the game scan does not replace it", () => {
+  withStore((_p, open) => {
+    const s = open();
+    s.saveSnapshot(110, "commodities", T0, snap([item("2840", 60, 60)], { "2840": [[60, 5]] }));
+    s.saveGameScan(meta("g", T0 + 20 * MIN), snap([item("2840", 50, 50)], { "2840": [[50, 3]] }), kindsOf({ "2840": "c" }));
+    // Published at T+10 but fetched after the scan.
+    s.saveSnapshot(110, "commodities", T0 + 10 * MIN, snap([item("2840", 62, 62)], { "2840": [[62, 1]] }));
+    assert.equal(s.allLadders(110).get("2840")![0].price, 50);
+    assert.equal(s.ladder(110, "2840")[0].price, 50);
+    const l = s.latest(110, ["2840"]).get("2840")!;
+    assert.deepEqual({ low: l.low, listedNow: l.listedNow }, { low: 50, listedNow: true });
+    assert.equal(s.currentSource(110, "commodities")!.kind, "game");
+  });
+});
+
+test("a Blizzard snapshot published after the game scan wins", () => {
+  withStore((_p, open) => {
+    const s = open();
+    s.saveSnapshot(110, "commodities", T0, snap([item("2840", 60, 60)], { "2840": [[60, 5]] }));
+    s.saveGameScan(meta("g", T0 + 20 * MIN), snap([item("2840", 50, 50)], { "2840": [[50, 3]] }), kindsOf({ "2840": "c" }));
+    s.saveSnapshot(110, "commodities", T0 + 70 * MIN, snap([item("2840", 65, 65)], { "2840": [[65, 2]] }));
+    assert.equal(s.allLadders(110).get("2840")![0].price, 65);
+    assert.equal(s.ladder(110, "2840")[0].price, 65);
+    const l = s.latest(110, ["2840"]).get("2840")!;
+    assert.deepEqual({ low: l.low, listedNow: l.listedNow, at: l.at }, { low: 65, listedNow: true, at: T0 + 70 * MIN });
+    assert.deepEqual(s.currentSource(110, "commodities"), { kind: "blizzard", at: T0 + 70 * MIN });
+  });
+});
+
+test("an item missing from the current game scan is not listed now", () => {
+  withStore((_p, open) => {
+    const s = open();
+    s.saveSnapshot(110, "commodities", T0, snap([item("2840", 60, 60), item("2841", 7, 7)], { "2840": [[60, 5]], "2841": [[7, 1]] }));
+    s.saveGameScan(meta("g", T0 + 20 * MIN), snap([item("2840", 50, 50)], { "2840": [[50, 3]] }), kindsOf({ "2840": "c" }));
+    const l = s.latest(110, ["2840", "2841"]);
+    assert.equal(l.get("2840")!.listedNow, true);
+    assert.deepEqual({ low: l.get("2841")!.low, at: l.get("2841")!.at, listedNow: l.get("2841")!.listedNow }, { low: 7, at: T0, listedNow: false });
+    assert.deepEqual(s.ladder(110, "2841"), []);
+    assert.equal(s.allLadders(110).has("2841"), false);
+  });
+});
+
+test("the game scan is current per endpoint and only when strictly newer by the second", () => {
+  withStore((_p, open) => {
+    const s = open();
+    assert.equal(s.currentSource(110, "main"), undefined);
+    s.saveSnapshot(110, "main", T0 + 30 * MIN, snap([item("4417", 9, 9)], { "4417": [[9, 1]] }));
+    s.saveSnapshot(110, "commodities", T0, snap([item("2840", 60, 60)], { "2840": [[60, 5]] }));
+    s.saveGameScan(
+      meta("g", T0 + 20 * MIN),
+      snap([item("4417", 8, 8), item("2840", 50, 50)], { "4417": [[8, 2]], "2840": [[50, 3]] }),
+      kindsOf({ "4417": "i", "2840": "c" }),
+    );
+    assert.equal(s.currentSource(110, "main")!.kind, "blizzard");
+    assert.equal(s.currentSource(110, "commodities")!.kind, "game");
+    const all = s.allLadders(110);
+    assert.deepEqual(all.get("4417"), [{ price: 9, quantity: 1 }]);
+    assert.deepEqual(all.get("2840"), [{ price: 50, quantity: 3 }]);
+    const l = s.latest(110, ["4417", "2840"]);
+    assert.deepEqual([l.get("4417")!.low, l.get("4417")!.listedNow], [9, true]);
+    assert.deepEqual([l.get("2840")!.low, l.get("2840")!.listedNow], [50, true]);
+    // Same second as a Blizzard snapshot (ms differ): Blizzard stays current.
+    s.saveSnapshot(110, "commodities", T0 + HOUR + 999, snap([item("2840", 61, 61)], { "2840": [[61, 1]] }));
+    s.saveGameScan(meta("h", T0 + HOUR), snap([item("2840", 49, 49)], { "2840": [[49, 1]] }), kindsOf({ "2840": "c" }));
+    assert.equal(s.currentSource(110, "commodities")!.kind, "blizzard");
+    assert.equal(s.ladder(110, "2840")[0].price, 61);
+    // A game-only house: the game scan is current for both endpoints.
+    s.saveGameScan(meta("x", T0, 120), snap([item("2840", 5, 5)], { "2840": [[5, 1]] }), kindsOf({ "2840": "c" }));
+    assert.equal(s.currentSource(120, "main")!.kind, "game");
+    assert.deepEqual(s.latest(120, ["2840"]).get("2840")!.listedNow, true);
   });
 });

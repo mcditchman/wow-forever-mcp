@@ -14,8 +14,11 @@ export interface PricePoint {
   quantity: number;
 }
 
-/** A key's newest hourly row; `listedNow` is false when a newer snapshot of its endpoint no longer had it. */
+/** A key's newest hourly row (Blizzard or in-game); `listedNow` is false when its endpoint's current source no longer had it. */
 export type LatestRow = ItemSummary & { at: number; listedNow: boolean };
+
+/** Where an endpoint's current prices come from; `at` is its data time in ms. */
+export type PriceSource = { kind: "game" | "blizzard"; at: number; character?: string };
 
 const DAY = 86_400_000;
 const DAY_S = 86_400;
@@ -47,6 +50,7 @@ const GAME_DDL = `
     price INTEGER NOT NULL, quantity INTEGER NOT NULL,
     PRIMARY KEY (house, endpoint, item_key, price)
   ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS game_scans_house ON game_scans (house, at_s);
 `;
 
 /** One imported in-game scan; `atMs` is when it ended (stored as whole seconds). */
@@ -58,6 +62,7 @@ export interface GameScanMeta {
   auctions: number;
 }
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
+const BLIZZARD_LADDERS = "SELECT item_key, price, quantity FROM ladder WHERE house=?1 AND endpoint=?2 ORDER BY item_key, price";
 
 const dayStart = (ms: number): number => Math.floor(ms / DAY) * DAY;
 const dayNum = (ms: number): number => Math.floor(ms / DAY);
@@ -99,6 +104,12 @@ export const STORE_SQL = {
   pruneHourly: "DELETE FROM hourly WHERE key_id IN (SELECT id FROM keys WHERE house=?1) AND at_s<?2",
   pruneDaily: "DELETE FROM daily WHERE key_id IN (SELECT id FROM keys WHERE house=?1) AND day<?2",
   pruneGameHourly: "DELETE FROM game_hourly WHERE key_id IN (SELECT id FROM keys WHERE house=?1) AND at_s<?2",
+  /** The house's newest game scan; tie on the second broken by scan id. */
+  lastGameScan: "SELECT scan_id, at_s, character, auctions FROM game_scans WHERE house=?1 ORDER BY at_s DESC, scan_id DESC LIMIT 1",
+  /** One key's newest in-game row. */
+  latestGameHourly: "SELECT at_s, low, median, quantity, listings FROM game_hourly WHERE key_id=?1 ORDER BY at_s DESC LIMIT 1",
+  /** Every game ladder step of one endpoint of a house. */
+  gameLadders: "SELECT item_key, price, quantity FROM game_ladder WHERE house=?1 AND endpoint=?2 ORDER BY item_key, price",
   /** Per key: hourly medians since ?2 (seconds), how many there are, and the number of distinct UTC days they cover. */
   mediansHourly: `SELECT k.item_key AS item_key, group_concat(hourly.median) AS medians, COUNT(*) AS n, COUNT(DISTINCT hourly.at_s/${DAY_S}) AS days
     FROM keys k JOIN hourly ON hourly.key_id=k.id AND hourly.at_s>=?2
@@ -374,11 +385,27 @@ export class AuctionStore {
 
   /** The house's newest in-game scan by scan time (not import order). */
   lastGameScan(house: number): GameScanMeta | undefined {
-    const r = this.st("SELECT scan_id, at_s, character, auctions FROM game_scans WHERE house=? ORDER BY at_s DESC, scan_id DESC LIMIT 1").get(
-      house,
-    ) as Row | undefined;
+    const r = this.st(STORE_SQL.lastGameScan).get(house) as Row | undefined;
     if (!r) return undefined;
     return { scanId: String(r.scan_id), house, atMs: Number(r.at_s) * 1000, character: String(r.character), auctions: Number(r.auctions) };
+  }
+
+  /**
+   * Where the endpoint's current prices come from: the newest game scan when its second is strictly
+   * later than the newest Blizzard snapshot's (or there is none), else that snapshot.
+   */
+  currentSource(house: number, endpoint: Endpoint): PriceSource | undefined {
+    return this.currentSources(house)[EP_CODE[endpoint]];
+  }
+
+  /** `currentSource` of both endpoints (indexed by EP_CODE), with one game-scan lookup. */
+  private currentSources(house: number): (PriceSource | undefined)[] {
+    const g = this.lastGameScan(house);
+    return ENDPOINTS.map((ep) => {
+      const b = this.lastModified(house, ep);
+      if (g && (b === undefined || g.atMs / 1000 > Math.floor(b / 1000))) return { kind: "game", at: g.atMs, character: g.character };
+      return b === undefined ? undefined : { kind: "blizzard", at: b };
+    });
   }
 
   hasGameScan(scanId: string): boolean {
@@ -394,19 +421,22 @@ export class AuctionStore {
     return Math.max(b, g);
   }
 
+  /**
+   * Each key's newest row across Blizzard (`hourly`) and in-game (`game_hourly`) history; on a tie
+   * the Blizzard row. `listedNow` says whether it comes from the current source of the key's endpoint.
+   */
   latest(house: number, itemKeys: string[]): Map<string, LatestRow> {
     const out = new Map<string, LatestRow>();
-    const newest = new Map<number, number | undefined>();
-    for (const ep of ENDPOINTS) {
-      const m = this.lastModified(house, ep);
-      newest.set(EP_CODE[ep], m === undefined ? undefined : Math.floor(m / 1000));
-    }
+    const current = this.currentSources(house).map((src) => (src === undefined ? undefined : Math.floor(src.at / 1000)));
     const keyStmt = this.st("SELECT id, ep FROM keys WHERE house=? AND item_key=?");
     const rowStmt = this.st("SELECT at_s, low, median, quantity, listings FROM hourly WHERE key_id=? ORDER BY at_s DESC LIMIT 1");
+    const gameStmt = this.st(STORE_SQL.latestGameHourly);
     for (const key of itemKeys) {
       const k = keyStmt.get(house, key) as Row | undefined;
       if (!k) continue;
-      const r = rowStmt.get(Number(k.id)) as Row | undefined;
+      const b = rowStmt.get(Number(k.id)) as Row | undefined;
+      const g = gameStmt.get(Number(k.id)) as Row | undefined;
+      const r = b && (!g || Number(b.at_s) >= Number(g.at_s)) ? b : g;
       if (!r) continue;
       out.set(key, {
         itemKey: key,
@@ -416,7 +446,7 @@ export class AuctionStore {
         quantity: Number(r.quantity),
         listings: Number(r.listings),
         at: Number(r.at_s) * 1000,
-        listedNow: Number(r.at_s) === newest.get(Number(k.ep)),
+        listedNow: Number(r.at_s) === current[Number(k.ep)],
       });
     }
     return out;
@@ -500,22 +530,38 @@ export class AuctionStore {
     return out;
   }
 
+  /** The key's current ladder: per endpoint from its current source; `main` wins over `commodities`. */
   ladder(house: number, itemKey: string): LadderStep[] {
-    const stmt = this.st("SELECT price, quantity FROM ladder WHERE house=? AND endpoint=? AND item_key=? ORDER BY price");
+    const sources = this.currentSources(house);
     for (const ep of ENDPOINTS) {
-      const rows = stmt.all(house, ep, itemKey) as Row[];
+      const table = sources[EP_CODE[ep]]?.kind === "game" ? "game_ladder" : "ladder";
+      const rows = this.st(`SELECT price, quantity FROM ${table} WHERE house=? AND endpoint=? AND item_key=? ORDER BY price`).all(
+        house,
+        ep,
+        itemKey,
+      ) as Row[];
       if (rows.length) return rows.map((r) => ({ price: Number(r.price), quantity: Number(r.quantity) }));
     }
     return [];
   }
 
-  /** Every current ladder of the house; `main` wins over `commodities` for a key, like `ladder`. */
+  /** Every current ladder of the house, per endpoint from its current source; `main` wins over `commodities` for a key, like `ladder`. */
   allLadders(house: number): Map<string, LadderStep[]> {
+    const sources = this.currentSources(house);
+    return this.laddersFrom(house, (ep) => (sources[EP_CODE[ep]]?.kind === "game" ? STORE_SQL.gameLadders : BLIZZARD_LADDERS));
+  }
+
+  /** Every ladder of the house's newest Blizzard snapshots, whatever the current source; `main` wins on a key. */
+  blizzardLadders(house: number): Map<string, LadderStep[]> {
+    return this.laddersFrom(house, () => BLIZZARD_LADDERS);
+  }
+
+  /** Ladders of both endpoints, each read with `sqlFor(ep)` (?1 house, ?2 endpoint); the first endpoint wins on a key. */
+  private laddersFrom(house: number, sqlFor: (ep: Endpoint) => string): Map<string, LadderStep[]> {
     const out = new Map<string, LadderStep[]>();
-    const stmt = this.st("SELECT item_key, price, quantity FROM ladder WHERE house=? AND endpoint=? ORDER BY item_key, price");
     for (const ep of ENDPOINTS) {
       const mine = new Map<string, LadderStep[]>();
-      for (const r of stmt.iterate(house, ep) as Iterable<Row>) {
+      for (const r of this.st(sqlFor(ep)).iterate(house, ep) as Iterable<Row>) {
         const key = String(r.item_key);
         let steps = mine.get(key);
         if (!steps) mine.set(key, (steps = []));
