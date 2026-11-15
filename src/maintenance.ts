@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -267,6 +267,29 @@ export function planReset(dbPath: string, cacheDir: string, all: boolean): Reset
   return plan;
 }
 
+// ---- The in-game addon ----
+
+export const ADDON_NAME = "WoWForeverMCP";
+
+/** Where WoW: Forever loads the addon from. */
+export const addonTarget = (wowDir: string) => join(wowDir, "_forever_", "Interface", "AddOns", ADDON_NAME);
+
+/** Where the game saves the addon's scans, one file per account folder (for messages). */
+export const savedVariablesGlob = (wowDir: string) =>
+  join(wowDir, "_forever_", "WTF", "Account", "*", "SavedVariables", `${ADDON_NAME}.lua`);
+
+export type AddonInstallPlan = { ok: true; target: string } | { ok: false; message: string };
+
+/** The addon goes into `<wowDir>/_forever_`; without that folder there is no WoW: Forever install there. */
+export function planAddonInstall(wowDir: string, exists: (p: string) => boolean): AddonInstallPlan {
+  if (!wowDir) return { ok: false, message: "No World of Warcraft folder is known here: set WOW_DIR in .env to it." };
+  const forever = join(wowDir, "_forever_");
+  if (!exists(forever)) {
+    return { ok: false, message: `No WoW: Forever install found (${forever} doesn't exist): set WOW_DIR in .env to your World of Warcraft folder.` };
+  }
+  return { ok: true, target: addonTarget(wowDir) };
+}
+
 // ---- CLI ----
 
 export const currentPlatform = (): Platform =>
@@ -512,6 +535,23 @@ function doSet(root: string, key: string | undefined, value: string | undefined,
   return 0;
 }
 
+/** `install-addon`: copies addon/WoWForeverMCP into the game's AddOns folder, replacing an older copy. */
+function doInstallAddon(root: string, wowDir: string, dry: boolean): number {
+  const plan = planAddonInstall(wowDir, existsSync);
+  if (!plan.ok) return (console.error(plan.message), 1);
+  const src = join(root, "addon", ADDON_NAME);
+  if (!existsSync(src)) return (console.error(`the addon is missing from this folder (${src})`), 1);
+  if (dry) {
+    console.log(`[dry-run] would copy ${src} to ${plan.target}`);
+    return 0;
+  }
+  rmSync(plan.target, { recursive: true, force: true });
+  cpSync(src, plan.target, { recursive: true, force: true });
+  console.log(`Installed the ${ADDON_NAME} addon in ${plan.target}`);
+  console.log(`In game: open the auction house (or /wf scan), then /wf send. Scans are saved in ${savedVariablesGlob(wowDir)}`);
+  return 0;
+}
+
 function main(): number {
   const [cmd, ...rest] = process.argv.slice(2);
   const dry = rest.includes("--dry-run");
@@ -547,8 +587,10 @@ function main(): number {
         return doSet(root, rest[0], rest[1], dry);
       case "reset-data":
         return doReset(config().dbPath, join(root, ".cache"), rest.includes("--all"), dry);
+      case "install-addon":
+        return doInstallAddon(root, config().wowDir, dry);
       default:
-        console.error("usage: maintenance <schedule|unschedule|tray|startup <on|off>|uninstall [--delete-data]|reset-data [--all]|settings|set <KEY> <VALUE>> [--dry-run]");
+        console.error("usage: maintenance <schedule|unschedule|tray|startup <on|off>|uninstall [--delete-data]|reset-data [--all]|install-addon|settings|set <KEY> <VALUE>> [--dry-run]");
         return 1;
     }
   } catch (e) {

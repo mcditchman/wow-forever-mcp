@@ -4,13 +4,16 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  addonTarget,
   classifyCrontabRead,
   classifySchtasksDelete,
   crontabWith,
   crontabWithout,
   dataFiles,
   isInside,
+  planAddonInstall,
   planReset,
+  savedVariablesGlob,
   quitTrayCommand,
   scheduleCommands,
   startupCommands,
@@ -202,4 +205,26 @@ test("planReset refuses a directory as DB path and never recurses on db files", 
   assert.equal(ok.deletes.find((d) => d.path === join(cache, "recipes"))?.recursive, true);
   const outside = planReset(join(root, "elsewhere.db"), cache, false);
   assert.deepEqual(outside.deletes, []);
+});
+
+test("addonTarget and savedVariablesGlob live under _forever_", () => {
+  assert.equal(addonTarget("C:\WoW"), join("C:\WoW", "_forever_", "Interface", "AddOns", "WoWForeverMCP"));
+  assert.equal(
+    savedVariablesGlob("C:\WoW"),
+    join("C:\WoW", "_forever_", "WTF", "Account", "*", "SavedVariables", "WoWForeverMCP.lua"),
+  );
+});
+
+test("planAddonInstall needs <wowDir>/_forever_ and names WOW_DIR when it is missing", () => {
+  const seen: string[] = [];
+  const missing = planAddonInstall("C:\WoW", (p) => (seen.push(p), false));
+  assert.equal(missing.ok, false);
+  assert.ok(!missing.ok && /WOW_DIR/.test(missing.message) && missing.message.includes(join("C:\WoW", "_forever_")));
+  assert.deepEqual(seen, [join("C:\WoW", "_forever_")]);
+
+  const unset = planAddonInstall("", () => true);
+  assert.ok(!unset.ok && /WOW_DIR/.test(unset.message));
+
+  const found = planAddonInstall("C:\WoW", (p) => p === join("C:\WoW", "_forever_"));
+  assert.deepEqual(found, { ok: true, target: addonTarget("C:\WoW") });
 });

@@ -69,6 +69,7 @@ const cfg = (houses: AuctionConfig["houses"]): AuctionConfig => ({
   dailyDays: 0,
   pollMinutes: 15,
   collect: true,
+  wowDir: "",
 });
 const fakeApi = {
   async get(path: string) {

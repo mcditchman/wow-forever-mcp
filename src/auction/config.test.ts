@@ -4,14 +4,24 @@ import { join, resolve } from "node:path";
 import { loadAuctionConfig } from "./config.js";
 
 test("defaults", () => {
-  assert.deepEqual(loadAuctionConfig({}, "/p"), {
+  assert.deepEqual(loadAuctionConfig({}, "/p", "linux"), {
     dbPath: join("/p", ".cache", "auction.db"),
     houses: "auto",
     hourlyDays: 14,
     dailyDays: 0,
     pollMinutes: 15,
     collect: true,
+    wowDir: "",
   });
+});
+
+test("WOW_DIR: set, or the per-platform default", () => {
+  assert.equal(loadAuctionConfig({ WOW_DIR: "D:\\Games\\WoW" }, "/p").wowDir, "D:\\Games\\WoW");
+  assert.equal(loadAuctionConfig({ WOW_DIR: " D:\\Games\\WoW " }, "/p", "linux").wowDir, "D:\\Games\\WoW");
+  assert.equal(loadAuctionConfig({ WOW_DIR: "  " }, "/p", "win32").wowDir, "C:\\Program Files (x86)\\World of Warcraft");
+  assert.equal(loadAuctionConfig({}, "/p", "win32").wowDir, "C:\\Program Files (x86)\\World of Warcraft");
+  assert.equal(loadAuctionConfig({}, "/p", "darwin").wowDir, "/Applications/World of Warcraft");
+  assert.equal(loadAuctionConfig({}, "/p", "linux").wowDir, "");
 });
 
 test("AH_COLLECT parsing", () => {

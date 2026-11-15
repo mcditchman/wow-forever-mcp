@@ -9,7 +9,7 @@ import { AuctionStore } from "./store.js";
 import { collectOnce, startCollector, WorkerCollector } from "./collector.js";
 import type { AuctionConfig } from "./config.js";
 
-const cfg: AuctionConfig = { dbPath: "", houses: [110], hourlyDays: 14, dailyDays: 365, pollMinutes: 60, collect: true };
+const cfg: AuctionConfig = { dbPath: "", houses: [110], hourlyDays: 14, dailyDays: 365, pollMinutes: 60, collect: true, wowDir: "" };
 
 function withStore(fn: (store: AuctionStore) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "auction-collector-"));

@@ -20,7 +20,8 @@
     "unschedule": "node --disable-warning=ExperimentalWarning dist/maintenance.js unschedule",
     "reset-data": "node --disable-warning=ExperimentalWarning dist/maintenance.js reset-data",
     "probe": "node --env-file=.env scripts/probe.mjs",
-    "tray": "node --disable-warning=ExperimentalWarning dist/maintenance.js tray"
+    "tray": "node --disable-warning=ExperimentalWarning dist/maintenance.js tray",
+    "install-addon": "node --disable-warning=ExperimentalWarning dist/maintenance.js install-addon"
   },
   "author": "",
   "license": "MIT",

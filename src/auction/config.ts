@@ -7,7 +7,14 @@ export interface AuctionConfig {
   dailyDays: number;
   pollMinutes: number;
   collect: boolean;
+  /** The World of Warcraft folder (the one holding `_forever_`); "" when there is no default. */
+  wowDir: string;
 }
+
+const DEFAULT_WOW_DIR: Partial<Record<NodeJS.Platform, string>> = {
+  win32: "C:\\Program Files (x86)\\World of Warcraft",
+  darwin: "/Applications/World of Warcraft",
+};
 
 /** Auction house cut taken from the sale price. */
 export const AH_CUT = 0.05;
@@ -44,7 +51,11 @@ function parseCollect(raw: string | undefined): boolean {
   throw new Error(`AH_COLLECT must be "on" or "off", got "${raw}"`);
 }
 
-export function loadAuctionConfig(env: NodeJS.ProcessEnv, projectRoot: string): AuctionConfig {
+export function loadAuctionConfig(
+  env: NodeJS.ProcessEnv,
+  projectRoot: string,
+  platform: NodeJS.Platform = process.platform,
+): AuctionConfig {
   const dbPath = env.AH_DB_PATH?.trim();
   return {
     // Relative to the project folder, not to whatever cwd the MCP host starts us in.
@@ -54,5 +65,6 @@ export function loadAuctionConfig(env: NodeJS.ProcessEnv, projectRoot: string): 
     dailyDays: intVar(env, "AH_DAILY_DAYS", 0, 0),
     pollMinutes: intVar(env, "AH_POLL_MINUTES", 15, 1, MAX_POLL_MINUTES),
     collect: parseCollect(env.AH_COLLECT),
+    wowDir: env.WOW_DIR?.trim() || (DEFAULT_WOW_DIR[platform] ?? ""),
   };
 }

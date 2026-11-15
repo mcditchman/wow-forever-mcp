@@ -1,0 +1,676 @@
+-- WoW glue: asks the game for its full copy of the auction house (C_AuctionHouse.ReplicateItems),
+-- reads it a few hundred auctions per frame, and saves one scan record per copy in
+-- WOWFOREVERMCP_DB.scans (fields: src/auction/gameFormat.ts GameScanRecord). The pure parts
+-- (variant keys, aggregation, encoding) are in Encode.lua.
+-- Lua 5.1: no goto, no //, numbers printed with %.0f.
+local ADDON = ...
+
+local COOLDOWN = 15 * 60 -- the game gives the full copy once every 15 minutes
+local ASK_WAIT = 20      -- seconds without REPLICATE_ITEM_LIST_UPDATE after asking: the game said "not now"
+local CHUNK = 500        -- auctions read per frame
+local LOAD_WAIT = 10     -- seconds, in total, to wait for auctions whose item isn't loaded yet
+local RETRY_EVERY = 1    -- seconds between passes over those auctions
+local SAME_COPY = 120    -- another REPLICATE_ITEM_LIST_UPDATE this soon is the same copy again
+local KEEP_SCANS = 3
+local DB_VERSION = 1
+
+-- SPIKE: settle in game. The neutral (Blackwater) auction houses: Booty Bay (Stranglethorn Vale),
+-- Gadgetzan (Tanaris), Everlook (Winterspring). Map ids from C_Map.GetBestMapForUnit("player");
+-- town names are the English fallback.
+local NEUTRAL_MAPS = { [1434] = true, [1446] = true, [1452] = true }
+local NEUTRAL_TOWNS = { ["Booty Bay"] = true, ["Gadgetzan"] = true, ["Everlook"] = true }
+
+-- SPIKE: settle in game. The rules checked for the ruleset label.
+local RULES = { "HardcoreRuleset", "PvPRuleset", "RPRuleset" }
+
+local REGION_BY_NUMBER = { [1] = "us", [2] = "kr", [3] = "eu", [4] = "tw", [5] = "cn" }
+
+local db              -- WOWFOREVERMCP_DB, once ADDON_LOADED
+local ahOpen = false
+local ask             -- { token, manual } while waiting for the game's answer
+local askToken = 0
+local read            -- the read in progress
+local sendAnyway = false
+local session = {
+  unsent = 0,          -- scans saved since the last UI load
+  lastAsk = "none",    -- what became of the last ask
+  lastRead = nil,      -- { total, noBuyout, seconds }
+  sampleBonus = nil,   -- { link, key }: the first link whose key has bonus ids
+  sampleSuffix = nil,  -- { link, key }: the first link with a suffix id (item string field 7)
+  commodityError = nil,
+  readError = nil,
+  readAt = nil,        -- time() the last read started
+  missingEvents = {},
+}
+
+---------------------------------------------------------------- helpers
+
+local function Say(msg)
+  print("WF: " .. msg)
+end
+
+-- WoW may hand out "secret" values that can't be compared: treat them as missing.
+local function Plain(v)
+  if issecretvalue and issecretvalue(v) then
+    return nil
+  end
+  return v
+end
+
+-- pcall that also copes with a missing function.
+local function Try(fn, ...)
+  if type(fn) ~= "function" then
+    return false, "missing"
+  end
+  return pcall(fn, ...)
+end
+
+local function Later(seconds, fn)
+  if C_Timer and C_Timer.After then
+    C_Timer.After(seconds, fn)
+  end
+end
+
+-- 190944 -> "190,944"
+local function Num(n)
+  local s, k = string.format("%.0f", n), 1
+  while k > 0 do
+    s, k = string.gsub(s, "^(-?%d+)(%d%d%d)", "%1,%2")
+  end
+  return s
+end
+
+local function Count(s, needle)
+  local n, pos = 0, 1
+  while true do
+    local at = string.find(s, needle, pos, true)
+    if not at then
+      return n
+    end
+    n, pos = n + 1, at + #needle
+  end
+end
+
+local function ServerTime()
+  local ok, t = Try(GetServerTime)
+  t = ok and tonumber(Plain(t))
+  return t or time()
+end
+
+local function Has(tbl, name)
+  return (type(tbl) == "table" and type(tbl[name]) == "function") and "yes" or "no"
+end
+
+---------------------------------------------------------------- what a scan records
+
+-- Asks one rule check for each of RULES. Returns { [name] = bool } (nil when the check answered none).
+local function AskRules(check, lookup)
+  local out, any = {}, false
+  for i = 1, #RULES do
+    local arg = lookup(RULES[i])
+    if arg ~= nil then
+      local ok, on = Try(check, arg)
+      on = ok and Plain(on)
+      if ok and type(on) == "boolean" then
+        out[RULES[i]], any = on, true
+      elseif ok and type(on) == "number" then
+        out[RULES[i]], any = on ~= 0, true
+      end
+    end
+  end
+  return any and out or nil
+end
+
+-- The rules and the API that answered: C_GameRules first, then a global IsRuleActive.
+local function ActiveRules()
+  if C_GameRules and C_GameRules.IsGameRuleActive and Enum and Enum.GameRule then
+    local rules = AskRules(C_GameRules.IsGameRuleActive, function(name) return Enum.GameRule[name] end)
+    if rules then
+      return rules, "C_GameRules"
+    end
+  end
+  if type(IsRuleActive) == "function" then
+    local rules = AskRules(IsRuleActive, function(name) return name end)
+    if rules then
+      return rules, "IsRuleActive"
+    end
+  end
+  return nil, "none"
+end
+
+-- "normal", "pvp", "rp", "rp-pvp", "hardcore", or "unknown" when no rule check answered.
+local function Ruleset()
+  local rules, source = ActiveRules()
+  if not rules then
+    return "unknown", source, rules
+  end
+  local label = "normal"
+  if rules.HardcoreRuleset then
+    label = "hardcore"
+  elseif rules.PvPRuleset and rules.RPRuleset then
+    label = "rp-pvp"
+  elseif rules.PvPRuleset then
+    label = "pvp"
+  elseif rules.RPRuleset then
+    label = "rp"
+  end
+  return label, source, rules
+end
+
+local function Region()
+  local ok, name = Try(GetCurrentRegionName)
+  name = ok and Plain(name)
+  if type(name) == "string" and name ~= "" then
+    return string.lower(name)
+  end
+  local ok2, n = Try(GetCurrentRegion)
+  n = ok2 and tonumber(Plain(n))
+  return (n and REGION_BY_NUMBER[n]) or "unknown"
+end
+
+local function Text(fn)
+  local ok, s = Try(fn)
+  s = ok and Plain(s)
+  return type(s) == "string" and s or ""
+end
+
+local function Location()
+  local mapID = 0
+  if C_Map then
+    local ok, m = Try(C_Map.GetBestMapForUnit, "player")
+    mapID = ok and tonumber(Plain(m)) or 0
+  end
+  return mapID, Text(GetRealZoneText), Text(GetSubZoneText)
+end
+
+local function PlayerFaction()
+  local ok, f = Try(UnitFactionGroup, "player")
+  f = ok and Plain(f)
+  return type(f) == "string" and f or "unknown"
+end
+
+local function AHFaction(mapID, zone, subzone)
+  if NEUTRAL_MAPS[mapID] or NEUTRAL_TOWNS[subzone] or NEUTRAL_TOWNS[zone] then
+    return "Neutral"
+  end
+  return PlayerFaction()
+end
+
+local function AddonVersion()
+  local get = (C_AddOns and C_AddOns.GetAddOnMetadata) or GetAddOnMetadata
+  local ok, v = Try(get, ADDON, "Version")
+  v = ok and Plain(v)
+  return type(v) == "string" and v or "?"
+end
+
+local function Interface()
+  local ok, _, _, _, n = Try(GetBuildInfo)
+  return ok and tonumber(Plain(n)) or 0
+end
+
+local function NewRecord(startedAt)
+  local mapID, zone, subzone = Location()
+  local character = Text(function() return UnitName("player") end)
+  return {
+    id = string.format("%.0f-%s-%.0f", startedAt, character, math.random(0, 999999)),
+    startedAt = startedAt,
+    endedAt = startedAt,
+    finished = false,
+    auctions = 0,
+    unloaded = 0,
+    region = Region(),
+    ruleset = (Ruleset()),
+    character = character,
+    playerFaction = PlayerFaction(),
+    ahFaction = AHFaction(mapID, zone, subzone),
+    zone = zone,
+    subzone = subzone,
+    mapID = mapID,
+    interface = Interface(),
+    addon = AddonVersion(),
+    data = "",
+  }
+end
+
+---------------------------------------------------------------- reading the copy
+
+local reader = CreateFrame("Frame")
+
+-- The commodity flag, once per item id and scan: 2 -> "c", 1 -> "i", else "?".
+local function KindOf(r, itemID)
+  local kind = r.kinds[itemID]
+  if kind then
+    return kind
+  end
+  kind = "?"
+  local ok, status = Try(r.api.GetItemCommodityStatus, itemID)
+  if ok then
+    status = tonumber(Plain(status))
+    if status == 2 then
+      kind = "c"
+    elseif status == 1 then
+      kind = "i"
+    end
+  elseif not session.commodityError then
+    session.commodityError = tostring(status)
+  end
+  r.kinds[itemID] = kind
+  return kind
+end
+
+local function NoteSample(link, key)
+  if type(link) ~= "string" then
+    return
+  end
+  if not session.sampleBonus and string.find(key, ":", 1, true) then
+    session.sampleBonus = { link = link, key = key }
+  end
+  if not session.sampleSuffix then
+    local suffix = string.match(link, "item:[%-%d]*:[%-%d]*:[%-%d]*:[%-%d]*:[%-%d]*:[%-%d]*:([%-%d]*)")
+    if suffix and suffix ~= "" and suffix ~= "0" then
+      session.sampleSuffix = { link = link, key = key }
+    end
+  end
+end
+
+-- Reads auction `index` (0-based). False when its item isn't loaded yet.
+local function ReadAuction(r, index)
+  local api = r.api
+  local _, _, count, _, _, _, _, _, _, buyout, _, _, _, _, _, _, itemID, hasAllInfo = api.GetReplicateItemInfo(index)
+  itemID = tonumber(Plain(itemID))
+  if Plain(hasAllInfo) == false then
+    if itemID and not r.requested[itemID] and C_Item then
+      r.requested[itemID] = true
+      Try(C_Item.RequestLoadItemDataByID, itemID)
+    end
+    return false
+  end
+  if not itemID then
+    return true
+  end
+  r.auctions = r.auctions + 1
+  count = tonumber(Plain(count)) or 0
+  buyout = tonumber(Plain(buyout)) or 0
+  if buyout <= 0 then
+    r.noBuyout = r.noBuyout + 1
+    return true
+  end
+  if count <= 0 then
+    count = 1
+  end
+  local link = api.GetReplicateItemLink and Plain(api.GetReplicateItemLink(index))
+  local key = WFM.VariantKey(itemID, link)
+  r.agg:Add(key, KindOf(r, itemID), math.floor(buyout / count + 0.5), count)
+  if not (session.sampleBonus and session.sampleSuffix) then
+    NoteSample(link, key)
+  end
+  return true
+end
+
+-- Reads one auction; an error is kept for /wf and the auction counts as not loaded.
+local function ReadSafely(r, index)
+  local ok, done = pcall(ReadAuction, r, index)
+  if not ok then
+    session.readError = session.readError or tostring(done)
+    return false
+  end
+  return done
+end
+
+-- Auctions seen but not loaded: the ones waiting for the next pass plus this pass's rest.
+local function Unloaded(r)
+  return #r.still + (#r.pending - r.cursor + 1)
+end
+
+local function Finish(ahStillOpen)
+  local r = read
+  read = nil
+  reader:SetScript("OnUpdate", nil)
+  local unloaded = Unloaded(r)
+  local done = r.next - unloaded
+  local finished = ahStillOpen and r.next >= r.total
+    and unloaded <= math.max(50, math.floor(r.total * 0.01))
+  local rec = r.record
+  rec.endedAt = ServerTime()
+  rec.finished = finished
+  rec.auctions = r.auctions
+  rec.unloaded = unloaded
+  -- An unfinished scan is never imported: its item data would only fill the file.
+  rec.data = finished and r.agg:Encode() or ""
+  local scans = db.scans
+  scans[#scans + 1] = rec
+  while #scans > KEEP_SCANS do
+    table.remove(scans, 1)
+  end
+  session.unsent = session.unsent + 1
+  local seconds = GetTime() - r.clock
+  session.lastRead = { total = r.total, noBuyout = r.noBuyout, seconds = seconds }
+  if finished then
+    local items = 0
+    for _ in pairs(r.agg.items) do
+      items = items + 1
+    end
+    Say(string.format("scanned %s items / %s auctions in %.1f s. /wf send to update Claude",
+      Num(items), Num(rec.auctions), seconds))
+  else
+    Say(string.format("scan cut short (%s/%s); it won't be sent", Num(done), Num(r.total)))
+  end
+end
+
+-- One frame's work: first a pass over the whole copy, then passes over the unloaded ones.
+local function Step()
+  local r = read
+  if not r then
+    reader:SetScript("OnUpdate", nil)
+    return
+  end
+  if not ahOpen then
+    Finish(false)
+    return
+  end
+  if r.next < r.total then
+    local last = math.min(r.total - 1, r.next + CHUNK - 1)
+    for index = r.next, last do
+      if not ReadSafely(r, index) then
+        r.pending[#r.pending + 1] = index
+      end
+    end
+    r.next = last + 1
+    if r.next >= r.total then
+      r.loadUntil = GetTime() + LOAD_WAIT
+      r.retryAt = GetTime() + RETRY_EVERY
+    end
+    return
+  end
+  if Unloaded(r) == 0 or GetTime() >= r.loadUntil then
+    Finish(true)
+    return
+  end
+  if r.cursor == 1 and GetTime() < r.retryAt then
+    return
+  end
+  local last = math.min(#r.pending, r.cursor + CHUNK - 1)
+  for i = r.cursor, last do
+    local index = r.pending[i]
+    if not ReadSafely(r, index) then
+      r.still[#r.still + 1] = index
+    end
+  end
+  r.cursor = last + 1
+  if r.cursor > #r.pending then
+    r.pending, r.still, r.cursor = r.still, {}, 1
+    r.retryAt = GetTime() + RETRY_EVERY
+  end
+end
+
+-- Starts reading the game's copy; false when there is nothing to read.
+local function StartRead()
+  local api = C_AuctionHouse
+  if not (api and api.GetNumReplicateItems and api.GetReplicateItemInfo) then
+    Say("this game has no C_AuctionHouse.GetNumReplicateItems/GetReplicateItemInfo; can't read the scan")
+    return false
+  end
+  local ok, total = pcall(api.GetNumReplicateItems)
+  total = ok and tonumber(Plain(total)) or 0
+  if total <= 0 then
+    Say("the game's copy of the auction house is empty; nothing to read")
+    return false
+  end
+  local record = NewRecord(ServerTime())
+  read = {
+    api = api, total = total, record = record, agg = WFM.NewAggregator(),
+    next = 0,            -- next 0-based index of the first pass
+    pending = {},        -- indexes not loaded yet (this pass)
+    still = {},          -- indexes still not loaded (for the next pass)
+    cursor = 1,          -- position in pending
+    kinds = {}, requested = {},
+    auctions = 0, noBuyout = 0,
+    clock = GetTime(),
+  }
+  sendAnyway = false
+  Say(string.format("scanning the %s AH\226\128\166", record.ahFaction)) -- "…"
+  reader:SetScript("OnUpdate", Step)
+  return true
+end
+
+---------------------------------------------------------------- asking for a scan
+
+-- Seconds until the game gives the next copy, counted from the last copy seen (0 when unknown).
+local function CooldownLeft()
+  if not db.lastCopy then
+    return 0
+  end
+  return math.max(0, db.lastCopy + COOLDOWN - time())
+end
+
+local function AutoLeft()
+  return math.max(CooldownLeft(), (db.lastAsk or 0) + COOLDOWN - time(), 0)
+end
+
+local function AskForCopy(manual)
+  local api = C_AuctionHouse
+  if not (api and api.ReplicateItems) then
+    Say("this game has no C_AuctionHouse.ReplicateItems; can't scan")
+    return
+  end
+  local ok, err = pcall(api.ReplicateItems)
+  if not ok then
+    Say("asking for a scan failed: " .. tostring(err))
+    return
+  end
+  db.lastAsk = time()
+  askToken = askToken + 1
+  local token = askToken
+  ask = { token = token, manual = manual }
+  session.lastAsk = "waiting"
+  Later(ASK_WAIT, function()
+    if not (ask and ask.token == token) then
+      return
+    end
+    ask = nil
+    session.lastAsk = "no answer"
+    if manual then
+      -- Without a copy seen, the wait is unknown: say the game's limit.
+      local left = CooldownLeft()
+      local minutes = left > 0 and math.ceil(left / 60) or COOLDOWN / 60
+      Say(string.format("the game said not now; next full scan allowed in %.0f min", minutes))
+    end
+  end)
+end
+
+local function OnCopy()
+  if read then
+    return -- one read at a time
+  end
+  local now = time()
+  if session.readAt and now - session.readAt < SAME_COPY then
+    return -- the copy just read, announced again
+  end
+  local ours = ask ~= nil
+  ask = nil
+  db.lastCopy = now
+  if not ours then
+    db.lastAsk = math.max(db.lastAsk or 0, now) -- another addon asked: its 15 minutes count for us too
+  end
+  session.lastAsk = ours and "answered" or "another addon's copy"
+  if ahOpen and StartRead() then
+    session.readAt = now
+  end
+end
+
+local function OnShow()
+  ahOpen = true
+  if read or ask or AutoLeft() > 0 then
+    return
+  end
+  -- A moment after opening, so the auction house's own first queries go first.
+  Later(1, function()
+    if ahOpen and not read and not ask and AutoLeft() == 0 then
+      AskForCopy(false)
+    end
+  end)
+end
+
+local function OnClosed()
+  ahOpen = false
+  if read then
+    Finish(false)
+  end
+end
+
+---------------------------------------------------------------- /wf
+
+local function Ago(t)
+  local s = math.max(0, time() - t)
+  if s < 120 then
+    return string.format("%.0f s ago", s)
+  end
+  return string.format("%.0f min ago", math.floor(s / 60))
+end
+
+local function MinSec(s)
+  return string.format("%.0f min %.0f s", math.floor(s / 60), s % 60)
+end
+
+local function Escaped(link)
+  return (string.gsub(link, "|", "||"))
+end
+
+local function Status()
+  local scans = db.scans
+  local last = scans[#scans]
+  if last then
+    local data = last.data or ""
+    local items = data == "" and 0 or Count(data, ";") + 1
+    local commodities = Count(data, "|c|")
+    Say(string.format("last scan %s (%s): %s, %s items / %s auctions, %s commodity-flagged, %s unloaded, data %.0f KB, read %.0f s",
+      date("%H:%M:%S", last.startedAt), Ago(last.startedAt), last.finished and "finished" or "NOT finished",
+      Num(items), Num(last.auctions or 0), Num(commodities), Num(last.unloaded or 0), #data / 1024,
+      (last.endedAt or 0) - (last.startedAt or 0)))
+    Say(string.format("  ruleset %s, region %s, AH %s (player %s), map %.0f %s / %s, by %s",
+      tostring(last.ruleset), tostring(last.region), tostring(last.ahFaction), tostring(last.playerFaction),
+      last.mapID or 0, tostring(last.zone), tostring(last.subzone), tostring(last.character)))
+  else
+    Say("no scan yet: open the auction house, or /wf scan there")
+  end
+  Say(string.format("unsent scans %.0f (kept %.0f of %.0f) · next full scan allowed in %s · auto scan in %s · last ask: %s",
+    math.min(session.unsent, #scans), #scans, KEEP_SCANS, MinSec(CooldownLeft()), MinSec(AutoLeft()), session.lastAsk))
+  if read then
+    Say(string.format("reading now: %s/%s", Num(read.next), Num(read.total)))
+  end
+  local lr = session.lastRead
+  if lr then
+    Say(string.format("this session's last read: %s in the game's copy, %s without buyout, %.1f s",
+      Num(lr.total), Num(lr.noBuyout), lr.seconds))
+  end
+  local label, source, rules = Ruleset()
+  local parts = {}
+  for i = 1, #RULES do
+    local on = rules and rules[RULES[i]]
+    parts[i] = RULES[i] .. "=" .. (on == nil and "?" or tostring(on))
+  end
+  local mapID, zone, subzone = Location()
+  Say(string.format("now: ruleset %s (%s: %s), region %s, AH here %s, map %.0f %s / %s, interface %.0f, addon %s",
+    label, source, table.concat(parts, " "), Region(), AHFaction(mapID, zone, subzone), mapID, zone, subzone,
+    Interface(), AddonVersion()))
+  local api = C_AuctionHouse
+  Say(string.format("APIs: ReplicateItems %s, GetNumReplicateItems %s, GetReplicateItemInfo %s, GetReplicateItemLink %s, GetItemCommodityStatus %s, C_GameRules.IsGameRuleActive %s, IsRuleActive %s, C_Map.GetBestMapForUnit %s",
+    Has(api, "ReplicateItems"), Has(api, "GetNumReplicateItems"), Has(api, "GetReplicateItemInfo"),
+    Has(api, "GetReplicateItemLink"), Has(api, "GetItemCommodityStatus"), Has(C_GameRules, "IsGameRuleActive"),
+    type(IsRuleActive) == "function" and "yes" or "no", Has(C_Map, "GetBestMapForUnit")))
+  if #session.missingEvents > 0 then
+    Say("events the game doesn't know: " .. table.concat(session.missingEvents, ", "))
+  end
+  if session.commodityError then
+    Say("GetItemCommodityStatus(itemID) failed: " .. session.commodityError)
+  end
+  if session.readError then
+    Say("reading an auction failed: " .. session.readError)
+  end
+  if session.sampleBonus then
+    Say("sample with bonus ids: " .. Escaped(session.sampleBonus.link) .. " -> " .. session.sampleBonus.key)
+  end
+  if session.sampleSuffix then
+    Say("sample with a suffix id: " .. Escaped(session.sampleSuffix.link) .. " -> " .. session.sampleSuffix.key)
+  end
+end
+
+local function ManualScan()
+  if read then
+    Say(string.format("already reading a scan (%s/%s)", Num(read.next), Num(read.total)))
+  elseif not ahOpen then
+    Say("open the auction house first")
+  elseif ask then
+    Say("already asked; waiting for the game")
+  else
+    AskForCopy(true)
+  end
+end
+
+local function Send()
+  if read and not sendAnyway then
+    sendAnyway = true
+    Say(string.format("still reading a scan (%s/%s): wait for the \"scanned\" line, or /wf send again to reload now",
+      Num(read.next), Num(read.total)))
+    return
+  end
+  ReloadUI()
+end
+
+SLASH_WOWFOREVERMCP1 = "/wf"
+SlashCmdList["WOWFOREVERMCP"] = function(msg)
+  if not db then
+    Say("not loaded yet")
+    return
+  end
+  local cmd = string.lower(string.match(msg or "", "^%s*(%S*)") or "")
+  if cmd == "" then
+    Status()
+  elseif cmd == "scan" then
+    ManualScan()
+  elseif cmd == "send" then
+    Send()
+  else
+    Say("/wf (status), /wf scan (scan the auction house now), /wf send (save and reload, so Claude gets it)")
+  end
+end
+
+---------------------------------------------------------------- events
+
+local events = CreateFrame("Frame")
+local handlers = {
+  AUCTION_HOUSE_SHOW = OnShow,
+  AUCTION_HOUSE_CLOSED = OnClosed,
+  REPLICATE_ITEM_LIST_UPDATE = OnCopy,
+}
+
+events:RegisterEvent("ADDON_LOADED")
+for name in pairs(handlers) do
+  -- An event this client doesn't know is an error: note it for /wf instead.
+  if not pcall(events.RegisterEvent, events, name) then
+    session.missingEvents[#session.missingEvents + 1] = name
+  end
+end
+
+events:SetScript("OnEvent", function(_, event, arg1)
+  if event == "ADDON_LOADED" then
+    if arg1 ~= ADDON then
+      return
+    end
+    events:UnregisterEvent("ADDON_LOADED")
+    if type(WOWFOREVERMCP_DB) ~= "table" or WOWFOREVERMCP_DB.version ~= DB_VERSION then
+      WOWFOREVERMCP_DB = { version = DB_VERSION, scans = {} }
+    end
+    db = WOWFOREVERMCP_DB
+    if type(db.scans) ~= "table" then
+      db.scans = {}
+    end
+    if #session.missingEvents > 0 then
+      Say("this game doesn't know " .. table.concat(session.missingEvents, ", ") .. "; scans may not work (see /wf)")
+    end
+    return
+  end
+  if db and handlers[event] then
+    handlers[event]()
+  end
+end)

@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { IncompleteFileError, decodeScanData, parseSavedVariables } from "./gameFormat.js";
+import { variantKey } from "./summarize.js";
 
 const require = createRequire(import.meta.url);
 const fengari = require("fengari");
@@ -116,4 +117,26 @@ test("VariantKey sorts bonus ids and ignores modifiers", () => {
   assert.equal(bare, "2077");
   const zero = runLua(`return WFM.VariantKey(2077, "|Hitem:2077::::::::20::::0|h[x]|h")`);
   assert.equal(zero, "2077");
+});
+
+test("Lua VariantKey agrees with the server's variantKey for the same bonus ids", () => {
+  const cases: { bonus: number[]; link: string }[] = [
+    { bonus: [12742, 12701], link: "|cff1eff00|Hitem:2077::::::::20::::2:12742:12701:::|h[x]|h|r" },
+    { bonus: [12701], link: "|cff1eff00|Hitem:2077::::::::20::::1:12701:::|h[x]|h|r" },
+    { bonus: [], link: "|cff1eff00|Hitem:2077::::::::20::::::|h[x]|h|r" },
+  ];
+  for (const { bonus, link } of cases) {
+    const lua = runLua(`return WFM.VariantKey(2077, "${link}")`);
+    assert.equal(lua, variantKey({ id: 2077, bonus_lists: bonus }), link);
+  }
+  assert.equal(runLua(`return WFM.VariantKey(2077, nil)`), variantKey({ id: 2077 }));
+});
+
+test("encoder prints prices above 2^31 copper as plain integers", () => {
+  const encoded = runLua(`
+    local agg = WFM.NewAggregator()
+    agg:Add("19019", "i", 3000000000, 1)
+    return agg:Encode()
+  `);
+  assert.equal(encoded, "19019|i|3000000000:1:1");
 });

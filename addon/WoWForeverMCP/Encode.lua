@@ -5,8 +5,10 @@
 --   step  = price ":" quantity ":" listings
 WFM = WFM or {}
 
+-- "%.0f", not "%d": WoW's Lua 5.1 may pass %d through a 32-bit long and wrap prices above
+-- 2^31 copper. "%.0f" prints the same digits for whole numbers in Lua 5.1 and 5.3.
 local function int(n)
-  return string.format("%d", n)
+  return string.format("%.0f", n)
 end
 
 -- "<id>" or "<id>:<bonus ids sorted numerically, joined by '.'>".
