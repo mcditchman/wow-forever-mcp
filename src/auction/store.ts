@@ -2,6 +2,7 @@ import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { mkdirSync, existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import type { ItemSummary, LadderStep, SnapshotSummary } from "./summarize.js";
+import type { CommodityFlag } from "./gameFormat.js";
 
 export type Endpoint = "main" | "commodities";
 
@@ -24,9 +25,38 @@ const HOURS_PER_DAILY = 24;
 export type MedianStat = { median: number; days: number; hours: number };
 const ENDPOINTS: Endpoint[] = ["main", "commodities"];
 const EP_CODE: Record<Endpoint, number> = { main: 0, commodities: 1 };
-/** Bump when the schema changes; an older DB is dropped and recreated (no users to migrate yet). */
+const EP_NAME: Endpoint[] = ["main", "commodities"]; // indexed by EP_CODE
+/**
+ * Bump when the schema changes; an older DB is dropped and recreated. Additive tables are
+ * created in place instead (GAME_DDL), so existing history survives without a bump.
+ */
 export const SCHEMA_VERSION = "2";
-const OUR_TABLES = ["meta", "snapshots", "keys", "hourly", "daily", "ladder"];
+const OUR_TABLES = ["meta", "snapshots", "keys", "hourly", "daily", "ladder", "game_scans", "game_hourly", "game_ladder"];
+/** In-game AH scans, beside the Blizzard tables; run on every open so a v2 DB gains them in place. */
+const GAME_DDL = `
+  CREATE TABLE IF NOT EXISTS game_scans (
+    scan_id TEXT PRIMARY KEY, house INTEGER NOT NULL, at_s INTEGER NOT NULL, character TEXT NOT NULL, auctions INTEGER NOT NULL
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS game_hourly (
+    key_id INTEGER NOT NULL, at_s INTEGER NOT NULL,
+    low INTEGER NOT NULL, median INTEGER NOT NULL, quantity INTEGER NOT NULL, listings INTEGER NOT NULL,
+    PRIMARY KEY (key_id, at_s)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS game_ladder (
+    house INTEGER NOT NULL, endpoint TEXT NOT NULL, item_key TEXT NOT NULL,
+    price INTEGER NOT NULL, quantity INTEGER NOT NULL,
+    PRIMARY KEY (house, endpoint, item_key, price)
+  ) WITHOUT ROWID;
+`;
+
+/** One imported in-game scan; `atMs` is when it ended (stored as whole seconds). */
+export interface GameScanMeta {
+  scanId: string;
+  house: number;
+  atMs: number;
+  character: string;
+  auctions: number;
+}
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 
 const dayStart = (ms: number): number => Math.floor(ms / DAY) * DAY;
@@ -68,6 +98,7 @@ export const STORE_SQL = {
     WHERE k.house=?1 GROUP BY k.item_key`,
   pruneHourly: "DELETE FROM hourly WHERE key_id IN (SELECT id FROM keys WHERE house=?1) AND at_s<?2",
   pruneDaily: "DELETE FROM daily WHERE key_id IN (SELECT id FROM keys WHERE house=?1) AND day<?2",
+  pruneGameHourly: "DELETE FROM game_hourly WHERE key_id IN (SELECT id FROM keys WHERE house=?1) AND at_s<?2",
   /** Per key: hourly medians since ?2 (seconds), how many there are, and the number of distinct UTC days they cover. */
   mediansHourly: `SELECT k.item_key AS item_key, group_concat(hourly.median) AS medians, COUNT(*) AS n, COUNT(DISTINCT hourly.at_s/${DAY_S}) AS days
     FROM keys k JOIN hourly ON hourly.key_id=k.id AND hourly.at_s>=?2
@@ -115,6 +146,7 @@ export class AuctionStore {
         ? (this.db.prepare("SELECT v FROM meta WHERE k='schema_version'").get() as Row | undefined)?.v
         : undefined;
       if (version === SCHEMA_VERSION) {
+        this.db.exec(GAME_DDL);
         this.db.exec("COMMIT");
         return;
       }
@@ -152,6 +184,7 @@ export class AuctionStore {
           PRIMARY KEY (house, endpoint, item_key, price)
         ) WITHOUT ROWID;
       `);
+      this.db.exec(GAME_DDL);
       this.db.prepare("INSERT INTO meta (k, v) VALUES ('schema_version', ?)").run(SCHEMA_VERSION);
       this.db.exec("COMMIT");
     } catch (e) {
@@ -243,16 +276,22 @@ export class AuctionStore {
         "INSERT INTO keys (house, item_key, item_id, ep) VALUES (?,?,?,?) ON CONFLICT(house, item_key) DO UPDATE SET ep=excluded.ep RETURNING id",
       );
       const setEp = this.st("UPDATE keys SET ep=? WHERE id=?");
+      // Blizzard knows a key's endpoint; a game scan may have filed its ladder under the other one.
+      const dropGameLadder = this.st("DELETE FROM game_ladder WHERE house=? AND endpoint=? AND item_key=?");
+      const otherEndpoint = EP_NAME[1 - ep];
       const hourly = this.st("INSERT OR REPLACE INTO hourly (key_id, at_s, low, median, quantity, listings) VALUES (?,?,?,?,?,?)");
       for (const i of s.items) {
         let k = keys.get(i.itemKey);
         if (!k) {
+          // Unknown to this cache, but another connection's game scan may have created it under the other endpoint.
           const r = newKey.get(house, i.itemKey, i.itemId, ep) as Row;
           k = { id: Number(r.id), ep };
           keys.set(i.itemKey, k);
+          dropGameLadder.run(house, otherEndpoint, i.itemKey);
         } else if (k.ep !== ep) {
           setEp.run(ep, k.id);
           k.ep = ep;
+          dropGameLadder.run(house, otherEndpoint, i.itemKey);
         }
         hourly.run(k.id, atS, i.low, i.median, i.quantity, i.listings);
       }
@@ -269,6 +308,90 @@ export class AuctionStore {
       this.keyCache.delete(house);
       throw e;
     }
+  }
+
+  /**
+   * Stores an in-game scan in the `game_*` tables (never `snapshots`, so `lastModified` stays
+   * Blizzard-only). Returns false (and stores nothing) for a known scan id. A key keeps the endpoint
+   * it already has; a new one takes it from `kinds` ("c" = commodities, else main). The house's game
+   * ladder is replaced only by a scan newer than its last one, so an older scan imported late adds
+   * history but no current prices.
+   */
+  saveGameScan(meta: GameScanMeta, s: SnapshotSummary, kinds: Map<string, CommodityFlag>): boolean {
+    const { house } = meta;
+    const atS = Math.floor(meta.atMs / 1000);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const prev = this.st("SELECT MAX(at_s) AS m FROM game_scans WHERE house=?").get(house) as Row;
+      const ins = this.st("INSERT OR IGNORE INTO game_scans (scan_id, house, at_s, character, auctions) VALUES (?,?,?,?,?)").run(
+        meta.scanId,
+        house,
+        atS,
+        meta.character,
+        meta.auctions,
+      );
+      if (Number(ins.changes) === 0) {
+        this.db.exec("ROLLBACK");
+        return false;
+      }
+      // Read from the DB rather than the cache (another connection's snapshot may have corrected an
+      // endpoint); an existing key keeps its ep. Entries already cached are refreshed, never dropped.
+      const key = this.st(
+        "INSERT INTO keys (house, item_key, item_id, ep) VALUES (?,?,?,?) ON CONFLICT(house, item_key) DO UPDATE SET ep=keys.ep RETURNING id, ep",
+      );
+      const cached = this.keyCache.get(house);
+      const keys = new Map<string, { id: number; ep: number }>();
+      const resolve = (itemKey: string, itemId: number) => {
+        const r = key.get(house, itemKey, itemId, kinds.get(itemKey) === "c" ? EP_CODE.commodities : EP_CODE.main) as Row;
+        const k = { id: Number(r.id), ep: Number(r.ep) };
+        keys.set(itemKey, k);
+        cached?.set(itemKey, { ...k });
+        return k;
+      };
+      const hourly = this.st("INSERT OR REPLACE INTO game_hourly (key_id, at_s, low, median, quantity, listings) VALUES (?,?,?,?,?,?)");
+      for (const i of s.items) {
+        const k = resolve(i.itemKey, i.itemId);
+        hourly.run(k.id, atS, i.low, i.median, i.quantity, i.listings);
+      }
+      const prevS = prev.m === null || prev.m === undefined ? undefined : Number(prev.m);
+      if (prevS === undefined || atS > prevS) {
+        this.st("DELETE FROM game_ladder WHERE house=?").run(house);
+        const lad = this.st("INSERT OR REPLACE INTO game_ladder (house, endpoint, item_key, price, quantity) VALUES (?,?,?,?,?)");
+        for (const [itemKey, steps] of s.ladders) {
+          const k = keys.get(itemKey) ?? resolve(itemKey, parseInt(itemKey, 10));
+          for (const st of steps) lad.run(house, EP_NAME[k.ep], itemKey, st.price, st.quantity);
+        }
+      }
+      this.db.exec("COMMIT");
+      this.localWrites++;
+      return true;
+    } catch (e) {
+      this.rollback();
+      this.keyCache.delete(house);
+      throw e;
+    }
+  }
+
+  /** The house's newest in-game scan by scan time (not import order). */
+  lastGameScan(house: number): GameScanMeta | undefined {
+    const r = this.st("SELECT scan_id, at_s, character, auctions FROM game_scans WHERE house=? ORDER BY at_s DESC, scan_id DESC LIMIT 1").get(
+      house,
+    ) as Row | undefined;
+    if (!r) return undefined;
+    return { scanId: String(r.scan_id), house, atMs: Number(r.at_s) * 1000, character: String(r.character), auctions: Number(r.auctions) };
+  }
+
+  hasGameScan(scanId: string): boolean {
+    return this.st("SELECT 1 AS x FROM game_scans WHERE scan_id=?").get(scanId) !== undefined;
+  }
+
+  /** Newest data time of the house from either source: Blizzard snapshot or in-game scan. */
+  lastObservation(house: number): number | undefined {
+    const b = this.lastSnapshot(house);
+    const g = this.lastGameScan(house)?.atMs;
+    if (b === undefined) return g;
+    if (g === undefined) return b;
+    return Math.max(b, g);
   }
 
   latest(house: number, itemKeys: string[]): Map<string, LatestRow> {
@@ -517,10 +640,14 @@ export class AuctionStore {
     if (hourlyDays > 0 || dailyDays > 0) {
       const pruneH = this.st(STORE_SQL.pruneHourly);
       const pruneD = this.st(STORE_SQL.pruneDaily);
+      const pruneG = this.st(STORE_SQL.pruneGameHourly);
       for (const house of houses) {
         this.db.exec("BEGIN IMMEDIATE");
         try {
-          if (hourlyDays > 0) deleted += Number(pruneH.run(house, (today - hourlyDays) * DAY_S).changes);
+          if (hourlyDays > 0) {
+            deleted += Number(pruneH.run(house, (today - hourlyDays) * DAY_S).changes);
+            deleted += Number(pruneG.run(house, (today - hourlyDays) * DAY_S).changes);
+          }
           if (dailyDays > 0) deleted += Number(pruneD.run(house, today - dailyDays).changes);
           this.db.exec("COMMIT");
         } catch (e) {

@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { AuctionStore, SCHEMA_VERSION, STORE_SQL } from "./store.js";
+import { AuctionStore, SCHEMA_VERSION, STORE_SQL, type GameScanMeta } from "./store.js";
+import type { CommodityFlag } from "./gameFormat.js";
 import type { ItemSummary, SnapshotSummary } from "./summarize.js";
 
 const DAY = 86_400_000;
@@ -294,6 +295,8 @@ test("EXPLAIN QUERY PLAN: no hot query scans hourly or daily", () => {
     assert.ok(noFullScan("rollupDay").some((d) => /SEARCH hourly USING PRIMARY KEY \(key_id=\? AND at_s>\? AND at_s<\?\)/.test(d)));
     assert.ok(noFullScan("pruneHourly").some((d) => /SEARCH hourly USING PRIMARY KEY \(key_id=\? AND at_s<\?\)/.test(d)));
     assert.ok(noFullScan("pruneDaily").some((d) => /SEARCH daily USING PRIMARY KEY \(key_id=\? AND day<\?\)/.test(d)));
+    const pg = plan(dbPath, STORE_SQL.pruneGameHourly);
+    assert.ok(pg.some((d) => /SEARCH game_hourly USING PRIMARY KEY \(key_id=\? AND at_s<\?\)/.test(d)), JSON.stringify(pg));
     assert.ok(noFullScan("mediansHourly").some((d) => /SEARCH hourly USING PRIMARY KEY \(key_id=\? AND at_s>\?\)/.test(d)));
     assert.ok(noFullScan("mediansDaily").some((d) => /SEARCH daily USING PRIMARY KEY \(key_id=\? AND day>\? AND day<\?\)/.test(d)));
   });
@@ -430,5 +433,155 @@ test("hourlyMedianCV is stddev over mean and omits keys with fewer than 2 points
     assert.ok(Math.abs(cv.get("1")! - 0.1) < 1e-9);
     assert.equal(cv.has("2"), false);
     assert.equal(s.hourlyMedianCV(110, T0 + HOUR).size, 0);
+  });
+});
+
+// ---- In-game scans ----
+
+const MIN = 60_000;
+
+function meta(scanId: string, atMs: number, house = 110): GameScanMeta {
+  return { scanId, house, atMs, character: "Tester-Realm", auctions: 3 };
+}
+
+function kindsOf(entries: Record<string, CommodityFlag>): Map<string, CommodityFlag> {
+  return new Map(Object.entries(entries));
+}
+
+function rows(dbPath: string, sql: string, ...args: (string | number)[]): Record<string, unknown>[] {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    return (db.prepare(sql).all(...args) as Record<string, unknown>[]).map((r) => ({ ...r }));
+  } finally {
+    db.close();
+  }
+}
+
+test("opening a v2 DB without game tables keeps its history and adds them", () => {
+  withStore((dbPath, open) => {
+    open().saveSnapshot(110, "main", T0, snap([item("2840", 50, 55)]));
+    const raw = new DatabaseSync(dbPath);
+    raw.exec("DROP TABLE game_scans; DROP TABLE game_hourly; DROP TABLE game_ladder;");
+    raw.close();
+    const logged: string[] = [];
+    const err = console.error;
+    console.error = (...a: unknown[]) => void logged.push(a.join(" "));
+    let s: AuctionStore;
+    try {
+      s = open();
+    } finally {
+      console.error = err;
+    }
+    assert.deepEqual(logged, []);
+    assert.deepEqual(s.history(110, "2840", 0, "hourly"), [{ at: T0, low: 50, median: 55, quantity: 10 }]);
+    assert.equal(s.saveGameScan(meta("a", T0 + 10 * MIN), snap([item("2840", 40, 45)], { "2840": [[40, 2]] }), kindsOf({ "2840": "c" })), true);
+    assert.equal(s.hasGameScan("a"), true);
+    assert.deepEqual(rows(dbPath, "SELECT v FROM meta WHERE k='schema_version'"), [{ v: SCHEMA_VERSION }]);
+  });
+});
+
+test("saveGameScan is idempotent per scan id", () => {
+  withStore((dbPath, open) => {
+    const s = open();
+    const summary = snap([item("2840", 40, 45), item("4417:12742", 9, 9)], { "2840": [[40, 2]] });
+    const kinds = kindsOf({ "2840": "c", "4417:12742": "i" });
+    assert.equal(s.hasGameScan("a"), false);
+    assert.equal(s.saveGameScan(meta("a", T0), summary, kinds), true);
+    const count = () => Number(rows(dbPath, "SELECT COUNT(*) AS n FROM game_hourly")[0].n);
+    assert.equal(count(), 2);
+    // Same id, even with other data or another time: nothing is stored.
+    assert.equal(s.saveGameScan(meta("a", T0 + HOUR), snap([item("5", 1, 1)]), kindsOf({ "5": "c" })), false);
+    assert.equal(open().saveGameScan(meta("a", T0), summary, kinds), false);
+    assert.equal(count(), 2);
+    assert.deepEqual(s.lastGameScan(110), meta("a", T0));
+    assert.equal(s.lastGameScan(111), undefined);
+  });
+});
+
+test("an older scan imported after a newer one does not replace its ladder", () => {
+  withStore((dbPath, open) => {
+    const s = open();
+    const kinds = kindsOf({ "2840": "c" });
+    assert.equal(s.saveGameScan(meta("new", T0 + 10 * MIN), snap([item("2840", 50, 50)], { "2840": [[50, 3]] }), kinds), true);
+    assert.equal(s.saveGameScan(meta("old", T0 + 5 * MIN), snap([item("2840", 99, 99)], { "2840": [[99, 1]] }), kinds), true);
+    assert.deepEqual(rows(dbPath, "SELECT endpoint, price, quantity FROM game_ladder WHERE house=110 AND item_key='2840'"), [
+      { endpoint: "commodities", price: 50, quantity: 3 },
+    ]);
+    assert.equal(s.lastGameScan(110)!.atMs, T0 + 10 * MIN);
+    // The older scan's hourly row is still history.
+    assert.equal(Number(rows(dbPath, "SELECT COUNT(*) AS n FROM game_hourly")[0].n), 2);
+    // A newer one replaces the whole house's game ladder.
+    s.saveGameScan(meta("newer", T0 + 20 * MIN), snap([item("5", 1, 1)], { "5": [[1, 4]] }), kindsOf({ "5": "c" }));
+    assert.deepEqual(rows(dbPath, "SELECT item_key, price FROM game_ladder WHERE house=110"), [{ item_key: "5", price: 1 }]);
+  });
+});
+
+test("a game-only key takes its endpoint from kinds and Blizzard corrects it", () => {
+  withStore((dbPath, open) => {
+    const s = open();
+    const other = open();
+    other.saveSnapshot(110, "main", T0 - HOUR, snap([item("1", 1, 1)])); // loads its key cache before the game keys exist
+    s.saveGameScan(
+      meta("a", T0),
+      snap([item("9999", 7, 7), item("8888", 6, 6), item("2840", 5, 5)], { "9999": [[7, 1]], "8888": [[6, 1]], "2840": [[5, 1]] }),
+      kindsOf({ "9999": "i", "8888": "?", "2840": "c" }),
+    );
+    const ep = (key: string) => rows(dbPath, "SELECT ep FROM keys WHERE house=110 AND item_key=?", key)[0].ep;
+    assert.deepEqual([ep("9999"), ep("8888"), ep("2840")], [0, 0, 1]);
+    assert.deepEqual(rows(dbPath, "SELECT endpoint FROM game_ladder WHERE item_key='9999'"), [{ endpoint: "main" }]);
+    // An existing key keeps its endpoint whatever kinds says.
+    s.saveGameScan(meta("b", T0 + MIN), snap([item("1", 1, 1)], { "1": [[1, 1]] }), kindsOf({ "1": "c" }));
+    assert.equal(ep("1"), 0);
+    assert.deepEqual(rows(dbPath, "SELECT endpoint FROM game_ladder WHERE item_key='1'"), [{ endpoint: "main" }]);
+    s.saveGameScan(
+      meta("c", T0 + 2 * MIN),
+      snap([item("9999", 7, 7), item("8888", 6, 6)], { "9999": [[7, 1]], "8888": [[6, 1]] }),
+      kindsOf({ "9999": "i", "8888": "?" }),
+    );
+    // Blizzard says commodities: the same store (cached key) and another store (key unknown to its cache).
+    s.saveSnapshot(110, "commodities", T0 + HOUR, snap([item("9999", 7, 7)]));
+    other.saveSnapshot(110, "commodities", T0 + 2 * HOUR, snap([item("8888", 6, 6)]));
+    assert.deepEqual([ep("9999"), ep("8888")], [1, 1]);
+    assert.deepEqual(rows(dbPath, "SELECT item_key FROM game_ladder WHERE endpoint='main' AND item_key IN ('9999','8888')"), []);
+    // A later game scan files them under commodities.
+    s.saveGameScan(
+      meta("d", T0 + 3 * HOUR),
+      snap([item("9999", 7, 7), item("8888", 6, 6)], { "9999": [[7, 1]], "8888": [[6, 1]] }),
+      kindsOf({ "9999": "i", "8888": "?" }),
+    );
+    assert.deepEqual(rows(dbPath, "SELECT item_key, endpoint FROM game_ladder ORDER BY item_key"), [
+      { item_key: "8888", endpoint: "commodities" },
+      { item_key: "9999", endpoint: "commodities" },
+    ]);
+  });
+});
+
+test("game scans never change lastModified", () => {
+  withStore((_p, open) => {
+    const s = open();
+    s.saveSnapshot(110, "main", T0, snap([item("4417", 9, 9)]));
+    s.saveSnapshot(110, "commodities", T0, snap([item("2840", 5, 5)]));
+    assert.equal(s.lastObservation(110), T0);
+    s.saveGameScan(meta("a", T0 + 30 * MIN), snap([item("4417", 8, 8), item("2840", 4, 4)]), kindsOf({ "4417": "i", "2840": "c" }));
+    assert.equal(s.lastModified(110, "main"), T0);
+    assert.equal(s.lastModified(110, "commodities"), T0);
+    assert.equal(s.lastSnapshot(110), T0);
+    assert.equal(s.hasSnapshot(110, "main", T0 + 30 * MIN), false);
+    assert.equal(s.lastObservation(110), T0 + 30 * MIN);
+    assert.equal(s.lastObservation(111), undefined);
+    s.saveSnapshot(110, "main", T0 + HOUR, snap([item("4417", 9, 9)]));
+    assert.equal(s.lastObservation(110), T0 + HOUR);
+  });
+});
+
+test("rollupAndPrune prunes game_hourly with the hourly retention and keeps game_scans", () => {
+  withStore((dbPath, open) => {
+    const s = open();
+    const d0 = Date.UTC(2026, 1, 1);
+    s.saveGameScan(meta("old", d0 + HOUR), snap([item("2840", 5, 5)]), kindsOf({ "2840": "c" }));
+    s.saveGameScan(meta("new", d0 + 5 * DAY + HOUR), snap([item("2840", 6, 6)]), kindsOf({ "2840": "c" }));
+    s.rollupAndPrune(d0 + 5 * DAY + 2 * HOUR, 2, 0);
+    assert.deepEqual(rows(dbPath, "SELECT at_s FROM game_hourly"), [{ at_s: (d0 + 5 * DAY + HOUR) / 1000 }]);
+    assert.equal(s.hasGameScan("old"), true);
   });
 });
