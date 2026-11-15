@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
@@ -23,6 +23,8 @@ export interface ScheduleCommand {
   removeFile?: string;
   /** a failure of this command is expected (e.g. unloading a job that isn't loaded) and doesn't fail the run */
   ignoreFailure?: boolean;
+  /** a check: if it fails, there is nothing to remove, so the remaining commands are skipped */
+  probe?: boolean;
 }
 
 const TASK = "wow-forever-collect";
@@ -86,7 +88,12 @@ export function scheduleCommands(
 }
 
 export function unscheduleCommands(platform: Platform, home: string): ScheduleCommand[] {
-  if (platform === "win32") return [{ cmd: "schtasks", args: ["/Delete", "/F", "/TN", TASK] }];
+  if (platform === "win32") {
+    return [
+      { cmd: "schtasks", args: ["/Query", "/TN", TASK], probe: true },
+      { cmd: "schtasks", args: ["/Delete", "/F", "/TN", TASK] },
+    ];
+  }
   if (platform === "darwin") {
     const path = plistPath(home);
     return [{ cmd: "launchctl", args: ["unload", "-w", path], removeFile: path }];
@@ -116,25 +123,46 @@ export function trayLaunchArgs(nodePath: string, projectDir: string): string[] {
   return ["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", win32.join(projectDir, "tray", "tray.ps1"), "-Node", nodePath, "-Root", projectDir];
 }
 
+/**
+ * The tray's command line: PowerShell inside a headless conhost, so no console window opens at all
+ * (a plain powershell.exe would open one, and Windows 11 may hand it to Windows Terminal, where
+ * -WindowStyle Hidden can't hide it and closing it would kill the tray).
+ */
+export function trayLauncher(systemRoot: string, nodePath: string, projectDir: string): { file: string; args: string[] } {
+  const sys = win32.join(systemRoot, "System32");
+  return {
+    file: win32.join(sys, "conhost.exe"),
+    args: ["--headless", win32.join(sys, "WindowsPowerShell", "v1.0", "powershell.exe"), ...trayLaunchArgs(nodePath, projectDir)],
+  };
+}
+
 /** Creates (on) or removes (off) the Startup-folder shortcut that starts the tray at login. */
-export function startupCommands(on: boolean, appData: string, nodePath: string, projectDir: string): ScheduleCommand[] {
+export function startupCommands(on: boolean, appData: string, nodePath: string, projectDir: string, systemRoot = "C:\\Windows"): ScheduleCommand[] {
   const lnk = trayShortcutPath(appData);
-  if (!on) return [ps(`Remove-Item -LiteralPath ${psq(lnk)} -ErrorAction SilentlyContinue`)];
-  const args = trayLaunchArgs(nodePath, projectDir)
-    .map((a) => `"${a}"`)
-    .join(" ");
+  if (!on) return [ps(`if (Test-Path -LiteralPath ${psq(lnk)}) { Remove-Item -LiteralPath ${psq(lnk)} }`)];
+  const l = trayLauncher(systemRoot, nodePath, projectDir);
+  const args = l.args.map((a) => `"${a}"`).join(" ");
   return [
     ps(
-      `$s = (New-Object -ComObject WScript.Shell).CreateShortcut(${psq(lnk)}); $s.TargetPath = 'powershell.exe'; ` +
+      `$s = (New-Object -ComObject WScript.Shell).CreateShortcut(${psq(lnk)}); $s.TargetPath = ${psq(l.file)}; ` +
         `$s.Arguments = ${psq(args)}; $s.WorkingDirectory = ${psq(projectDir)}; $s.WindowStyle = 7; ` +
         `$s.Description = ${psq(TRAY_DESCRIPTION)}; $s.Save()`,
     ),
   ];
 }
 
+/**
+ * Starts the tray now. Goes through Start-Process: a detached spawn from Node gives PowerShell no console,
+ * and Windows PowerShell then exits at once without running the script.
+ */
+export function trayStartCommand(systemRoot: string, nodePath: string, projectDir: string): ScheduleCommand {
+  const l = trayLauncher(systemRoot, nodePath, projectDir);
+  return ps(`Start-Process -FilePath ${psq(l.file)} -WindowStyle Hidden -ArgumentList ${l.args.map((a) => psq(`"${a}"`)).join(",")}`);
+}
+
 /** Asks a running tray to quit; fails harmlessly when none is running. */
 export function quitTrayCommand(): ScheduleCommand {
-  return ps(`[Threading.EventWaitHandle]::OpenExisting(${psq(TRAY_QUIT_EVENT)}).Set() | Out-Null`, true);
+  return ps(`try { [Threading.EventWaitHandle]::OpenExisting(${psq(TRAY_QUIT_EVENT)}).Set() | Out-Null } catch { }`, true);
 }
 
 export function uninstallNote(projectDir: string): string {
@@ -329,6 +357,9 @@ export function removeSchedule(platform: Platform, dry: boolean): number {
       if (!existsSync(c.removeFile)) return (console.log("nothing scheduled"), 0);
       if (!succeeded(run(c.cmd, c.args))) return (console.error(`launchctl unload failed; leaving ${c.removeFile} in place`), 1);
       rmSync(c.removeFile, { force: true });
+    } else if (c.probe) {
+      const r = spawnSync(c.cmd, c.args, { encoding: "utf8", windowsHide: true });
+      if (!succeeded(r)) return (console.log("nothing scheduled"), 0);
     } else {
       const r = run(c.cmd, c.args);
       const kind = classifySchtasksDelete(r);
@@ -388,17 +419,16 @@ function runAll(cmds: ScheduleCommand[], dry: boolean): number {
   return code;
 }
 
+const systemRoot = () => process.env.SystemRoot ?? "C:\\Windows";
+
 function launchTray(root: string, dry: boolean): number {
-  const args = trayLaunchArgs(process.execPath, root);
-  if (dry) return (console.log(`[dry-run] would start: ${show({ cmd: "powershell.exe", args })}`), 0);
-  const child = spawn("powershell.exe", args, { cwd: root, detached: true, stdio: "ignore", windowsHide: true });
-  child.on("error", (e) => console.error(`failed to start the tray app: ${e.message}`));
-  child.unref();
-  console.log("Started the tray app: look for the icon by the clock (it may be under the ^ overflow arrow).");
+  const code = runAll([trayStartCommand(systemRoot(), process.execPath, root)], dry);
+  if (code !== 0) return (console.error("failed to start the tray app"), 1);
+  if (!dry) console.log("Started the tray app: look for the gold coin icon by the clock (it may be under the ^ overflow arrow).");
   return 0;
 }
 
-const startup = (on: boolean, root: string, dry: boolean) => runAll(startupCommands(on, appData(), process.execPath, root), dry);
+const startup = (on: boolean, root: string, dry: boolean) => runAll(startupCommands(on, appData(), process.execPath, root, systemRoot()), dry);
 
 /** Marks a legacy scheduled task as off, if one was recorded as on. */
 function forgetLegacyTask(dbPath: string, dry: boolean): void {

@@ -15,6 +15,8 @@ import {
   scheduleCommands,
   startupCommands,
   trayLaunchArgs,
+  trayLauncher,
+  trayStartCommand,
   trayShortcutPath,
   uninstallNote,
   unscheduleCommands,
@@ -61,13 +63,34 @@ test("startupCommands escapes an apostrophe path and removes on off", () => {
   assert.ok(ps.includes(W`"C:\Bob''s Games\wow\tray\tray.ps1"`), "each launch argument is double-quoted");
   assert.ok(ps.includes(W`'C:\Bob''s Games\wow'`), "working directory");
   assert.ok(ps.includes("WScript.Shell"));
+  assert.ok(ps.includes(W`$s.TargetPath = 'C:\Windows\System32\conhost.exe'`), "headless conhost, so no console or Terminal window opens");
+  assert.ok(ps.includes(W`"--headless" "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" "-NoProfile"`));
   const [off] = startupCommands(false, W`C:\A`, "n", "p");
   assert.ok(off.args[off.args.length - 1].includes(W`Remove-Item -LiteralPath 'C:\A\Microsoft\Windows\Start Menu\Programs\Startup\WoW Forever prices.lnk'`));
+  // A missing shortcut is fine: Remove-Item on it would make PowerShell exit 1 even with SilentlyContinue.
+  assert.ok(off.args[off.args.length - 1].includes("if (Test-Path -LiteralPath "), "only removes a shortcut that exists");
+});
+
+test("trayLauncher runs PowerShell inside headless conhost", () => {
+  const l = trayLauncher(W`D:\Win`, W`C:\n\node.exe`, W`C:\wow`);
+  assert.equal(l.file, W`D:\Win\System32\conhost.exe`);
+  assert.deepEqual(l.args.slice(0, 2), ["--headless", W`D:\Win\System32\WindowsPowerShell\v1.0\powershell.exe`]);
+  assert.deepEqual(l.args.slice(2), trayLaunchArgs(W`C:\n\node.exe`, W`C:\wow`));
+});
+
+test("trayStartCommand starts the tray through Start-Process (a detached spawn makes PowerShell exit at once)", () => {
+  const c = trayStartCommand(W`C:\Windows`, W`C:\n\node.exe`, W`C:\Bob's Games\wow`);
+  const ps = c.args[c.args.length - 1];
+  assert.equal(c.cmd, "powershell");
+  assert.ok(ps.includes(W`Start-Process -FilePath 'C:\Windows\System32\conhost.exe' -WindowStyle Hidden -ArgumentList '"--headless"',`));
+  assert.ok(ps.includes(W`'"C:\Bob''s Games\wow\tray\tray.ps1"'`));
+  assert.ok(!ps.includes("Bob's"));
 });
 
 test("quitTrayCommand signals the named event and tolerates no tray", () => {
   const c = quitTrayCommand();
   assert.equal(c.ignoreFailure, true);
+  assert.match(c.args[c.args.length - 1], /; try \{ .*\} catch \{ \}$/, "no error record when no tray is running");
   assert.ok(c.args[c.args.length - 1].includes(W`Local\WoWForeverTrayQuit`));
 });
 
@@ -109,7 +132,11 @@ test("scheduleCommands linux writes a tagged crontab line", () => {
 });
 
 test("unscheduleCommands per platform", () => {
-  assert.deepEqual(unscheduleCommands("win32", "C:\\u")[0].args, ["/Delete", "/F", "/TN", "wow-forever-collect"]);
+  // Windows asks first, so "not found" doesn't depend on the (localized) wording of schtasks' error.
+  const [query, del] = unscheduleCommands("win32", "C:\\u");
+  assert.deepEqual(query.args, ["/Query", "/TN", "wow-forever-collect"]);
+  assert.equal(query.probe, true);
+  assert.deepEqual(del.args, ["/Delete", "/F", "/TN", "wow-forever-collect"]);
   assert.ok(unscheduleCommands("darwin", "/h")[0].args.includes("unload"));
   assert.equal(unscheduleCommands("linux", "/h")[0].cronRemove, true);
 });
