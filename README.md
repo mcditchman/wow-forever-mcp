@@ -72,11 +72,17 @@ The price, deal and profession tools (every auction tool except `get_auction_hou
 
 ### Which houses get collected
 
-The API lists auction houses in sets (15 houses at the time of writing: Alliance, Horde and Blackwater per set). The default, `AH_HOUSES=auto`, collects **all three houses of one market set, picked once for your default character's faction and kept**, so alts on either faction have history:
+The API lists 15 auction houses in five sets, one per market: an Alliance, a Horde and a Blackwater house each. Every ruleset lists all 15, and the ruleset in the URL is ignored, so the API can't say which set is which ruleset's market. The default, `AH_HOUSES=auto`, collects **all three houses of your default character's ruleset**, so alts on either faction have history:
 
-- The first run downloads every house once (about 85 MB, measured) to see which sets are active.
-- `auto` then picks the set whose house for your character's faction has the most listings, remembers it in the database, and keeps it. It picks again only if your default character's faction changes, or after `npm run reset-data`.
-- `get_auction_houses` says which set it picked and why.
+| Ruleset | Houses (Alliance / Horde / Blackwater) | How it's known |
+|---|---|---|
+| Normal | 111 / 114 / 117 | Confirmed: an item posted on Normal Horde at an odd price showed up in house 114 |
+| PvP, Roleplay, Roleplay PvP | one each of 110/113/116, 119/120/121 and 123/124/125 | Not confirmed yet; 112/115/118 are empty |
+
+- On a confirmed ruleset, `auto` uses that ruleset's houses straight away.
+- On any other ruleset, the first run downloads every house once (about 85 MB, measured). `auto` then guesses the set whose house for your character's faction has the most listings, leaving out sets confirmed for other rulesets, and keeps that guess until your character's faction or ruleset changes, or until `npm run reset-data`.
+- `get_auction_houses` shows each house's ruleset (or "unconfirmed"), which houses it picked and why.
+- To confirm another ruleset, post a cheap item at an odd price (say 7g 77s 77c) on that ruleset's auction house. After the next hourly snapshot, find the house that lists it, and add its set to `CONFIRMED_SETS` in `src/auction/houses.ts`.
 
 `AH_HOUSES=all` collects every non-empty house in every set, and a comma-separated list of ids collects just those.
 

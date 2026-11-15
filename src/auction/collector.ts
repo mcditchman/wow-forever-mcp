@@ -2,6 +2,7 @@ import { Worker } from "node:worker_threads";
 import type { BlizzardClient } from "../blizzard.js";
 import type { CollectorWorkerData } from "./collectorWorker.js";
 import type { AuctionConfig } from "./config.js";
+import { URL_RULESET } from "./houses.js";
 import { summarize } from "./summarize.js";
 import type { AuctionStore, Endpoint } from "./store.js";
 
@@ -16,7 +17,7 @@ const ENDPOINTS: Endpoint[] = ["main", "commodities"];
 const LOG = "[wow-forever-mcp] collector:";
 
 const pathFor = (house: number, endpoint: Endpoint): string =>
-  `/data/wow/ruleset/1/auctions/${house}${endpoint === "commodities" ? "/commodities" : ""}`;
+  `/data/wow/ruleset/${URL_RULESET}/auctions/${house}${endpoint === "commodities" ? "/commodities" : ""}`;
 
 /**
  * Fetch each house's endpoints sequentially (one large body in memory at a time)

@@ -4,7 +4,7 @@ import type { FanDb } from "../fandb.js";
 import * as fmt from "../format.js";
 import type { ToolFn } from "../toolkit.js";
 import type { AuctionConfig } from "./config.js";
-import { characterFaction, houseArg, resolveHouses } from "./houses.js";
+import { characterFaction, characterMarket, houseArg, resolveHouses, type CharacterMarket } from "./houses.js";
 import { findDeals } from "./deals.js";
 import { registerCraftTools } from "./craftTools.js";
 import type { ItemNames } from "./items.js";
@@ -340,18 +340,18 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
 
   tool(
     "get_auction_houses",
-    "List every auction house (id, name, faction, set, latest listing count, whether it is being collected, last snapshot time, days of history), why the collected houses were chosen, the price-history DB size, how the collector runs, and whether a scheduled background job is collecting (last run, and the date it switches itself off after 14 days without an auction tool being used).",
+    "List every auction house (id, name, faction, set, ruleset where confirmed, latest listing count, whether it is being collected, last snapshot time, days of history), why the collected houses were chosen, the price-history DB size, how the collector runs, and whether a scheduled background job is collecting (last run, and the date it switches itself off after 14 days without an auction tool being used).",
     {},
     async () => {
       const resolved = await resolveHouses(api, store, cfg, defaultCharacter);
       const counts = store.houseListingCounts();
       const now = Date.now();
-      let characterFactionName: string | undefined;
+      let market: CharacterMarket | undefined;
       if (defaultCharacter) {
         try {
-          characterFactionName = await characterFaction(api, defaultCharacter);
+          market = await characterMarket(api, defaultCharacter);
         } catch {
-          /* faction is informational only */
+          /* faction and ruleset are informational only */
         }
       }
       return {
@@ -363,6 +363,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
             name: h.name,
             faction: h.faction,
             set: h.set,
+            ruleset: h.ruleset ?? "unconfirmed",
             listings: counts.get(h.id) ?? null,
             collected: resolved.ids.includes(h.id),
             last_snapshot: last === undefined ? null : new Date(last).toISOString(),
@@ -371,7 +372,10 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
         }),
         collected_houses: resolved.ids,
         selection: resolved.reason,
-        default_character_faction: characterFactionName ?? null,
+        default_character_faction: market?.faction ?? null,
+        default_character_ruleset: market?.ruleset?.name ?? null,
+        rulesets_note:
+          "The API lists the same 15 houses under every ruleset, so which houses belong to which ruleset is known only where it was confirmed (see each house's ruleset).",
         db_size_mb: Math.round((store.sizeBytes() / 1_048_576) * 10) / 10,
         collector: cfg.collect
           ? `collects every ${cfg.pollMinutes} min while this server runs`

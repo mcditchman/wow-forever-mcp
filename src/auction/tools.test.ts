@@ -201,3 +201,15 @@ test("on Windows get_auction_houses reports the tray app", async () => {
   assert.equal(r.background_job.status, "off");
   assert.match(r.background_job.note, /npm run tray/);
 });
+
+test("get_auction_houses names each house's ruleset where it is confirmed", async () => {
+  const { deps } = setup();
+  const horde = { auctions: [{ id: 113, name: "Horde Auction House" }, { id: 114, name: "Horde Auction House" }] };
+  const api = { get: async (path: string) => (path.includes("auctions/index") ? horde : { name: "Copper Bar" }) } as any;
+  const handlers = new Map<string, (a: any) => Promise<unknown>>();
+  registerAuctionTools(((name: string, _d: string, _s: unknown, run: (a: any) => Promise<unknown>) => void handlers.set(name, run)) as any, { ...deps, api, platform: "linux" });
+  const r: any = await handlers.get("get_auction_houses")!({});
+  const house = (id: number) => r.houses.find((h: any) => h.id === id);
+  assert.equal(house(114)?.ruleset, "Normal");
+  assert.equal(house(113)?.ruleset, "unconfirmed");
+});
