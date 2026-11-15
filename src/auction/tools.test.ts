@@ -182,7 +182,7 @@ test("find_auction_deals skips short history and says so, then finds a deal with
 test("every registered auction tool records its use; get_auction_houses reports the background job", async () => {
   const { deps, store } = setup();
   const handlers = new Map<string, (a: any) => Promise<unknown>>();
-  registerAuctionTools(((name: string, _d: string, _s: unknown, run: (a: any) => Promise<unknown>) => void handlers.set(name, run)) as any, deps);
+  registerAuctionTools(((name: string, _d: string, _s: unknown, run: (a: any) => Promise<unknown>) => void handlers.set(name, run)) as any, { ...deps, platform: "linux" });
   for (const name of ["get_item_prices", "get_price_history", "find_auction_deals", "get_auction_houses", "plan_profession_leveling", "find_crafting_profit"]) {
     assert.ok(handlers.has(name), name);
   }
@@ -191,4 +191,13 @@ test("every registered auction tool records its use; get_auction_houses reports 
   assert.ok(Number(store.getMeta("last_tool_use")) > Date.now() - 60_000);
   assert.equal(r.background_job.status, "off");
   assert.match(r.background_job.note, /^Not scheduled/);
+});
+
+test("on Windows get_auction_houses reports the tray app", async () => {
+  const { deps } = setup();
+  const handlers = new Map<string, (a: any) => Promise<unknown>>();
+  registerAuctionTools(((name: string, _d: string, _s: unknown, run: (a: any) => Promise<unknown>) => void handlers.set(name, run)) as any, { ...deps, platform: "win32" });
+  const r: any = await handlers.get("get_auction_houses")!({});
+  assert.equal(r.background_job.status, "off");
+  assert.match(r.background_job.note, /npm run tray/);
 });

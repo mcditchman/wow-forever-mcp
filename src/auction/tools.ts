@@ -10,7 +10,8 @@ import { registerCraftTools } from "./craftTools.js";
 import type { ItemNames } from "./items.js";
 import type { RecipeBook } from "./recipes.js";
 import type { AuctionStore } from "./store.js";
-import { noteToolUse, scheduleStatus } from "./schedule.js";
+import { noteToolUse } from "./schedule.js";
+import { backgroundJobStatus } from "./tray.js";
 
 export interface AuctionDeps {
   api: BlizzardClient;
@@ -23,6 +24,8 @@ export interface AuctionDeps {
   /** Test hook: how long a recipe lookup may take before the tools answer "loading" (default 45 s). */
   guardMs?: number;
   defaultCharacter?: { name: string; surname: string };
+  /** Which background job get_auction_houses describes (default: this OS). */
+  platform?: NodeJS.Platform;
 }
 
 const DAY = 86_400_000;
@@ -373,7 +376,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
         collector: cfg.collect
           ? `collects every ${cfg.pollMinutes} min while this server runs`
           : "disabled in this server (AH_COLLECT=off)",
-        background_job: scheduleStatus(store, now),
+        background_job: backgroundJobStatus(deps.platform ?? process.platform, store, now),
       };
     },
   );

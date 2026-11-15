@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { format } from "node:util";
 import { fileURLToPath } from "node:url";
 import { BlizzardClient, type Region } from "./blizzard.js";
 import { loadAuctionConfig } from "./auction/config.js";
@@ -8,10 +9,27 @@ import { collectOnce, startCollector, type CollectResult } from "./auction/colle
 import { resolveHouses } from "./auction/houses.js";
 import { AuctionStore } from "./auction/store.js";
 import { IDLE_DAYS, idleDecision, markUnscheduled, noteScheduledRun } from "./auction/schedule.js";
+import { noteTrayRunEnd, noteTrayRunStart, rotateLog, traySummary, type TraySummary } from "./auction/tray.js";
 import { currentPlatform, removeSchedule, SCHEDULED_FLAG } from "./maintenance.js";
 
 // Load .env from the project root, regardless of cwd.
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const TRAY = process.argv.includes("--tray");
+if (TRAY) {
+  // Started by the Windows tray app: stdout carries only the final JSON summary; everything else goes to the log.
+  const cacheDir = join(root, ".cache");
+  mkdirSync(cacheDir, { recursive: true });
+  const logPath = join(cacheDir, "collect.log");
+  rotateLog(logPath);
+  console.error = (...a: unknown[]) => {
+    try {
+      appendFileSync(logPath, `${new Date().toISOString()} ${format(...a)}
+`);
+    } catch {
+      /* a log write must never stop a collect */
+    }
+  };
+}
 const envPath = resolve(root, ".env");
 if (existsSync(envPath)) process.loadEnvFile(envPath);
 
@@ -34,17 +52,22 @@ function report(results: CollectResult[]): void {
   for (const r of results) console.error(`${r.house} ${r.endpoint} ${r.status}${r.error ? ` (${r.error})` : ""}`);
 }
 
-const run = async (): Promise<CollectResult[]> => {
+const run = async (): Promise<{ ids: number[]; results: CollectResult[] }> => {
   const houses = await resolveHouses(api, store, cfg, defaultCharacter);
   console.error(`[wow-forever-mcp] houses ${houses.ids.join(",")}: ${houses.reason}`);
   const results = await collectOnce(api, store, houses.ids, cfg);
   report(results);
-  return results;
+  return { ids: houses.ids, results };
+};
+
+const newestOf = (ids: number[]): number | undefined => {
+  const all = ids.map((id) => store.lastSnapshot(id)).filter((t): t is number => t !== undefined);
+  return all.length ? Math.max(...all) : undefined;
 };
 
 if (process.argv.includes("--watch")) {
   console.error(`[wow-forever-mcp] collecting every ${cfg.pollMinutes} min (db ${cfg.dbPath})`);
-  startCollector(run, cfg.pollMinutes);
+  startCollector(() => run(), cfg.pollMinutes);
   setInterval(() => {}, 1 << 30); // keep the process alive; the collector timer is unref'd
   const quit = () => {
     store.close();
@@ -52,6 +75,28 @@ if (process.argv.includes("--watch")) {
   };
   process.on("SIGINT", quit);
   process.on("SIGTERM", quit);
+} else if (TRAY) {
+  let code = 0;
+  let summary: TraySummary;
+  try {
+    noteTrayRunStart(store, cfg.pollMinutes);
+    const { ids, results } = await run();
+    summary = traySummary(results, newestOf(ids), Date.now());
+    if (results.length > 0 && results.every((r) => r.status === "error")) code = 1;
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    console.error(`[wow-forever-mcp] collect failed: ${message}`);
+    summary = { ...traySummary([], undefined, Date.now()), errors: 1, error: message };
+    code = 1;
+  }
+  try {
+    noteTrayRunEnd(store, summary);
+  } catch (e) {
+    console.error(`[wow-forever-mcp] could not record the tray run: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  store.close();
+  process.stdout.write(`${JSON.stringify(summary)}
+`, () => process.exit(code));
 } else if (process.argv.includes(SCHEDULED_FLAG) && idleDecision(store).idle) {
   // Started by `npm run schedule`, but no auction tool has been used for IDLE_DAYS: switch the schedule off.
   console.error(`[wow-forever-mcp] no auction tool used in ${IDLE_DAYS} days; removing the scheduled job (npm run schedule turns it back on)`);
@@ -63,7 +108,7 @@ if (process.argv.includes("--watch")) {
   let code = 0;
   try {
     if (process.argv.includes(SCHEDULED_FLAG)) noteScheduledRun(store);
-    const results = await run();
+    const { results } = await run();
     if (results.length > 0 && results.every((r) => r.status === "error")) code = 1;
   } catch (e) {
     console.error(`[wow-forever-mcp] collect failed: ${e instanceof Error ? e.message : String(e)}`);

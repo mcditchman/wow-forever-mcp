@@ -11,6 +11,7 @@ import { FAN_DB_TYPES, FanDb } from "./fandb.js";
 import { QuestIndex } from "./questIndex.js";
 import { loadAuctionConfig, type AuctionConfig } from "./auction/config.js";
 import { spawnCollectorWorker, startCollector, WorkerCollector } from "./auction/collector.js";
+import { withTrayStandDown } from "./auction/tray.js";
 import { ItemNames } from "./auction/items.js";
 import { RecipeBook } from "./auction/recipes.js";
 import { registerAuctionTools } from "./auction/tools.js";
@@ -452,6 +453,7 @@ tool(
 
 const defaultCharacter = DEFAULT_NAME && DEFAULT_SURNAME ? { name: DEFAULT_NAME, surname: DEFAULT_SURNAME } : undefined;
 let auctionCfg: AuctionConfig | undefined;
+let auctionStore: import("./auction/store.js").AuctionStore | undefined;
 let registered = false;
 try {
   const cfg = loadAuctionConfig(process.env, resolve(CACHE_DIR, ".."));
@@ -460,6 +462,7 @@ try {
   registered = true;
   registerAuctionTools(tool, { api, store, cfg, fanDb, cacheDir: CACHE_DIR, items: new ItemNames(api, CACHE_DIR, fanDb), recipes: new RecipeBook(api, fanDb, CACHE_DIR), defaultCharacter });
   auctionCfg = cfg;
+  auctionStore = store;
 } catch (e) {
   const message = e instanceof Error ? e.message : String(e);
   console.error("[wow-forever-mcp] auction tools disabled:", message);
@@ -486,11 +489,13 @@ console.error(`[wow-forever-mcp] ready (region ${REGION}${DEFAULT_NAME ? `, defa
 
 // Auction collection runs in a worker thread with its own DB connection, so fetching, parsing and
 // saving never block this process's stdio loop. A crashed worker is replaced on the next tick.
-if (auctionCfg?.collect) {
+if (auctionCfg?.collect && auctionStore) {
   const cfg = auctionCfg;
+  const store = auctionStore;
   const collector = new WorkerCollector(() =>
     spawnCollectorWorker({ clientId: BLIZZARD_CLIENT_ID, clientSecret: BLIZZARD_CLIENT_SECRET, region: REGION, locale: LOCALE, cfg, defaultCharacter }),
   );
-  startCollector(() => collector.run(), cfg.pollMinutes);
+  // While the Windows tray app is collecting, this server leaves it to the tray (see auction/tray.ts).
+  startCollector(withTrayStandDown(store, () => collector.run(), (m) => console.error(`[wow-forever-mcp] ${m}`)), cfg.pollMinutes);
   console.error(`[wow-forever-mcp] auction collector started (every ${cfg.pollMinutes} min, db ${cfg.dbPath})`);
 }
