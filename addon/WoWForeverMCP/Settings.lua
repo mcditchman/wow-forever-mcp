@@ -77,3 +77,41 @@ function WFM.ChatAllows(chat, kind)
   end
   return kind ~= "progress"
 end
+
+-- 190944 -> "190,944"
+function WFM.Thousands(n)
+  local s, k = string.format("%.0f", n), 1
+  while k > 0 do
+    s, k = string.gsub(s, "^(-?%d+)(%d%d%d)", "%1,%2")
+  end
+  return s
+end
+
+-- Seconds -> "45 s ago" or "3 min ago".
+function WFM.AgeText(seconds)
+  seconds = math.max(0, seconds)
+  if seconds < 120 then
+    return string.format("%.0f s ago", seconds)
+  end
+  return string.format("%.0f min ago", math.floor(seconds / 60))
+end
+
+-- The panel's status lines. info = { last = scan record or nil, now = time(), unsent = n,
+-- cooldownLeft = seconds, reading = { next, total } or nil }.
+function WFM.PanelStatus(info)
+  local lines = {}
+  local last = info.last
+  if last then
+    lines[1] = string.format("Last scan: %s AH \194\183 %s auctions \194\183 %s", tostring(last.ahFaction),
+      WFM.Thousands(last.auctions or 0), WFM.AgeText(info.now - (last.startedAt or info.now)))
+  else
+    lines[1] = "Last scan: none yet"
+  end
+  lines[2] = string.format("Unsent scans: %.0f   (/wf send or the button below)", info.unsent)
+  local left = info.cooldownLeft or 0
+  lines[3] = "Next full scan allowed in: " .. (left > 0 and string.format("%.0f min", math.ceil(left / 60)) or "now")
+  if info.reading then
+    lines[4] = string.format("Reading now: %s/%s", WFM.Thousands(info.reading.next), WFM.Thousands(info.reading.total))
+  end
+  return lines
+end

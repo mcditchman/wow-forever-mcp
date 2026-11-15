@@ -655,6 +655,17 @@ end
 
 -- What the options panel calls.
 WFM.StatusLines = StatusLines
+-- The compact block on the options panel (/wf prints the full StatusLines).
+function WFM.PanelStatusLines()
+  local scans = db.scans
+  return WFM.PanelStatus({
+    last = scans[#scans],
+    now = time(),
+    unsent = math.min(session.unsent, #scans),
+    cooldownLeft = CooldownLeft(),
+    reading = read and { next = read.next, total = read.total } or nil,
+  })
+end
 WFM.ScanNow = ManualScan
 WFM.Send = Send
 function WFM.AHOpen()

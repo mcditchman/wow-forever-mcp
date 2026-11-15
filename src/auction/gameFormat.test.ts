@@ -222,3 +222,17 @@ test("every addon Lua file listed in the .toc compiles", () => {
     assert.equal(status, lua.LUA_OK, `${file}: ${status === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(L, -1))}`);
   }
 });
+
+test("PanelStatus gives the compact status lines", () => {
+  const f = (chunk: string) => runSettings(`local l = ${chunk} return table.concat(l, string.char(10))`);
+  assert.equal(
+    f(`WFM.PanelStatus({ last = { ahFaction = "Horde", auctions = 190944, startedAt = 820 }, now = 1000, unsent = 1, cooldownLeft = 601 })`),
+    "Last scan: Horde AH \u00b7 190,944 auctions \u00b7 3 min ago\nUnsent scans: 1   (/wf send or the button below)\nNext full scan allowed in: 11 min",
+  );
+  assert.equal(
+    f(`WFM.PanelStatus({ now = 1000, unsent = 0, cooldownLeft = 0, reading = { next = 500, total = 1200 } })`),
+    "Last scan: none yet\nUnsent scans: 0   (/wf send or the button below)\nNext full scan allowed in: now\nReading now: 500/1,200",
+  );
+  assert.equal(runSettings(`return WFM.AgeText(45)`), "45 s ago");
+  assert.equal(runSettings(`return WFM.Thousands(1234567) .. WFM.Thousands(12)`), "1,234,56712");
+});

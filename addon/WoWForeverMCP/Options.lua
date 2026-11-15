@@ -1,13 +1,13 @@
 -- The options panel: Options > AddOns > WoW Forever MCP (or /wf options). Built once when the
--- addon loads; the widgets are only refreshed when the panel is shown or a scan changes the status.
+-- addon loads. While it is shown, a once-a-second ticker refreshes it; nothing runs while hidden.
 -- Settings live in WOWFOREVERMCP_DB.settings (defaults and limits: Settings.lua).
 -- Lua 5.1: no goto, no //.
 local NAME = "WoW Forever MCP"
 
 local CHAT_CHOICES = {
-  { value = "all", label = "Everything" },
-  { value = "results", label = "Scan results only" },
-  { value = "none", label = "Nothing" },
+  { value = "all", label = "All" },
+  { value = "results", label = "Results only" },
+  { value = "none", label = "None" },
 }
 local KEEP_CHOICES = {
   { value = 1, label = "1" }, { value = 2, label = "2" }, { value = 3, label = "3" },
@@ -34,19 +34,57 @@ local function Label(parent, template, text)
   return fs
 end
 
+-- Makes the label part of the box's click area, as a normal check box label is.
+local function ClickableLabel(box, label)
+  box:SetHitRectInsets(0, -(label:GetStringWidth() + 6), 0, 0)
+end
+
 local title = Label(panel, "GameFontNormalLarge", NAME)
 title:SetPoint("TOPLEFT", 16, -16)
 
-local intro = Label(panel, "GameFontHighlight",
-  "Scans the auction house so Claude sees prices from moments ago. Changes apply at once.")
-intro:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8)
+---------------------------------------------------------------- status
+
+local statusHead = Label(panel, "GameFontNormal", "Status")
+statusHead:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -12)
+
+local statusText = Label(panel, "GameFontHighlight", "")
+statusText:SetPoint("TOPLEFT", statusHead, "BOTTOMLEFT", 8, -6)
+statusText:SetPoint("RIGHT", panel, "RIGHT", -16, 0)
+statusText:SetJustifyH("LEFT")
+statusText:SetJustifyV("TOP")
+statusText:SetHeight(72) -- four lines, so the buttons below don't move while a read is shown
+
+local scanButton = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+scanButton:SetSize(120, 24)
+scanButton:SetPoint("TOPLEFT", statusText, "BOTTOMLEFT", 0, -8)
+scanButton:SetText("Scan now")
+scanButton:SetScript("OnClick", function()
+  WFM.ScanNow()
+end)
+
+local sendButton = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+sendButton:SetSize(210, 24)
+sendButton:SetPoint("LEFT", scanButton, "RIGHT", 8, 0)
+sendButton:SetText("Send to Claude (reloads UI)")
+sendButton:SetScript("OnClick", function()
+  WFM.Send()
+end)
+
+local scanHint = Label(panel, "GameFontDisableSmall", "Open the auction house to scan.")
+scanHint:SetPoint("TOPLEFT", scanButton, "BOTTOMLEFT", 0, -4)
+
+---------------------------------------------------------------- settings
+
+local settingsHead = Label(panel, "GameFontNormal", "Settings")
+settingsHead:SetPoint("TOPLEFT", scanHint, "BOTTOMLEFT", 0, -16)
 
 -- A check box with its label to the right.
 local function CheckBox(anchor, text, key)
   local box = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
-  box:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", -4, -8)
+  box:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 4, -4)
   local label = Label(panel, "GameFontHighlight", text)
   label:SetPoint("LEFT", box, "RIGHT", 4, 0)
+  ClickableLabel(box, label)
   box:SetScript("OnClick", function(self)
     local cfg = Cfg()
     if cfg then
@@ -61,20 +99,21 @@ end
 
 -- One-of-several choices as a row of check boxes that behave like radio buttons.
 local function ChoiceRow(anchor, heading, choices, key)
-  local head = Label(panel, "GameFontNormal", heading)
-  head:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 4, -12)
+  local head = Label(panel, "GameFontHighlight", heading)
+  head:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 0, -10)
   local previousLabel
   local boxes = {}
   for i = 1, #choices do
     local choice = choices[i]
     local box = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
     if previousLabel then
-      box:SetPoint("LEFT", previousLabel, "RIGHT", 16, 0)
+      box:SetPoint("LEFT", previousLabel, "RIGHT", 12, 0)
     else
-      box:SetPoint("TOPLEFT", head, "BOTTOMLEFT", -4, -4)
+      box:SetPoint("TOPLEFT", head, "BOTTOMLEFT", 0, -2)
     end
     local label = Label(panel, "GameFontHighlight", choice.label)
     label:SetPoint("LEFT", box, "RIGHT", 4, 0)
+    ClickableLabel(box, label)
     previousLabel = label
     box:SetScript("OnClick", function()
       local cfg = Cfg()
@@ -95,38 +134,12 @@ local function ChoiceRow(anchor, heading, choices, key)
   return boxes[1].box
 end
 
-local autoBox = CheckBox(intro, "Scan automatically when the auction house opens", "autoScan")
-local passiveBox = CheckBox(autoBox, "Also read copies other addons asked the game for", "passive")
-local chatRow = ChoiceRow(passiveBox, "Chat messages", CHAT_CHOICES, "chat")
-local keepRow = ChoiceRow(chatRow, "Scans to keep until sent", KEEP_CHOICES, "keep")
+local autoBox = CheckBox(settingsHead, "Scan automatically when I open the auction house", "autoScan")
+local passiveBox = CheckBox(autoBox, "Also record full scans other addons start (e.g. AuctionDetonator)", "passive")
+local chatRow = ChoiceRow(passiveBox, "Chat messages:", CHAT_CHOICES, "chat")
+ChoiceRow(chatRow, "Scans to keep until sent (1-5):", KEEP_CHOICES, "keep")
 
-local scanButton = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
-scanButton:SetSize(120, 24)
-scanButton:SetPoint("TOPLEFT", keepRow, "BOTTOMLEFT", 4, -16)
-scanButton:SetText("Scan now")
-scanButton:SetScript("OnClick", function()
-  WFM.ScanNow()
-end)
-
-local scanHint = Label(panel, "GameFontDisableSmall", "Open the auction house to scan.")
-scanHint:SetPoint("LEFT", scanButton, "RIGHT", 8, 0)
-
-local sendButton = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
-sendButton:SetSize(210, 24)
-sendButton:SetPoint("TOPLEFT", scanButton, "BOTTOMLEFT", 0, -8)
-sendButton:SetText("Send to Claude (reloads UI)")
-sendButton:SetScript("OnClick", function()
-  WFM.Send()
-end)
-
-local statusHead = Label(panel, "GameFontNormal", "Status")
-statusHead:SetPoint("TOPLEFT", sendButton, "BOTTOMLEFT", 0, -16)
-
-local statusText = Label(panel, "GameFontHighlightSmall", "")
-statusText:SetPoint("TOPLEFT", statusHead, "BOTTOMLEFT", 0, -4)
-statusText:SetPoint("RIGHT", panel, "RIGHT", -16, 0)
-statusText:SetJustifyH("LEFT")
-statusText:SetJustifyV("TOP")
+---------------------------------------------------------------- refreshing
 
 local function Refresh()
   local cfg = Cfg()
@@ -143,11 +156,23 @@ local function Refresh()
   else
     scanHint:Show()
   end
-  local ok, lines = pcall(WFM.StatusLines)
+  local ok, lines = pcall(WFM.PanelStatusLines)
   statusText:SetText(ok and table.concat(lines, "\n") or "no status yet")
 end
 
-panel:SetScript("OnShow", Refresh)
+local ticker
+panel:SetScript("OnShow", function()
+  Refresh()
+  if not ticker and C_Timer and C_Timer.NewTicker then
+    ticker = C_Timer.NewTicker(1, Refresh)
+  end
+end)
+panel:SetScript("OnHide", function()
+  if ticker then
+    ticker:Cancel()
+    ticker = nil
+  end
+end)
 
 -- Core calls this after each scan, and when the auction house opens or closes.
 function WFM.OnScanChanged()
