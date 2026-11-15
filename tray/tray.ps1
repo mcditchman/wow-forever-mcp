@@ -86,7 +86,8 @@ function Shorten([string]$s, [int]$max) {
   if ($s.Length -le $max) { $s } else { $s.Substring(0, $max - 1) + $Ellipsis }
 }
 
-function New-TrayIcon {
+# The coin; with -SpinAngle, a blue arc at that angle around it (frames of the "updating" animation).
+function New-TrayIcon([int]$SpinAngle = -1) {
   $bmp = New-Object System.Drawing.Bitmap 32, 32
   $g = [System.Drawing.Graphics]::FromImage($bmp)
   $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
@@ -102,6 +103,12 @@ function New-TrayIcon {
   $sf.LineAlignment = [System.Drawing.StringAlignment]::Center
   $ink = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 95, 60, 5))
   $g.DrawString('g', $font, $ink, (New-Object System.Drawing.RectangleF 0, -1, 32, 32), $sf)
+  if ($SpinAngle -ge 0) {
+    $arc = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(255, 30, 144, 255)), 4.5
+    $arc.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $arc.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $g.DrawArc($arc, 2.5, 2.5, 27, 27, $SpinAngle, 120)
+  }
   $g.Dispose()
   [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
 }
@@ -110,7 +117,21 @@ function New-TrayIcon {
 
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $icon = New-Object System.Windows.Forms.NotifyIcon
-$icon.Icon = New-TrayIcon
+$idleIcon = New-TrayIcon
+$spinFrames = @(0..7 | ForEach-Object { New-TrayIcon -SpinAngle ($_ * 45) })
+$icon.Icon = $idleIcon
+
+# While an update runs, the arc spins around the coin.
+$script:frame = 0
+$spinTimer = New-Object System.Windows.Forms.Timer
+$spinTimer.Interval = 120
+$spinTimer.add_Tick({
+    $script:frame = ($script:frame + 1) % $spinFrames.Count
+    $icon.Icon = $spinFrames[$script:frame]
+  })
+
+function Start-Spinner { $script:frame = 0; $icon.Icon = $spinFrames[0]; $spinTimer.Start() }
+function Stop-Spinner { $spinTimer.Stop(); $icon.Icon = $idleIcon }
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 
 function Add-Item($parent, [string]$text, [scriptblock]$onClick) {
@@ -123,7 +144,7 @@ function Add-Item($parent, [string]$text, [scriptblock]$onClick) {
 $statusItem = Add-Item $menu "Starting$Ellipsis" $null
 $statusItem.Enabled = $false
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-$updateItem = Add-Item $menu 'Update now' { Start-Collect }
+$updateItem = Add-Item $menu 'Update now' { Start-Collect 'manual' }
 $settingsItem = Add-Item $menu 'Settings' $null
 $intervalMenu = Add-Item $settingsItem 'Update every' $null
 $housesMenu = Add-Item $settingsItem 'Auction houses' $null
@@ -216,26 +237,31 @@ function Toggle-Startup {
 
 $collectTimer = New-Object System.Windows.Forms.Timer
 $collectTimer.Interval = $script:minutes * 60000
-$collectTimer.add_Tick({ Start-Collect })
+$collectTimer.add_Tick({ Start-Collect 'scheduled' })
 
-function Start-Collect {
-  if ($script:proc -or $script:uninstalling) { return }
+# $Reason: manual (Update now), scheduled (the timer) or startup; it goes in the log.
+function Start-Collect([string]$Reason) {
+  if ($script:uninstalling) { return }
+  if ($script:proc) { if ($Reason -eq 'manual') { Write-TrayLog 'update requested while one is already running; ignored' }; return }
   Refresh-Settings
   try {
     $script:proc = [System.Diagnostics.Process]::Start((New-NodeStartInfo @('dist\collect.js', '--tray')))
     $script:outTask = $script:proc.StandardOutput.ReadToEndAsync()
     $script:errTask = $script:proc.StandardError.ReadToEndAsync()
     Set-Status "Updating$Ellipsis"
+    Start-Spinner
+    Write-TrayLog "update started ($Reason)"
   } catch {
     $script:proc = $null
     Set-Status ("Last check failed {0}: could not start node" -f (Get-Date).ToString('t'))
-    Write-TrayLog "could not start the collector: $($_.Exception.Message)"
+    Write-TrayLog "update failed: could not start the collector ($Reason): $($_.Exception.Message)"
   }
 }
 
 function Finish-Collect {
   $p = $script:proc
   $script:proc = $null
+  Stop-Spinner
   $code = $p.ExitCode
   $out = $script:outTask.Result
   $err = $script:errTask.Result
@@ -245,15 +271,19 @@ function Finish-Collect {
   if ($line) { try { $s = $line | ConvertFrom-Json } catch { $s = $null } }
   if ($s -and $s.finishedAt) {
     $at = (To-LocalTime $s.finishedAt).ToString('t')
+    $counts = "{0} new, {1} unchanged, {2} errors" -f $s.new, $s.unchanged, $s.errors
     if ($s.errors -gt 0 -and ($s.new + $s.unchanged) -eq 0) {
       Set-Status ("Last check failed {0}: {1}" -f $at, (Shorten $s.error 60))
+      Write-TrayLog "update failed: $counts ($(Shorten $s.error 200))"
     } else {
+      Write-TrayLog "update finished: $counts, newest prices $(if ($s.newest) { $s.newest } else { 'none yet' })"
       $newest = To-LocalTime $s.newest
       $n = if ($newest) { $newest.ToString('t') } else { 'none yet' }
       Set-Status ("Last checked {0} {1} newest prices {2}" -f $at, $Dot, $n)
     }
   } else {
     Set-Status ("Last check failed {0}: collector exited {1}, see log" -f (Get-Date).ToString('t'), $code)
+    Write-TrayLog "update failed: the collector exited with code $code and no summary"
   }
 }
 
@@ -271,6 +301,7 @@ function Stop-Collect([int]$waitMs) {
     [void]$script:proc.WaitForExit(5000)
   }
   $script:proc = $null
+  Stop-Spinner
 }
 
 # ---- uninstall / quit ----
@@ -295,8 +326,10 @@ function Invoke-Uninstall {
 }
 
 function Quit-Tray {
+  Write-TrayLog 'tray quit'
   $collectTimer.Stop()
   $pollTimer.Stop()
+  $spinTimer.Stop()
   if ($script:proc -and -not $script:proc.HasExited) { try { $script:proc.Kill() } catch { } }
   $icon.Visible = $false
   $icon.Dispose()
@@ -312,5 +345,6 @@ Set-Status "Starting$Ellipsis"
 $icon.Visible = $true
 $pollTimer.Start()
 $collectTimer.Start()
-Start-Collect
+Write-TrayLog "tray started (every $($script:minutes) min)"
+Start-Collect 'startup'
 [System.Windows.Forms.Application]::Run()
