@@ -124,7 +124,7 @@ export type PriceSource = { kind: "game" | "blizzard"; at: number; character?: s
     - Load `Encode.lua` in fengari. Add `(2840,"c",50,10)`, `(2840,"c",50,10)`, `(2840,"c",55,5)`, `(2077:12701.12742,"i",9000,1)`, then `Encode()`.
     - `decodeScanData` gives 2840 steps `[{50,20,2},{55,5,1}]`.
   - `VariantKey sorts bonus ids and ignores modifiers`:
-    - `WFM.VariantKey(2077, "|cff1eff00|Hitem:2077::::::::20:::::2:12742:12701:::|h[x]|h|r")` → `"2077:12701.12742"`;
+    - `WFM.VariantKey(2077, "|cff1eff00|Hitem:2077::::::::20::::2:12742:12701:::|h[x]|h|r")` → `"2077:12701.12742"`;
     - a link with no bonus ids → `"2077"`.
 - [ ] **Step 2: Run** `npm test`. Expected: FAIL (module missing).
 - [ ] **Step 3: Implement** `Encode.lua` and `gameFormat.ts` to the interfaces above. The reader is a hand-written recursive-descent tokenizer of ~100 lines.
