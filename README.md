@@ -106,13 +106,13 @@ The collector uses conditional requests, so checking a house that hasn't changed
 
 Blizzard publishes auction data about hourly. The `WoWForeverMCP` addon scans the auction house in game, so Claude can use what you see right now.
 
-1. Run `npm run install-addon`. It copies the addon into `<WOW_DIR>/_forever_/Interface/AddOns/WoWForeverMCP`. `WOW_DIR` is your World of Warcraft folder (the one holding `_forever_`). Set it in `.env` if it isn't `C:\Program Files (x86)\World of Warcraft` (Windows) or `/Applications/World of Warcraft` (macOS). Restart the game afterwards.
+1. Run `npm run install-addon`. It copies the addon into `<WOW_DIR>/_forever_/Interface/AddOns/WoWForeverMCP`. `WOW_DIR` is your World of Warcraft folder (the one holding `_forever_`). Set it in `.env` if it isn't `C:\Program Files (x86)\World of Warcraft` (Windows) or `/Applications/World of Warcraft` (macOS). A brand-new addon needs a full game restart to be picked up. Later updates (running `npm run install-addon` again) only need `/reload`.
 2. In game, open the auction house. A full scan starts by itself, at most once every 15 minutes (the game's limit). Or type `/wf scan`.
 3. Type `/wf send` to write the scan to disk. It reloads the UI, which **closes the auction house window**.
 
 Other commands: `/wf` prints status, and `/wf options` opens Options → AddOns → "WoW Forever MCP". There you can turn auto-scan on or off, record other addons' scans, set chat messages (All, Results only, None) and choose how many scans to keep until sent (1 to 5).
 
-**How scans reach Claude.** On Windows the tray watches the save file and imports within seconds, logging "Imported in-game scan". Every auction tool also imports new scans when you call it, so this works without the tray, and on macOS and Linux. Tool output says where prices came from: "in-game scan by <character>, n min ago" or "Blizzard snapshot, n min ago". `get_auction_houses` shows `last_game_scan` for each house, plus a `game_scans` block with `wow_dir`, `save_files` and `recent_skips`.
+**How scans reach Claude.** On Windows the tray watches the save file and imports within seconds, logging "Imported in-game scan". Every auction tool also imports new scans when you call it, so this works without the tray, and on macOS and Linux. Scans you haven't sent with `/wf send` are written to disk at the next reload or logout and imported then; the addon keeps up to the "scans to keep" setting (3 by default). Tool output says where prices came from: "in-game scan by <character>, n min ago" or "Blizzard snapshot, n min ago". `get_auction_houses` shows `last_game_scan` for each house, plus a `game_scans` block with `wow_dir`, `save_files` and `recent_skips`.
 
 Only finished scans from rulesets with a confirmed house set are imported. Today that is Normal (see [Which houses get collected](#which-houses-get-collected)). Scans from other rulesets are skipped and listed in `recent_skips`.
 
