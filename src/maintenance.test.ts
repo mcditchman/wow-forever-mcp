@@ -78,12 +78,17 @@ test("trayLauncher runs PowerShell inside headless conhost", () => {
   assert.deepEqual(l.args.slice(2), trayLaunchArgs(W`C:\n\node.exe`, W`C:\wow`));
 });
 
-test("trayStartCommand starts the tray through Start-Process (a detached spawn makes PowerShell exit at once)", () => {
+test("trayStartCommand creates the tray through WMI, outside the caller's job, falling back to Start-Process", () => {
   const c = trayStartCommand(W`C:\Windows`, W`C:\n\node.exe`, W`C:\Bob's Games\wow`);
   const ps = c.args[c.args.length - 1];
   assert.equal(c.cmd, "powershell");
-  assert.ok(ps.includes(W`Start-Process -FilePath 'C:\Windows\System32\conhost.exe' -WindowStyle Hidden -ArgumentList '"--headless"',`));
-  assert.ok(ps.includes(W`'"C:\Bob''s Games\wow\tray\tray.ps1"'`));
+  // A process the MCP server starts directly shares Claude's job and could be closed along with it.
+  assert.ok(ps.includes("Invoke-CimMethod -ClassName Win32_Process -MethodName Create"), ps);
+  assert.ok(ps.includes(W`'"C:\Windows\System32\conhost.exe" "--headless" "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"`), ps);
+  assert.ok(ps.includes(W`"C:\Bob''s Games\wow\tray\tray.ps1"`), ps);
+  assert.ok(ps.includes(W`CurrentDirectory = 'C:\Bob''s Games\wow'`), ps);
+  // Start-Process, not a detached spawn: a spawn from Node gives PowerShell no console and it exits at once.
+  assert.ok(ps.includes(W`catch { Start-Process -FilePath 'C:\Windows\System32\conhost.exe' -WindowStyle Hidden -ArgumentList '"--headless"',`), ps);
   assert.ok(!ps.includes("Bob's"));
 });
 

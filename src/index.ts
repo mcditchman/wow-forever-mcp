@@ -11,7 +11,7 @@ import { FAN_DB_TYPES, FanDb } from "./fandb.js";
 import { QuestIndex } from "./questIndex.js";
 import { loadAuctionConfig, type AuctionConfig } from "./auction/config.js";
 import { spawnCollectorWorker, startCollector, WorkerCollector } from "./auction/collector.js";
-import { withTrayStandDown } from "./auction/tray.js";
+import { startWindowsCollection, withTrayStandDown } from "./auction/tray.js";
 import { ItemNames } from "./auction/items.js";
 import { RecipeBook } from "./auction/recipes.js";
 import { registerAuctionTools } from "./auction/tools.js";
@@ -495,7 +495,17 @@ if (auctionCfg?.collect && auctionStore) {
   const collector = new WorkerCollector(() =>
     spawnCollectorWorker({ clientId: BLIZZARD_CLIENT_ID, clientSecret: BLIZZARD_CLIENT_SECRET, region: REGION, locale: LOCALE, cfg, defaultCharacter }),
   );
-  // While the Windows tray app is collecting, this server leaves it to the tray (see auction/tray.ts).
-  startCollector(withTrayStandDown(store, () => collector.run(), (m) => console.error(`[wow-forever-mcp] ${m}`)), cfg.pollMinutes);
-  console.error(`[wow-forever-mcp] auction collector started (every ${cfg.pollMinutes} min, db ${cfg.dbPath})`);
+  const log = (m: string) => console.error(`[wow-forever-mcp] ${m}`);
+  const collectHere = () => {
+    // While the Windows tray app is collecting, this server leaves it to the tray (see auction/tray.ts).
+    startCollector(withTrayStandDown(store, () => collector.run(), log), cfg.pollMinutes);
+    log(`auction collector started (every ${cfg.pollMinutes} min, db ${cfg.dbPath})`);
+  };
+  if (process.platform === "win32") {
+    // On Windows collecting is always visible: the tray app does it, and quitting the tray stops it.
+    const { startTrayAsync } = await import("./maintenance.js");
+    void startWindowsCollection(() => startTrayAsync(resolve(dirname(fileURLToPath(import.meta.url)), "..")), collectHere, log);
+  } else {
+    collectHere();
+  }
 }

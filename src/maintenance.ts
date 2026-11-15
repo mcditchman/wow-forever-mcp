@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
@@ -152,12 +152,29 @@ export function startupCommands(on: boolean, appData: string, nodePath: string, 
 }
 
 /**
- * Starts the tray now. Goes through Start-Process: a detached spawn from Node gives PowerShell no console,
- * and Windows PowerShell then exits at once without running the script.
+ * Starts the tray now (a second tray exits at once, so this is safe to repeat). WMI creates the process,
+ * which puts it outside the caller's job: started from the MCP server, it would otherwise live in Claude's
+ * job and could be closed along with it. If WMI is unavailable it falls back to Start-Process (not a
+ * detached spawn from Node, which gives PowerShell no console, and it then exits without running the script).
  */
 export function trayStartCommand(systemRoot: string, nodePath: string, projectDir: string): ScheduleCommand {
   const l = trayLauncher(systemRoot, nodePath, projectDir);
-  return ps(`Start-Process -FilePath ${psq(l.file)} -WindowStyle Hidden -ArgumentList ${l.args.map((a) => psq(`"${a}"`)).join(",")}`);
+  const commandLine = [l.file, ...l.args].map((a) => `"${a}"`).join(" ");
+  return ps(
+    `try { $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = ${psq(commandLine)}; CurrentDirectory = ${psq(projectDir)} }; ` +
+      `if ($r.ReturnValue -ne 0) { throw "Win32_Process.Create returned $($r.ReturnValue)" } } ` +
+      `catch { Start-Process -FilePath ${psq(l.file)} -WindowStyle Hidden -ArgumentList ${l.args.map((a) => psq(`"${a}"`)).join(",")} }`,
+  );
+}
+
+/** Starts the tray without blocking (for the MCP server); resolves to whether the launch command succeeded. */
+export function startTrayAsync(projectDir: string, nodePath = process.execPath, sysRoot = systemRoot()): Promise<boolean> {
+  const c = trayStartCommand(sysRoot, nodePath, projectDir);
+  return new Promise((done) => {
+    const child = spawn(c.cmd, spawnArgs(c.cmd, c.args), { stdio: "ignore", windowsHide: true });
+    child.on("error", () => done(false));
+    child.on("exit", (code) => done(code === 0));
+  });
 }
 
 /** Asks a running tray to quit; fails harmlessly when none is running. */
@@ -264,6 +281,10 @@ export function withStore(dbPath: string, create: boolean, fn: (s: AuctionStore)
   } finally {
     s.close();
   }
+}
+
+function systemRoot(): string {
+  return process.env.SystemRoot ?? "C:\\Windows";
 }
 
 const show = (c: ScheduleCommand) => `${c.cmd} ${c.args.map((a) => (/[\s"]/.test(a) ? JSON.stringify(a) : a)).join(" ")}`;
@@ -418,8 +439,6 @@ function runAll(cmds: ScheduleCommand[], dry: boolean): number {
   }
   return code;
 }
-
-const systemRoot = () => process.env.SystemRoot ?? "C:\\Windows";
 
 function launchTray(root: string, dry: boolean): number {
   const code = runAll([trayStartCommand(systemRoot(), process.execPath, root)], dry);

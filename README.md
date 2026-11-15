@@ -57,7 +57,7 @@ The auction house tools are listed [below](#auction-house).
 
 Blizzard's auction endpoints return only the current listings, with no history. So while the server runs, a collector checks every 15 minutes (`AH_POLL_MINUTES`) for new auction data. It runs in a background thread, so a large download never slows the tools down. When a house has new data it stores a compact per-item summary: lowest price, median, quantity and listing count. Raw listings aren't kept, apart from a price ladder of the latest snapshot. Hourly summaries are kept for 14 days, then rolled up to one row per item per day, which are kept indefinitely. Everything is stored in `.cache/auction.db` in this folder.
 
-History builds only while the collector runs, either inside the MCP server while Claude is open or always-on (see [Always-on collection](#always-on-collection)). Deal detection needs a few days of history before it says anything (3 by default), and "vs. the 30-day median" figures need a month. An item that has vanished from the latest snapshot is shown as "not listed now", with the price and time it was last seen.
+History builds only while the collector runs, while Claude is open (on Windows the tray app does the collecting, and Claude starts it) or always-on (see [Always-on collection](#always-on-collection)). Deal detection needs a few days of history before it says anything (3 by default), and "vs. the 30-day median" figures need a month. An item that has vanished from the latest snapshot is shown as "not listed now", with the price and time it was last seen.
 
 The price, deal and profession tools (every auction tool except `get_auction_houses`) take an optional `house` (an id, or `alliance` / `horde` / `blackwater`) and optional `name` and `surname`, given together. With neither, they use your default character's faction house. Replies always name the house they used, and the profession tools also name the character.
 
@@ -111,16 +111,17 @@ Set these in `.env` (see `.env.example`). Restart Claude after editing, because 
 
 ## Always-on collection
 
-The collector runs inside the MCP server, so it only records while Claude has the server open. For continuous history, use the tray app on Windows or a scheduled job on macOS and Linux. Run `npm run build` first either way.
+On macOS and Linux the collector runs inside the MCP server, so it only records while Claude has the server open; a scheduled job keeps it going. On Windows the tray app always does the collecting, so you can see it and stop it; Claude starts it, and it can also start with Windows. Run `npm run build` first either way.
 
 ### Windows: the tray app
 
 A small gold coin icon by the clock collects prices every `AH_POLL_MINUTES` (15 by default) for as long as it runs. If the icon is there, prices are being collected; quit it and collection stops. There is no hidden background job.
 
+- Every new Claude chat starts the tray if it isn't running (there is only ever one). **Quit** stops collecting until the next chat starts it again, or until you sign in with Start with Windows ticked.
 - `npm run tray` starts it now. `npm run schedule` also makes it start with Windows (a shortcut named `WoW Forever prices` in your Startup folder) and starts it.
 - Click the icon for its menu: when prices were last checked and how new the newest ones are (or why the last check failed), when the next prices are expected (Blizzard publishes new auction data about once an hour, so most checks find nothing new), **Update now**, **Settings** (update interval, auction houses, Start with Windows, and **Edit settings file…** for everything else), **Open log** (`.cache/collect.log`), **Uninstall…** and **Quit**.
 - The menu edits only `AH_POLL_MINUTES` and `AH_HOUSES` in `.env`. The tray uses a change straight away; Claude picks it up the next time it starts the server.
-- While the tray is collecting, the MCP server's own collector pauses, so the same data isn't downloaded twice. It resumes by itself within about two update intervals after the tray quits, or straight away if the tray's checks are all failing.
+- The MCP server never collects out of sight on Windows. Only if the tray can't be started at all does the server collect by itself while it runs, and it logs why.
 - `get_auction_houses` reports whether the tray is running, when it last checked and any error, so you can ask "is anything collecting in the background?"
 - `npm run unschedule` closes the tray and removes the Startup shortcut. It also removes the Task Scheduler job `wow-forever-collect` if an earlier version created one.
 - Uses only Windows PowerShell 5.1, which comes with Windows. Nothing is installed.

@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { scheduleStatus } from "./schedule.js";
-import { backgroundJobStatus, nextPricesExpected, noteTrayRunEnd, noteTrayRunStart, rotateLog, trayActive, trayFresh, traySummary, withTrayStandDown } from "./tray.js";
+import { backgroundJobStatus, nextPricesExpected, noteTrayRunEnd, noteTrayRunStart, rotateLog, startWindowsCollection, trayActive, trayFresh, traySummary, withTrayStandDown } from "./tray.js";
 
 const MIN = 60_000;
 const T0 = Date.UTC(2026, 10, 1, 12);
@@ -112,4 +112,25 @@ test("rotateLog renames an oversized log and ignores a missing one", () => {
   assert.equal(existsSync(`${p}.1`), true);
   assert.equal(existsSync(p), false);
   assert.doesNotThrow(() => rotateLog(join(dir, "missing.log"), 10));
+});
+
+test("startWindowsCollection launches the tray and leaves collecting to it", async () => {
+  const logs: string[] = [];
+  let server = 0;
+  const via = await startWindowsCollection(async () => true, () => void server++, (m) => logs.push(m));
+  assert.equal(via, "tray");
+  assert.equal(server, 0, "the server never collects out of sight");
+  assert.match(logs.join("\n"), /tray app/);
+});
+
+test("startWindowsCollection falls back to the server's collector if the tray can't start", async () => {
+  const launches = [async () => false, async () => Promise.reject(new Error("no powershell"))];
+  for (const launch of launches) {
+    const logs: string[] = [];
+    let server = 0;
+    const via = await startWindowsCollection(launch, () => void server++, (m) => logs.push(m));
+    assert.equal(via, "server");
+    assert.equal(server, 1);
+    assert.match(logs.join("\n"), /couldn't start the tray app/);
+  }
 });

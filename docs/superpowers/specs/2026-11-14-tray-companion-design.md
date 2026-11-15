@@ -117,7 +117,17 @@ Quit
 - **Edit settings file…** opens `.env` in Notepad.
 - Credentials are never read or shown by the tray.
 
+### The server starts the tray (added 2026-11-15)
+
+- On Windows the MCP server no longer collects by itself. At start it launches the tray; a second tray exits at once (the named mutex), so launching every time is safe.
+- The launch goes through WMI (`Win32_Process.Create`), so the tray lives outside Claude's job object and outlives the chat. Start-Process is the fallback if WMI fails.
+- Quit stops collecting until the next chat starts the tray, or sign-in with Start with Windows ticked. The user chose this over "stays off until you start it yourself".
+- Only if the launch fails does the server collect itself, wrapped in the stand-down below.
+
 ### Server stand-down
+
+This now only applies when the server collects as a fallback (above).
+
 
 - Each `--tray` collect writes these tray-only meta keys at the start of the run, so a long run still counts as alive:
   - `tray_last_run`: the time;

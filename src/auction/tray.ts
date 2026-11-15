@@ -116,12 +116,36 @@ export function trayStatus(store: MetaStore, nowMs: number = Date.now()): Record
       }
     : {
         status: "off",
-        note: "The tray app isn't running: prices are collected only while this server runs. Start it with npm run tray, or npm run schedule to also start it with Windows.",
+        note: "The tray app isn't running, probably because it was quit, so prices aren't being collected. The next new chat starts it again; npm run tray starts it now, and npm run schedule also starts it with Windows.",
       };
   if (store.getMeta("schedule_state") === "on") {
     out.legacy_task = "An old Task Scheduler job from an earlier version may still exist; npm run unschedule removes it.";
   }
   return out;
+}
+
+/**
+ * On Windows the server never collects out of sight: it starts the tray (a no-op if one is already
+ * running) so collecting always shows by the clock and Quit stops it. Only if the tray can't be
+ * started does the server collect itself, so prices don't silently stop.
+ */
+export async function startWindowsCollection(
+  launchTray: () => Promise<boolean>,
+  startServerCollector: () => void,
+  log: (m: string) => void,
+): Promise<"tray" | "server"> {
+  let why = "the launch failed";
+  try {
+    if (await launchTray()) {
+      log("auction prices are collected by the tray app (icon by the clock; Quit there stops it)");
+      return "tray";
+    }
+  } catch (e) {
+    why = e instanceof Error ? e.message : String(e);
+  }
+  log(`couldn't start the tray app (${why}); this server collects prices instead while it runs`);
+  startServerCollector();
+  return "server";
 }
 
 export function backgroundJobStatus(platform: NodeJS.Platform, store: MetaStore, nowMs: number = Date.now()): Record<string, unknown> {
