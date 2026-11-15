@@ -10,7 +10,8 @@ import type { AuctionStore } from "./store.js";
 
 /** The addon's SavedVariables file name (ADDON_NAME in maintenance.ts, which this module doesn't import). */
 const SAVE_FILE = "WoWForeverMCP.lua";
-const LAST_SKIPS = "game_last_skips";
+/** Meta key: the last few skipped scans, a JSON array of `{scanId, reason, atMs}`. */
+export const LAST_SKIPS = "game_last_skips";
 const KEEP_SKIPS = 5;
 
 export interface GameImportResult {

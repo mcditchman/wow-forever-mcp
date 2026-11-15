@@ -112,6 +112,24 @@ test("plan_profession_leveling prices the route from the ladder", async () => {
   assert.equal(r.shopping[0].quantity, 2);
   assert.equal(r.resale_fyi[0].total, "0g 20s 0c");
   assert.equal(r.top_choices_now[0].cost_per_point, "0g 1s 0c");
+  assert.equal(r.prices_from, "Blizzard snapshot, 1 min ago");
+});
+
+test("plan_profession_leveling prices reagents from a newer in-game scan's ladder", async () => {
+  resetProfessionGuard();
+  const book = { profession: async () => state([recipe()], 10, 75), recipesOnly: async () => undefined };
+  const { deps, store } = setup(book);
+  snap(store, { 500: 100, 900: 1000 }, { 500: [{ price: 100, quantity: 100 }] });
+  const at = Math.floor((Date.now() - 30_000) / 1000) * 1000;
+  store.saveGameScan(
+    { scanId: "g1", house: 113, atMs: at, character: "Zug", auctions: 10 },
+    { items: [item(500, 40)], ladders: new Map([["500", [{ price: 40, quantity: 100 }]]]) },
+    new Map([["500", "i" as const]]),
+  );
+  const r: any = await planProfessionLeveling(deps, { profession: "Blacksmithing", target: 12, house: 113 });
+  assert.equal(r.total, "0g 0s 80c");
+  assert.equal(r.prices_from, "in-game scan by Zug, 0 min ago");
+  assert.equal(r.as_of, new Date(at).toISOString());
 });
 
 test("plan_profession_leveling with no house data says so", async () => {
@@ -131,6 +149,7 @@ test("find_crafting_profit: 1000 product, 500 reagents, 5% cut gives 450", async
   assert.equal(r.recipes[0].material_cost, "0g 5s 0c");
   assert.equal(r.recipes[0].profit, "0g 4s 50c");
   assert.equal(r.recipes[0].profit_copper, 450);
+  assert.equal(r.prices_from, "Blizzard snapshot, 1 min ago");
 });
 
 test("find_crafting_profit lists an unpriced reagent as profit null, last", async () => {

@@ -5,7 +5,7 @@ import { AH_CUT } from "./config.js";
 import type { ProfessionState, Recipe } from "./recipes.js";
 import { planRoute } from "./route.js";
 import type { LadderStep } from "./summarize.js";
-import { characterArg, pickHouse, type AuctionDeps, type HouseArgs, type Who } from "./tools.js";
+import { characterArg, pickHouse, pricesFrom, type AuctionDeps, type HouseArgs, type Who } from "./tools.js";
 
 const DAY = 86_400_000;
 const GUARD_MS = 45_000;
@@ -100,7 +100,7 @@ export async function planProfessionLeveling(deps: AuctionDeps, args: LevelingAr
   if ("error" in house) return house;
   const { store, items, recipes } = deps;
   const houseOut = { id: house.id, name: house.name };
-  const last = store.lastSnapshot(house.id);
+  const last = store.lastObservation(house.id);
   if (last === undefined) return { house: houseOut, status: "no data yet" };
 
   const loaded = await loadProfession(deps, who, args.profession);
@@ -120,9 +120,10 @@ export async function planProfessionLeveling(deps: AuctionDeps, args: LevelingAr
   for (const r of [...st.recipes, ...conversions]) for (const x of r.reagents) reagentIds.add(x.itemId);
   const ladders = new Map<number, LadderStep[]>();
   const fallbackPrices = new Map<number, number>();
+  const current = store.ladders(house.id, [...reagentIds].map(String)); // the current sources, looked up once
   for (const id of reagentIds) {
-    const ladder = store.ladder(house.id, String(id));
-    if (ladder.length) {
+    const ladder = current.get(String(id));
+    if (ladder) {
       ladders.set(id, ladder);
       continue;
     }
@@ -142,6 +143,7 @@ export async function planProfessionLeveling(deps: AuctionDeps, args: LevelingAr
     skill: `${st.skill}/${st.maxSkill}`,
     target,
     as_of: iso(last),
+    prices_from: pricesFrom(store, house.id, Date.now()),
     steps: route.steps.map((s) => ({
       range: `${s.from}→${s.to}`,
       recipe: s.name,
@@ -203,7 +205,7 @@ export async function findCraftingProfit(deps: AuctionDeps, args: ProfitArgs): P
   if ("error" in house) return house;
   const { store, items } = deps;
   const houseOut = { id: house.id, name: house.name };
-  const last = store.lastSnapshot(house.id);
+  const last = store.lastObservation(house.id);
   if (last === undefined) return { house: houseOut, status: "no data yet" };
 
   const loaded = await loadProfession(deps, who, args.profession);
@@ -269,6 +271,7 @@ export async function findCraftingProfit(deps: AuctionDeps, args: ProfitArgs): P
     character: `${who.name} ${who.surname}`,
     profession: st.name,
     as_of: iso(last),
+    prices_from: pricesFrom(store, house.id, Date.now()),
     recipes: [...priced, ...unknown].slice(0, limit).map((x) => x.row),
     note: "profit = product low x (1 - 5% AH cut) x crafted quantity - cheapest current reagent lows (base item key). Blizzard provides no sales data; resale speed is unknown.",
   };

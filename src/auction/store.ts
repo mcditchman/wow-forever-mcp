@@ -124,7 +124,8 @@ export const STORE_SQL = {
   listingCounts: "SELECT house, endpoint, MAX(last_modified) AS m, listings FROM snapshots GROUP BY house, endpoint",
   /** Sargable on (house, item_id); sorted in JS, because ORDER BY item_key would tempt the planner into the (house, item_key) index. */
   itemKeysForItem: `SELECT k.item_key FROM keys k INDEXED BY keys_item WHERE k.house=?1 AND k.item_id=?2
-    AND (EXISTS (SELECT 1 FROM hourly WHERE hourly.key_id=k.id) OR EXISTS (SELECT 1 FROM daily WHERE daily.key_id=k.id))`,
+    AND (EXISTS (SELECT 1 FROM hourly WHERE hourly.key_id=k.id) OR EXISTS (SELECT 1 FROM daily WHERE daily.key_id=k.id)
+      OR EXISTS (SELECT 1 FROM game_hourly WHERE game_hourly.key_id=k.id))`,
   /** CTE prefix `obs`: the house's (?1) baseline observations since ?2, one per key per hour (see gameCte). */
   baselineObs: baselineCte(false),
   /** One key's (?1) baseline observations since ?2, one per hour, in time order. */
@@ -596,17 +597,26 @@ export class AuctionStore {
 
   /** The key's current ladder: per endpoint from its current source; `main` wins over `commodities`. */
   ladder(house: number, itemKey: string): LadderStep[] {
+    return this.ladders(house, [itemKey]).get(itemKey) ?? [];
+  }
+
+  /** `ladder` of each key (keys without one are left out), with the current sources looked up once. */
+  ladders(house: number, itemKeys: string[]): Map<string, LadderStep[]> {
     const sources = this.currentSources(house);
-    for (const ep of ENDPOINTS) {
+    const stmts = ENDPOINTS.map((ep) => {
       const table = sources[EP_CODE[ep]]?.kind === "game" ? "game_ladder" : "ladder";
-      const rows = this.st(`SELECT price, quantity FROM ${table} WHERE house=? AND endpoint=? AND item_key=? ORDER BY price`).all(
-        house,
-        ep,
-        itemKey,
-      ) as Row[];
-      if (rows.length) return rows.map((r) => ({ price: Number(r.price), quantity: Number(r.quantity) }));
+      return { ep, stmt: this.st(`SELECT price, quantity FROM ${table} WHERE house=? AND endpoint=? AND item_key=? ORDER BY price`) };
+    });
+    const out = new Map<string, LadderStep[]>();
+    for (const key of itemKeys) {
+      for (const { ep, stmt } of stmts) {
+        const rows = stmt.all(house, ep, key) as Row[];
+        if (rows.length === 0) continue;
+        out.set(key, rows.map((r) => ({ price: Number(r.price), quantity: Number(r.quantity) })));
+        break;
+      }
     }
-    return [];
+    return out;
   }
 
   /** Every current ladder of the house, per endpoint from its current source; `main` wins over `commodities` for a key, like `ladder`. */
@@ -717,7 +727,7 @@ export class AuctionStore {
     return r.m === null || r.m === undefined ? undefined : Number(r.m);
   }
 
-  /** The base key and every variant key ("<id>:<bonus_lists>") of an item that still has rows. */
+  /** The base key and every variant key ("<id>:<bonus_lists>") of an item that still has rows (Blizzard or in-game). */
   itemKeysForItem(house: number, itemId: number): string[] {
     return (this.st(STORE_SQL.itemKeysForItem).all(house, itemId) as Row[]).map((r) => String(r.item_key)).sort();
   }

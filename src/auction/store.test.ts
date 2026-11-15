@@ -292,7 +292,9 @@ test("EXPLAIN QUERY PLAN: no hot query scans hourly or daily", () => {
     // houseListingCounts: only the small snapshots table, no hourly rows and no correlated subquery.
     const counts = plan(dbPath, STORE_SQL.listingCounts);
     assert.ok(!counts.some((d) => /hourly|CORRELATED/.test(d)), JSON.stringify(counts));
-    assert.ok(noFullScan("itemKeysForItem").some((d) => /SEARCH k USING .*INDEX keys_item \(house=\? AND item_id=\?\)/.test(d)));
+    const keysPlan = noFullScan("itemKeysForItem");
+    assert.ok(keysPlan.some((d) => /SEARCH k USING .*INDEX keys_item \(house=\? AND item_id=\?\)/.test(d)));
+    assert.ok(keysPlan.some((d) => /SEARCH game_hourly USING PRIMARY KEY \(key_id=\?\)/.test(d)), JSON.stringify(keysPlan));
     assert.ok(noFullScan("rollupDay").some((d) => /SEARCH hourly USING PRIMARY KEY \(key_id=\? AND at_s>\? AND at_s<\?\)/.test(d)));
     assert.ok(noFullScan("pruneHourly").some((d) => /SEARCH hourly USING PRIMARY KEY \(key_id=\? AND at_s<\?\)/.test(d)));
     assert.ok(noFullScan("pruneDaily").some((d) => /SEARCH daily USING PRIMARY KEY \(key_id=\? AND day<\?\)/.test(d)));
@@ -588,6 +590,33 @@ test("game scans never change lastModified", () => {
     assert.equal(s.lastObservation(111), undefined);
     s.saveSnapshot(110, "main", T0 + HOUR, snap([item("4417", 9, 9)]));
     assert.equal(s.lastObservation(110), T0 + HOUR);
+  });
+});
+
+test("itemKeysForItem finds a key seen only in an in-game scan", () => {
+  withStore((_p, open) => {
+    const s = open();
+    s.saveSnapshot(110, "main", T0, snap([item("4417", 9, 9)]));
+    s.saveGameScan(meta("a", T0 + 30 * MIN), snap([item("2840", 4, 4), item("4417:12742", 8, 8)]), kindsOf({ "2840": "c", "4417:12742": "i" }));
+    assert.deepEqual(s.itemKeysForItem(110, 2840), ["2840"]);
+    assert.deepEqual(s.itemKeysForItem(110, 4417), ["4417", "4417:12742"]);
+  });
+});
+
+test("ladders gives each key's current ladder like ladder does", () => {
+  withStore((_p, open) => {
+    const s = open();
+    s.saveSnapshot(110, "main", T0, snap([item("4417", 9, 9)], { "4417": [[9, 1]] }));
+    s.saveSnapshot(110, "commodities", T0, snap([item("2840", 5, 5)], { "2840": [[5, 2], [6, 3]] }));
+    s.saveSnapshot(110, "main", T0 + HOUR, snap([item("4417", 9, 9)], { "4417": [[9, 1]] }));
+    // The game scan is newer than the commodities snapshot only.
+    s.saveGameScan(meta("a", T0 + 30 * MIN), snap([item("2840", 4, 4)], { "2840": [[4, 7]] }), kindsOf({ "2840": "c" }));
+    const got = s.ladders(110, ["2840", "4417", "nope"]);
+    assert.deepEqual([...got.keys()].sort(), ["2840", "4417"]);
+    for (const k of ["2840", "4417"]) assert.deepEqual(got.get(k), s.ladder(110, k));
+    assert.deepEqual(got.get("2840"), [{ price: 4, quantity: 7 }]);
+    assert.deepEqual(got.get("4417"), [{ price: 9, quantity: 1 }]);
+    assert.deepEqual(s.ladder(110, "nope"), []);
   });
 });
 

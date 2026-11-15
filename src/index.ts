@@ -14,7 +14,7 @@ import { spawnCollectorWorker, startCollector, WorkerCollector } from "./auction
 import { startWindowsCollection, withTrayStandDown } from "./auction/tray.js";
 import { ItemNames } from "./auction/items.js";
 import { RecipeBook } from "./auction/recipes.js";
-import { registerAuctionTools } from "./auction/tools.js";
+import { gameImporter, registerAuctionTools } from "./auction/tools.js";
 import { createTool } from "./toolkit.js";
 // The auction store (node:sqlite) is imported dynamically below, so the character tools still work on Node < 22.13.
 
@@ -460,7 +460,17 @@ try {
   const { AuctionStore } = await import("./auction/store.js");
   const store = new AuctionStore(cfg.dbPath);
   registered = true;
-  registerAuctionTools(tool, { api, store, cfg, fanDb, cacheDir: CACHE_DIR, items: new ItemNames(api, CACHE_DIR, fanDb), recipes: new RecipeBook(api, fanDb, CACHE_DIR), defaultCharacter });
+  registerAuctionTools(tool, {
+    api,
+    store,
+    cfg,
+    fanDb,
+    cacheDir: CACHE_DIR,
+    items: new ItemNames(api, CACHE_DIR, fanDb),
+    recipes: new RecipeBook(api, fanDb, CACHE_DIR),
+    defaultCharacter,
+    importGame: gameImporter({ api, store, cfg, region: REGION, defaultCharacter }),
+  });
   auctionCfg = cfg;
   auctionStore = store;
 } catch (e) {

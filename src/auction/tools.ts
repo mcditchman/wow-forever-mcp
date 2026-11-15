@@ -9,7 +9,8 @@ import { findDeals } from "./deals.js";
 import { registerCraftTools } from "./craftTools.js";
 import type { ItemNames } from "./items.js";
 import type { RecipeBook } from "./recipes.js";
-import type { AuctionStore } from "./store.js";
+import { LAST_SKIPS, findSaveFiles, importGameScans } from "./gameImport.js";
+import type { AuctionStore, PriceSource } from "./store.js";
 import { noteToolUse } from "./schedule.js";
 import { backgroundJobStatus } from "./tray.js";
 
@@ -26,6 +27,86 @@ export interface AuctionDeps {
   defaultCharacter?: { name: string; surname: string };
   /** Which background job get_auction_houses describes (default: this OS). */
   platform?: NodeJS.Platform;
+  /** Imports new in-game scans; the tool wrapper awaits it before each auction tool runs. Never throws (see gameImporter). */
+  importGame?: () => Promise<void>;
+}
+
+const stderr = (m: string) => console.error(`[wow-forever-mcp] ${m}`);
+const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** A logger that writes each distinct message once, so an error that repeats on every call doesn't flood stderr. */
+function onceLogger(log: (m: string) => void): (m: string) => void {
+  const seen = new Set<string>();
+  return (m) => {
+    if (seen.has(m)) return;
+    seen.add(m);
+    log(m);
+  };
+}
+
+export interface GameImporterOptions {
+  api: Pick<BlizzardClient, "get">;
+  store: AuctionStore;
+  cfg: AuctionConfig;
+  region: string;
+  defaultCharacter?: Who;
+  /** Default: stderr with the server's prefix. */
+  log?: (m: string) => void;
+}
+
+/**
+ * `AuctionDeps.importGame`: imports new scans from the addon's save files. Without a save file it
+ * returns before resolving houses (which may ask Blizzard for the house index); with one, the house
+ * list comes from resolveHouses' cache, which the tool's own pickHouse reuses. Never throws: an error
+ * (a busy DB, a failed house lookup) is logged once per distinct message.
+ */
+export function gameImporter(o: GameImporterOptions): () => Promise<void> {
+  const log = o.log ?? stderr;
+  const logError = onceLogger(log);
+  return async () => {
+    try {
+      const wowDir = o.cfg.wowDir;
+      if (!wowDir || findSaveFiles(wowDir).length === 0) return;
+      const { all } = await resolveHouses(o.api, o.store, o.cfg, o.defaultCharacter);
+      importGameScans({ store: o.store, houses: all, wowDir, region: o.region, hourlyDays: o.cfg.hourlyDays, dailyDays: o.cfg.dailyDays, log });
+    } catch (e) {
+      logError(`in-game scan import failed: ${errorText(e)}`);
+    }
+  };
+}
+
+/** Errors that escape an `importGame` (it shouldn't throw, but the tool must answer anyway). */
+const logImportError = onceLogger(stderr);
+
+/**
+ * Where the house's current prices come from, with their age in whole minutes: the newer of the two
+ * endpoints' current sources. "no data yet" when there is none (the tools answer "no data yet" before asking).
+ */
+export function pricesFrom(store: AuctionStore, houseId: number, nowMs: number): string {
+  let src: PriceSource | undefined;
+  for (const ep of ["main", "commodities"] as const) {
+    const s = store.currentSource(houseId, ep);
+    if (s && (!src || s.at > src.at)) src = s;
+  }
+  if (!src) return "no data yet";
+  const n = Math.max(0, Math.floor((nowMs - src.at) / 60_000));
+  return src.kind === "game" ? `in-game scan by ${src.character}, ${n} min ago` : `Blizzard snapshot, ${n} min ago`;
+}
+
+/** The recently skipped in-game scans (meta written by importGameScans), read defensively. */
+function recentSkips(store: AuctionStore): { scan_id: string; reason: string; at: string | null }[] {
+  let v: unknown;
+  try {
+    v = JSON.parse(store.getMeta(LAST_SKIPS) ?? "[]");
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(v)) return [];
+  return v.flatMap((x) => {
+    if (!x || typeof x !== "object" || typeof x.reason !== "string") return [];
+    const atMs = Number(x.atMs);
+    return [{ scan_id: String(x.scanId ?? ""), reason: x.reason, at: Number.isFinite(atMs) ? iso(atMs) : null }];
+  });
 }
 
 const DAY = 86_400_000;
@@ -115,10 +196,11 @@ export async function getItemPrices(deps: AuctionDeps, args: ItemPricesArgs): Pr
   if (inputs.length === 0) throw new Error("Provide items (or item).");
   const houseOut = { id: house.id, name: house.name };
   const first = store.firstSnapshot(house.id);
-  if (store.lastSnapshot(house.id) === undefined) {
+  if (store.lastObservation(house.id) === undefined) {
     return { house: houseOut, status: "no data yet", collecting_since: null, items: [] };
   }
   const now = Date.now();
+  const source = pricesFrom(store, house.id, now);
   const results: unknown[] = [];
   for (const r of await resolveItems(deps, inputs)) {
     if (!("id" in r)) {
@@ -160,7 +242,7 @@ export async function getItemPrices(deps: AuctionDeps, args: ItemPricesArgs): Pr
       results.push({ name, id: r.id, variants: rows, all_variants: { low: listed.length ? fmt.money(Math.min(...listed)) : null } });
     }
   }
-  return { house: houseOut, items: results };
+  return { house: houseOut, prices_from: source, items: results };
 }
 
 export interface PriceHistoryArgs extends HouseArgs {
@@ -186,7 +268,7 @@ export async function getPriceHistory(deps: AuctionDeps, args: PriceHistoryArgs)
       house: houseOut,
       name,
       id: r.id,
-      status: first === undefined ? "no data yet" : "no data yet for this item",
+      status: store.lastObservation(house.id) === undefined ? "no data yet" : "no data yet for this item",
       collecting_since: first === undefined ? null : iso(first),
     };
   }
@@ -225,13 +307,14 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
   if ("error" in house) return house;
   const { store, items } = deps;
   const houseOut = { id: house.id, name: house.name };
-  const last = store.lastSnapshot(house.id);
+  const last = store.lastObservation(house.id);
   if (last === undefined) return { house: houseOut, status: "no data yet" };
+  const now = Date.now();
   const threshold = args.threshold ?? 0.3;
   const minHours = args.min_hours ?? DEAL_MIN_HOURS;
   const limit = args.limit ?? 20;
   const flip = args.flip ?? false;
-  const from = Date.now() - 7 * DAY;
+  const from = now - 7 * DAY;
   const ladders = store.allLadders(house.id);
   const medians = store.allMediansSince(house.id, from);
   const stability = flip ? store.hourlyMedianCV(house.id, from) : undefined;
@@ -252,6 +335,7 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
   const out: Record<string, unknown> = {
     house: houseOut,
     as_of: iso(last),
+    prices_from: pricesFrom(store, house.id, now),
     threshold,
     deals: top.map((d) => {
       const row: Record<string, unknown> = {
@@ -291,6 +375,12 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
   const tool = (<S extends z.ZodRawShape>(name: string, description: string, shape: S, run: (a: z.infer<z.ZodObject<S>>) => Promise<unknown>) =>
     untracked(name, description, shape, async (a) => {
       noteToolUse(store);
+      // Scans sent from the game since the last call count before the tool answers.
+      try {
+        await deps.importGame?.();
+      } catch (e) {
+        logImportError(`in-game scan import failed: ${errorText(e)}`);
+      }
       return run(a);
     })) as ToolFn;
   const houseShape = {
@@ -342,7 +432,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
 
   tool(
     "get_auction_houses",
-    "List every auction house (id, name, faction, set, ruleset where confirmed, latest listing count, whether it is being collected, last snapshot time, days of history), why the collected houses were chosen, the price-history DB size, how the collector runs, and whether a scheduled background job is collecting (last run, and the date it switches itself off after 14 days without an auction tool being used).",
+    "List every auction house (id, name, faction, set, ruleset where confirmed, latest listing count, whether it is being collected, last snapshot time, days of history, last in-game scan), why the collected houses were chosen, the price-history DB size, how the collector runs, and whether a scheduled background job is collecting (last run, and the date it switches itself off after 14 days without an auction tool being used), and the in-game scan save files found with recently skipped scans.",
     {},
     async () => {
       const resolved = await resolveHouses(api, store, cfg, defaultCharacter);
@@ -360,6 +450,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
         houses: resolved.all.map((h) => {
           const last = store.lastSnapshot(h.id);
           const first = store.firstSnapshot(h.id);
+          const game = store.lastGameScan(h.id);
           return {
             id: h.id,
             name: h.name,
@@ -370,6 +461,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
             collected: resolved.ids.includes(h.id),
             last_snapshot: last === undefined ? null : new Date(last).toISOString(),
             history_days: first === undefined ? null : Math.floor((now - first) / DAY),
+            last_game_scan: game ? { at: iso(game.atMs), character: game.character, auctions: game.auctions } : null,
           };
         }),
         collected_houses: resolved.ids,
@@ -383,6 +475,11 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
           ? `collects every ${cfg.pollMinutes} min while this server runs`
           : "disabled in this server (AH_COLLECT=off)",
         background_job: backgroundJobStatus(deps.platform ?? process.platform, store, now),
+        game_scans: {
+          wow_dir: cfg.wowDir || null,
+          save_files: cfg.wowDir ? findSaveFiles(cfg.wowDir).length : 0,
+          recent_skips: recentSkips(store),
+        },
       };
     },
   );
