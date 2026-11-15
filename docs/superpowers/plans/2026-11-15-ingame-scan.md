@@ -23,7 +23,7 @@
   - format every number with `string.format("%d", n)`, never `tostring`;
   - no `//`, `goto` or `string.pack`.
 - Addon name `WoWForeverMCP`, SavedVariables global `WOWFOREVERMCP_DB`, slash command `/wf`. The `.toc` has `## AllowLoadGameType: forever` and `## Interface: 16001`.
-- Keep the last **3** scans in the addon; drop the oldest first.
+- Keep the last **N** scans in the addon (setting "Scans to keep", 1–5, default **3**); drop the oldest first.
 - Automatic scan on `AUCTION_HOUSE_SHOW` at most once per **15 minutes**.
 - Game scans never change `snapshots`, so `store.lastModified()` (the If-Modified-Since value) stays Blizzard-only.
 - Baselines (7-day median, `hourlyMedianCV`, `minHours`, daily rollup) count at most one observation per item key per clock hour. A Blizzard row in that hour wins; otherwise the latest game row in that hour is used.
@@ -190,6 +190,43 @@ export type PriceSource = { kind: "game" | "blizzard"; at: number; character?: s
      - the read takes over ~60 s;
      - the file is over ~15 MB.
      Do not start Task 3 in that case.
+
+### Task 2b: Options panel
+
+**Files:**
+- Create: `addon/WoWForeverMCP/Options.lua` (listed in the `.toc` after `Core.lua`)
+- Modify: `addon/WoWForeverMCP/Core.lua`, `addon/WoWForeverMCP/WoWForeverMCP.toc`
+- Test: `src/auction/gameFormat.test.ts` (fengari, settings defaults only)
+
+**Interfaces:**
+- Produces (Lua, on `WFM`):
+  - `WFM.DefaultSettings()` returns `{ autoScan = true, passive = true, chat = "results", keep = 3 }`.
+  - `WFM.NormalizeSettings(t)` fills missing keys with defaults and clamps `keep` to 1–5. An unknown `chat` value becomes `"results"`.
+  - `WFM.StatusLines()` returns a list of strings: the status block shown on the panel and by `/wf`.
+  - `WFM.ScanNow()` and `WFM.Send()` are the actions behind `/wf scan` and `/wf send`, reused by the buttons.
+  - `WFM.OnScanChanged`: Core calls it after each scan finishes, and the panel refreshes.
+- `WOWFOREVERMCP_DB.settings`, normalised on `ADDON_LOADED`.
+- **Behaviour (Core.lua):**
+  - `autoScan = false` → no `ReplicateItems` on `AUCTION_HOUSE_SHOW`.
+  - `passive = false` → copies the addon didn't ask for are ignored.
+  - `chat`: `"all"` prints every line, `"results"` drops `WF: scanning the … AH…`, `"none"` prints nothing except replies to slash commands.
+  - `KEEP_SCANS` becomes `db.settings.keep`.
+- **Panel (Options.lua):**
+  - Category name `WoW Forever MCP`, registered as in the spec (`Settings` API, falling back to `InterfaceOptions_AddCategory`).
+  - Two checkboxes, a three-choice chat setting, and a 1–5 control for scans to keep. Use stock templates (`UICheckButtonTemplate`, `UIDropDownMenuTemplate` or radio buttons, `UIPanelButtonTemplate`).
+  - A status text block from `WFM.StatusLines()`.
+  - **Scan now** is enabled only while the AH is open. **Send to Claude (reloads UI)** calls `ReloadUI()`.
+- `/wf options` opens the panel: `Settings.OpenToCategory(category:GetID())`, or `InterfaceOptionsFrame_OpenToCategory` on the fallback.
+
+- [ ] **Step 1: Write the failing tests** (fengari, loading `Encode.lua` plus a new pure `Settings.lua` if the implementer keeps defaults separate from WoW calls):
+  - `NormalizeSettings({})` deep-equals the defaults;
+  - `NormalizeSettings({ keep = 9, chat = "loud" })` has `keep === 5` and `chat === "results"`;
+  - `NormalizeSettings({ keep = 0 })` has `keep === 1`.
+- [ ] **Step 2: Run** `npm test`. Expected: FAIL.
+- [ ] **Step 3: Implement** the settings helpers, wire them into Core.lua, and build Options.lua.
+- [ ] **Step 4: Run** `npm test`. Expected: PASS.
+- [ ] **Step 5: Commit**: `git commit -m "Add an options panel to the WoWForeverMCP addon"`
+- [ ] **Step 6: In-game check** (folded into the Task 2 spike): the panel appears under Options → AddOns, the settings survive `/reload`, and Scan now / Send work.
 
 ### Task 3: Summaries from price steps
 

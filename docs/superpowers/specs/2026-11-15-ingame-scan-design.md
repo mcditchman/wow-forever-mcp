@@ -82,7 +82,31 @@ These would make it a failure even if it works:
   - the item data, encoded as one compact string per scan (for example `key=price:qty:n,price:qty:n;key=...`). Then the Node side needs only a small purpose-built reader, not a Lua parser.
 - **Keeps the last 3 scans**, oldest dropped first, so scans not sent with `/wf send` are imported at the next reload or logout.
 - **Chat messages:** "WF: scanning the Horde AH…", then "WF: scanned 16,664 items / 190,944 auctions. /wf send to update Claude". `/wf send` calls `ReloadUI()`. `/wf` alone prints status: last scan time, unsent scans, and seconds until the next scan is allowed.
-- **No other UI.**
+- **Options panel** (added 2026-11-15 at the user's request; see Options panel below). No other UI.
+
+### Options panel (added 2026-11-15)
+
+The user asked for a settings window reachable from the game's Options → AddOns screen. It holds:
+
+- **Status:**
+  - last scan (AH, auctions, how long ago);
+  - unsent scans;
+  - time until the next full scan is allowed;
+  - a **Scan now** button, disabled unless the AH is open;
+  - a **Send to Claude (reloads UI)** button.
+- **Settings**, saved per account in `WOWFOREVERMCP_DB.settings` (defaults in brackets):
+  - Scan automatically when I open the auction house [on]
+  - Also record full scans other addons start [on]
+  - Chat messages: All / Results only / None [Results only]. *Results only* drops the "scanning…" line and keeps "scanned…" and "cut short".
+  - Scans to keep until sent: 1–5 [3]
+
+*(Claude's calls, shown to the user:)*
+- The panel uses the modern `Settings` API (`Settings.RegisterCanvasLayoutCategory` + `Settings.RegisterAddOnCategory`), falling back to `InterfaceOptions_AddCategory` if that's missing.
+- `/wf options` opens it, and `/wf` keeps working.
+- The settings change only when and how chatty the addon is, never what gets sent.
+- The status refreshes when the panel is shown and after each scan.
+
+Later captures (bags/bank/mail, sales and purchases, recipe colors, vendor prices; designed separately) add their checkboxes to this panel.
 
 ### House mapping
 
