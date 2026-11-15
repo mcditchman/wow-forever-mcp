@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { scheduleStatus } from "./schedule.js";
-import { backgroundJobStatus, noteTrayRunEnd, noteTrayRunStart, rotateLog, trayActive, trayFresh, traySummary, withTrayStandDown } from "./tray.js";
+import { backgroundJobStatus, nextPricesExpected, noteTrayRunEnd, noteTrayRunStart, rotateLog, trayActive, trayFresh, traySummary, withTrayStandDown } from "./tray.js";
 
 const MIN = 60_000;
 const T0 = Date.UTC(2026, 10, 1, 12);
@@ -90,6 +90,18 @@ test("trayStatus shows the last error only when the last run failed", () => {
   assert.equal(st.status, "on");
   assert.equal(st.last_error, "401 Unauthorized");
   assert.equal(st.last_check, new Date(T0 + MIN).toISOString());
+});
+
+test("trayStatus says Blizzard publishes hourly and when the next prices are expected", () => {
+  const s = metaStore();
+  noteTrayRunStart(s, 15, T0);
+  noteTrayRunEnd(s, traySummary([{ house: 1, endpoint: "main", status: "unchanged" }], T0 - 20 * MIN, T0 + MIN));
+  const st = backgroundJobStatus("win32", s, T0 + 2 * MIN);
+  assert.equal(st.blizzard_publishes, "new auction data about once an hour");
+  assert.equal(st.next_prices_expected, new Date(T0 + 40 * MIN).toISOString());
+  assert.equal(nextPricesExpected(T0, T0 + 30 * MIN), T0 + 60 * MIN);
+  assert.equal(nextPricesExpected(T0, T0 + 61 * MIN), undefined, "overdue: due any minute");
+  assert.equal(nextPricesExpected(undefined, T0), undefined);
 });
 
 test("rotateLog renames an oversized log and ignores a missing one", () => {

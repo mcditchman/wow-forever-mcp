@@ -88,6 +88,16 @@ export function traySummary(results: CollectResult[], newestMs: number | undefin
   };
 }
 
+/** Blizzard publishes a new auction snapshot about once an hour. */
+export const PUBLISH_INTERVAL_MS = 60 * 60_000;
+
+/** When the next snapshot should appear, or undefined if unknown or already overdue (due any minute). */
+export function nextPricesExpected(newestMs: number | undefined, nowMs: number = Date.now()): number | undefined {
+  if (newestMs === undefined) return undefined;
+  const next = newestMs + PUBLISH_INTERVAL_MS;
+  return next > nowMs ? next : undefined;
+}
+
 /** The `background_job` block of get_auction_houses on Windows. */
 export function trayStatus(store: MetaStore, nowMs: number = Date.now()): Record<string, unknown> {
   const out: Record<string, unknown> = trayFresh(store, nowMs)
@@ -97,6 +107,10 @@ export function trayStatus(store: MetaStore, nowMs: number = Date.now()): Record
         every: `${num(store, "tray_interval") ?? 15} min`,
         last_check: iso(num(store, "tray_finished_at")),
         newest_prices: iso(num(store, "tray_newest")),
+        blizzard_publishes: "new auction data about once an hour",
+        ...(num(store, "tray_newest") === undefined
+          ? {}
+          : { next_prices_expected: iso(nextPricesExpected(num(store, "tray_newest"), nowMs)) ?? "any minute (an hour has passed since the newest snapshot)" }),
         ...(store.getMeta("tray_last_ok") === "0" ? { last_error: store.getMeta("tray_last_error") || "unknown error" } : {}),
         note: "The WoW Forever tray app (icon by the clock) collects prices while it runs. Quit it from its menu to stop.",
       }

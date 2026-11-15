@@ -29,6 +29,7 @@ $script:outTask = $null
 $script:errTask = $null
 $script:uninstalling = $false
 $script:noticeShown = $false
+$script:newest = $null # local time of the newest snapshot, for the menu's hourly hint
 $script:minutes = 15
 $script:settings = @{ AH_POLL_MINUTES = '15'; AH_HOUSES = 'auto' }
 
@@ -143,6 +144,8 @@ function Add-Item($parent, [string]$text, [scriptblock]$onClick) {
 
 $statusItem = Add-Item $menu "Starting$Ellipsis" $null
 $statusItem.Enabled = $false
+$hintItem = Add-Item $menu 'Blizzard publishes new prices about once an hour' $null
+$hintItem.Enabled = $false
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 $updateItem = Add-Item $menu 'Update now' { Start-Collect 'manual' }
 $settingsItem = Add-Item $menu 'Settings' $null
@@ -181,7 +184,17 @@ function Fill-Choices($parent, [string]$key, [string[]]$choices, [string]$curren
   }
 }
 
+# Blizzard publishes a snapshot about once an hour; say when the next one should appear.
+function Update-Hint {
+  $base = 'Blizzard publishes new prices about once an hour'
+  if (-not $script:newest) { $hintItem.Text = $base; return }
+  $next = $script:newest.AddHours(1)
+  if ($next -gt (Get-Date)) { $hintItem.Text = "$base; next expected around $($next.ToString('t'))" }
+  else { $hintItem.Text = "$base; the next is due any minute" }
+}
+
 $menu.add_Opening({
+    Update-Hint
     Fill-Choices $intervalMenu 'AH_POLL_MINUTES' @('5', '15', '30', '60') $script:settings.AH_POLL_MINUTES { param($v) "$v min" }
     Fill-Choices $housesMenu 'AH_HOUSES' @('auto', 'all') $script:settings.AH_HOUSES.ToLower() {
       param($v) switch ($v) { 'auto' { 'Auto (your faction)' } 'all' { 'All' } default { $v } }
@@ -276,8 +289,12 @@ function Finish-Collect {
       Set-Status ("Last check failed {0}: {1}" -f $at, (Shorten $s.error 60))
       Write-TrayLog "update failed: $counts ($(Shorten $s.error 200))"
     } else {
-      Write-TrayLog "update finished: $counts, newest prices $(if ($s.newest) { $s.newest } else { 'none yet' })"
       $newest = To-LocalTime $s.newest
+      $script:newest = $newest
+      $next = if ($newest) { [DateTimeOffset]::Parse([string]$s.newest).AddHours(1).UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ssZ') } else { $null }
+      $hint = if ($next) { "Blizzard publishes about once an hour; next expected around $next" } else { 'Blizzard publishes about once an hour' }
+      $what = if ($s.new -gt 0) { 'new prices saved' } else { 'no new snapshot yet' }
+      Write-TrayLog "update finished: $counts; $what ($hint), newest prices $(if ($s.newest) { $s.newest } else { 'none yet' })"
       $n = if ($newest) { $newest.ToString('t') } else { 'none yet' }
       Set-Status ("Last checked {0} {1} newest prices {2}" -f $at, $Dot, $n)
     }
