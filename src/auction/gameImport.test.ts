@@ -127,6 +127,32 @@ test("an unfinished scan is skipped with its reason and logged once", () => {
   });
 });
 
+test("a scan with no finished field is skipped as cut short", () => {
+  withWow(({ store, write, run }) => {
+    const partial: Partial<GameScanRecord> = scan({ id: "nofin", auctions: 250 });
+    delete partial.finished;
+    write("A", savedVariables([partial as GameScanRecord]));
+    const r = run();
+    assert.deepEqual(r.imported, []);
+    assert.deepEqual(r.skipped, [{ scanId: "nofin", reason: "scan cut short (250 read); not imported" }]);
+    assert.equal(store.hasGameScan("nofin"), false);
+  });
+});
+
+test("a record with a bad character or auctions is skipped and later scans still import", () => {
+  withWow(({ store, write, run }) => {
+    const noChar: Partial<GameScanRecord> = scan({ id: "noChar" });
+    delete noChar.character;
+    const badCount = scan({ id: "badCount", auctions: "lots" as unknown as number });
+    const path = write("A", savedVariables([noChar as GameScanRecord, badCount, scan({ id: "after" })]));
+    const r = run();
+    assert.deepEqual(r.imported.map((i) => i.scanId), ["after"]);
+    assert.deepEqual(r.skipped.map((s) => s.scanId), ["noChar", "badCount"]);
+    for (const s of r.skipped) assert.match(s.reason, /^scan data unreadable \(.+\); not imported$/);
+    assert.notEqual(store.getMeta(`game_file:${path}`), undefined);
+  });
+});
+
 test("the last 5 skips are kept", () => {
   withWow(({ store, write, run }) => {
     write("A", savedVariables(Array.from({ length: 7 }, (_, i) => scan({ id: `c${i}`, finished: false, auctions: i }))));

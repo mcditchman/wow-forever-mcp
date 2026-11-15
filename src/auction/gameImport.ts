@@ -77,10 +77,13 @@ export function importGameScans(o: GameImportOptions): GameImportResult {
   const importScan = (scan: GameScanRecord) => {
     const scanId = scan.id;
     if (store.hasGameScan(scanId)) return;
-    if (scan.finished === false) return skip(scanId, `scan cut short (${scan.auctions} read); not imported`);
+    // Lua doesn't write unset fields, so a scan that never set `finished = true` is partial too.
+    if (scan.finished !== true) return skip(scanId, `scan cut short (${scan.auctions ?? 0} read); not imported`);
     let mapped, built;
     try {
       if (!Number.isFinite(scan.endedAt)) throw new TypeError("endedAt is not a number");
+      if (typeof scan.character !== "string" || !scan.character) throw new TypeError("character is missing");
+      if (!Number.isFinite(scan.auctions)) throw new TypeError("auctions is not a number");
       const items = decodeScanData(scan.data);
       mapped = mapScanToHouse(scan, items, o.houses, o.region, (h) => store.blizzardLadders(h));
       if ("skip" in mapped) return skip(scanId, mapped.skip);
