@@ -3,7 +3,22 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { classifyCrontabRead, classifySchtasksDelete, crontabWith, crontabWithout, dataFiles, isInside, planReset, scheduleCommands, unscheduleCommands } from "./maintenance.js";
+import {
+  classifyCrontabRead,
+  classifySchtasksDelete,
+  crontabWith,
+  crontabWithout,
+  dataFiles,
+  isInside,
+  planReset,
+  quitTrayCommand,
+  scheduleCommands,
+  startupCommands,
+  trayLaunchArgs,
+  trayShortcutPath,
+  uninstallNote,
+  unscheduleCommands,
+} from "./maintenance.js";
 
 const TAG = "# wow-forever-collect";
 const L = `*/15 * * * * cd "/p" && "/n" "/p/dist/collect.js" ${TAG}`;
@@ -25,29 +40,43 @@ test("crontabWithout removes only the tagged line", () => {
   assert.equal(crontabWithout(""), "");
 });
 
-test("scheduleCommands win32 builds schtasks args, then adds a description (ignoring failure)", () => {
-  const [c, d] = scheduleCommands("win32", "C:\\Program Files\\nodejs\\node.exe", "C:\\My Games\\wow\\dist\\collect.js", "C:\\My Games\\wow", "C:\\Users\\u", 15);
-  assert.equal(c.cmd, "schtasks");
-  const i = c.args.indexOf("/TN");
-  assert.equal(c.args[i + 1], "wow-forever-collect");
-  assert.equal(c.args[c.args.indexOf("/MO") + 1], "15");
+const W = String.raw;
+
+test("trayShortcutPath and trayLaunchArgs", () => {
   assert.equal(
-    c.args[c.args.indexOf("/TR") + 1],
-    '"C:\\Program Files\\nodejs\\node.exe" --disable-warning=ExperimentalWarning "C:\\My Games\\wow\\dist\\collect.js" --scheduled',
+    trayShortcutPath(W`C:\Users\u\AppData\Roaming`),
+    W`C:\Users\u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\WoW Forever prices.lnk`,
   );
-  assert.equal(d.cmd, "powershell");
-  assert.equal(d.ignoreFailure, true);
-  const ps = d.args[d.args.length - 1];
-  assert.ok(ps.includes("Get-ScheduledTask -TaskName 'wow-forever-collect'"));
-  assert.ok(ps.includes("switches itself off after 14 days"));
-  assert.ok(ps.includes("npm run unschedule in C:\\My Games\\wow'"));
-  assert.ok(!ps.includes('"'), "no double quotes inside the PowerShell command");
+  const a = trayLaunchArgs(W`C:\Program Files\nodejs\node.exe`, W`C:\My Games\wow`);
+  assert.deepEqual(a.slice(0, 6), ["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File"]);
+  assert.equal(a[6], W`C:\My Games\wow\tray\tray.ps1`);
+  assert.deepEqual(a.slice(7), ["-Node", W`C:\Program Files\nodejs\node.exe`, "-Root", W`C:\My Games\wow`]);
 });
 
-test("the Windows task description escapes single quotes for PowerShell", () => {
-  const [, d] = scheduleCommands("win32", "n", "c", "C:\\Bob's Games", "h", 15);
-  assert.ok(d.args[d.args.length - 1].includes("C:\\Bob''s Games'"));
+test("startupCommands escapes an apostrophe path and removes on off", () => {
+  const [on] = startupCommands(true, W`C:\A`, W`C:\n\node.exe`, W`C:\Bob's Games\wow`);
+  const ps = on.args[on.args.length - 1];
+  assert.equal(on.cmd, "powershell");
+  assert.ok(!ps.includes("Bob's"), "every apostrophe is doubled");
+  assert.ok(ps.includes(W`"C:\Bob''s Games\wow\tray\tray.ps1"`), "each launch argument is double-quoted");
+  assert.ok(ps.includes(W`'C:\Bob''s Games\wow'`), "working directory");
+  assert.ok(ps.includes("WScript.Shell"));
+  const [off] = startupCommands(false, W`C:\A`, "n", "p");
+  assert.ok(off.args[off.args.length - 1].includes(W`Remove-Item -LiteralPath 'C:\A\Microsoft\Windows\Start Menu\Programs\Startup\WoW Forever prices.lnk'`));
 });
+
+test("quitTrayCommand signals the named event and tolerates no tray", () => {
+  const c = quitTrayCommand();
+  assert.equal(c.ignoreFailure, true);
+  assert.ok(c.args[c.args.length - 1].includes(W`Local\WoWForeverTrayQuit`));
+});
+
+test("uninstallNote names what is left to the user", () => {
+  const n = uninstallNote(W`C:\wow`);
+  for (const s of [W`C:\wow`, "claude mcp remove wow-forever", "claude_desktop_config.json"]) assert.ok(n.includes(s), s);
+});
+
+test("scheduleCommands has no win32 branch any more", () => assert.throws(() => scheduleCommands("win32", "n", "c", "p", "h", 15), /tray/));
 
 test("scheduleCommands darwin unloads any old job (ignoring failure), then writes a plist and loads it", () => {
   const cmds = scheduleCommands("darwin", "/usr/bin/node", "/proj/dist/collect.js", "/proj", "/Users/u", 15);

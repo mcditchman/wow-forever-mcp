@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadAuctionConfig } from "./auction/config.js";
 import { IDLE_DAYS, markScheduled, markUnscheduled } from "./auction/schedule.js";
@@ -47,16 +47,7 @@ export function scheduleCommands(
   home: string,
   minutes: number,
 ): ScheduleCommand[] {
-  if (platform === "win32") {
-    const tr = `"${nodePath}" ${NODE_FLAG} "${collectJs}" ${SCHEDULED_FLAG}`;
-    // schtasks can't set a description, so a second step adds one (shown in Task Scheduler); its failure is harmless.
-    const desc = scheduleDescription(minutes, projectDir).replace(/'/g, "''");
-    const ps = `$t = Get-ScheduledTask -TaskName '${TASK}'; $t.Description = '${desc}'; $t | Set-ScheduledTask | Out-Null`;
-    return [
-      { cmd: "schtasks", args: ["/Create", "/F", "/SC", "MINUTE", "/MO", String(minutes), "/TN", TASK, "/TR", tr] },
-      { cmd: "powershell", args: ["-NoProfile", "-NonInteractive", "-Command", ps], ignoreFailure: true },
-    ];
-  }
+  if (platform === "win32") throw new Error("Windows uses the tray app (npm run tray), not a scheduled task");
   if (platform === "darwin") {
     const content = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -101,6 +92,59 @@ export function unscheduleCommands(platform: Platform, home: string): ScheduleCo
     return [{ cmd: "launchctl", args: ["unload", "-w", path], removeFile: path }];
   }
   return [{ cmd: "crontab", args: ["-"], cronRemove: true }];
+}
+
+// ---- Windows tray app (tray/tray.ps1) ----
+
+export const TRAY_SHORTCUT = "WoW Forever prices.lnk";
+export const TRAY_QUIT_EVENT = "Local\\WoWForeverTrayQuit";
+const TRAY_DESCRIPTION = "WoW Forever MCP: collects auction prices while this tray icon runs";
+/** A single-quoted PowerShell string literal. */
+const psq = (s: string) => `'${s.replace(/'/g, "''")}'`;
+const ps = (command: string, ignoreFailure?: boolean): ScheduleCommand => ({
+  cmd: "powershell",
+  // Without this, redirected stderr gets a CLIXML "Preparing modules" progress record.
+  args: ["-NoProfile", "-NonInteractive", "-Command", `$ProgressPreference = 'SilentlyContinue'; ${command}`],
+  ...(ignoreFailure ? { ignoreFailure } : {}),
+});
+
+export function trayShortcutPath(appData: string): string {
+  return win32.join(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Startup", TRAY_SHORTCUT);
+}
+
+export function trayLaunchArgs(nodePath: string, projectDir: string): string[] {
+  return ["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", win32.join(projectDir, "tray", "tray.ps1"), "-Node", nodePath, "-Root", projectDir];
+}
+
+/** Creates (on) or removes (off) the Startup-folder shortcut that starts the tray at login. */
+export function startupCommands(on: boolean, appData: string, nodePath: string, projectDir: string): ScheduleCommand[] {
+  const lnk = trayShortcutPath(appData);
+  if (!on) return [ps(`Remove-Item -LiteralPath ${psq(lnk)} -ErrorAction SilentlyContinue`)];
+  const args = trayLaunchArgs(nodePath, projectDir)
+    .map((a) => `"${a}"`)
+    .join(" ");
+  return [
+    ps(
+      `$s = (New-Object -ComObject WScript.Shell).CreateShortcut(${psq(lnk)}); $s.TargetPath = 'powershell.exe'; ` +
+        `$s.Arguments = ${psq(args)}; $s.WorkingDirectory = ${psq(projectDir)}; $s.WindowStyle = 7; ` +
+        `$s.Description = ${psq(TRAY_DESCRIPTION)}; $s.Save()`,
+    ),
+  ];
+}
+
+/** Asks a running tray to quit; fails harmlessly when none is running. */
+export function quitTrayCommand(): ScheduleCommand {
+  return ps(`[Threading.EventWaitHandle]::OpenExisting(${psq(TRAY_QUIT_EVENT)}).Set() | Out-Null`, true);
+}
+
+export function uninstallNote(projectDir: string): string {
+  return [
+    "The WoW Forever tray app is removed from startup and will close.",
+    "What's left for you:",
+    `- Delete the project folder: ${projectDir}`,
+    "- Remove the server from Claude: run claude mcp remove wow-forever (add --scope user if you added it that way),",
+    "  or delete the wow-forever entry from claude_desktop_config.json. Then restart Claude.",
+  ].join("\n");
 }
 
 function withoutTagged(existing: string): string[] {
@@ -196,9 +240,16 @@ export function withStore(dbPath: string, create: boolean, fn: (s: AuctionStore)
 
 const show = (c: ScheduleCommand) => `${c.cmd} ${c.args.map((a) => (/[\s"]/.test(a) ? JSON.stringify(a) : a)).join(" ")}`;
 
+/** PowerShell's -Command re-parses quotes from the command line; -EncodedCommand passes the script through untouched. */
+function spawnArgs(cmd: string, args: string[]): string[] {
+  const i = args.indexOf("-Command");
+  if (cmd !== "powershell" || i < 0 || i !== args.length - 2) return args;
+  return [...args.slice(0, i), "-EncodedCommand", Buffer.from(args[i + 1], "utf16le").toString("base64")];
+}
+
 function run(cmd: string, args: string[], input?: string) {
   console.log(`> ${show({ cmd, args })}`);
-  const r = spawnSync(cmd, args, { encoding: "utf8", input });
+  const r = spawnSync(cmd, spawnArgs(cmd, args), { encoding: "utf8", input, windowsHide: true });
   if (r.stdout?.trim()) console.log(r.stdout.trim());
   if (r.stderr?.trim()) console.error(r.stderr.trim());
   if (r.error) console.error(`failed to start ${cmd}: ${r.error.message}`);
@@ -323,6 +374,76 @@ function doReset(dbPath: string, cacheDir: string, all: boolean, dry: boolean): 
   return 0;
 }
 
+// ---- Windows: the tray app instead of a scheduled task ----
+
+const appData = () => process.env.APPDATA ?? join(homedir(), "AppData", "Roaming");
+
+/** Runs plain commands in order; returns 1 if one that may not fail did. */
+function runAll(cmds: ScheduleCommand[], dry: boolean): number {
+  let code = 0;
+  for (const c of cmds) {
+    if (dry) console.log(`[dry-run] would run: ${show(c)}${c.ignoreFailure ? " (a failure is ignored)" : ""}`);
+    else if (!succeeded(run(c.cmd, c.args)) && !c.ignoreFailure) code = 1;
+  }
+  return code;
+}
+
+function launchTray(root: string, dry: boolean): number {
+  const args = trayLaunchArgs(process.execPath, root);
+  if (dry) return (console.log(`[dry-run] would start: ${show({ cmd: "powershell.exe", args })}`), 0);
+  const child = spawn("powershell.exe", args, { cwd: root, detached: true, stdio: "ignore", windowsHide: true });
+  child.on("error", (e) => console.error(`failed to start the tray app: ${e.message}`));
+  child.unref();
+  console.log("Started the tray app: look for the icon by the clock (it may be under the ^ overflow arrow).");
+  return 0;
+}
+
+const startup = (on: boolean, root: string, dry: boolean) => runAll(startupCommands(on, appData(), process.execPath, root), dry);
+
+/** Marks a legacy scheduled task as off, if one was recorded as on. */
+function forgetLegacyTask(dbPath: string, dry: boolean): void {
+  if (dry) return;
+  try {
+    withStore(dbPath, false, (s) => {
+      if (s.getMeta("schedule_state") === "on") markUnscheduled(s, "manual");
+    });
+  } catch (e) {
+    console.error(`(could not record the change in ${dbPath}: ${e instanceof Error ? e.message : String(e)})`);
+  }
+}
+
+function doScheduleTray(root: string, dry: boolean): number {
+  if (startup(true, root, dry) !== 0) return (console.error("could not create the Startup shortcut"), 1);
+  if (!dry) console.log(`The tray app now starts with Windows (shortcut: ${trayShortcutPath(appData())}).`);
+  return launchTray(root, dry);
+}
+
+function doUnscheduleTray(root: string, dbPath: string, dry: boolean): number {
+  let code = startup(false, root, dry);
+  code |= runAll([quitTrayCommand()], dry);
+  code |= removeSchedule("win32", dry); // a Task Scheduler job from an earlier version
+  forgetLegacyTask(dbPath, dry);
+  if (!dry && code === 0) console.log("The tray app is closed and no longer starts with Windows.");
+  return code;
+}
+
+/** Called by the tray's Uninstall… item (the tray quits by itself afterwards). */
+function doUninstall(root: string, dbPath: string, deleteData: boolean, dry: boolean): number {
+  let code = startup(false, root, dry);
+  code |= removeSchedule("win32", dry);
+  forgetLegacyTask(dbPath, dry);
+  if (deleteData) {
+    try {
+      code |= doReset(dbPath, join(root, ".cache"), true, dry);
+    } catch (e) {
+      console.error(`could not delete all saved data (${e instanceof Error ? e.message : String(e)}); close Claude and run npm run reset-data -- --all`);
+      code = 1;
+    }
+  }
+  console.log(uninstallNote(root));
+  return code;
+}
+
 const readText = (p: string) => (existsSync(p) ? readFileSync(p, "utf8") : undefined);
 
 /** `set KEY VALUE`: changes one tray setting in .env after validating it like the server would. */
@@ -355,9 +476,20 @@ function main(): number {
   try {
     switch (cmd) {
       case "schedule":
+        if (platform === "win32") return doScheduleTray(root, dry);
         return doSchedule(platform, root, config().pollMinutes, config().dbPath, dry);
       case "unschedule":
+        if (platform === "win32") return doUnscheduleTray(root, config().dbPath, dry);
         return doUnschedule(platform, config().dbPath, dry);
+      case "tray":
+        if (platform !== "win32") return (console.error("The tray app is Windows-only; use npm run schedule on macOS and Linux."), 1);
+        return launchTray(root, dry);
+      case "startup":
+        if (platform !== "win32" || (rest[0] !== "on" && rest[0] !== "off")) return (console.error("usage (Windows): maintenance startup <on|off>"), 1);
+        return startup(rest[0] === "on", root, dry);
+      case "uninstall":
+        if (platform !== "win32") return (console.error("uninstall is for the Windows tray app; use npm run unschedule on macOS and Linux."), 1);
+        return doUninstall(root, config().dbPath, rest.includes("--delete-data"), dry);
       case "settings":
         // Only the tray settings, never credentials.
         console.log(JSON.stringify(traySettings(readText(join(root, ".env")))));
@@ -367,7 +499,7 @@ function main(): number {
       case "reset-data":
         return doReset(config().dbPath, join(root, ".cache"), rest.includes("--all"), dry);
       default:
-        console.error("usage: maintenance <schedule|unschedule|reset-data [--all]|settings|set <KEY> <VALUE>> [--dry-run]");
+        console.error("usage: maintenance <schedule|unschedule|tray|startup <on|off>|uninstall [--delete-data]|reset-data [--all]|settings|set <KEY> <VALUE>> [--dry-run]");
         return 1;
     }
   } catch (e) {
