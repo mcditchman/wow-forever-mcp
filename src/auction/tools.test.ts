@@ -242,8 +242,8 @@ test("find_auction_deals needs only a day of hourly snapshots by default", async
 
 const MIN = 60_000;
 const HOUR = 3_600_000;
-/** An in-game scan of house 113 ending at `atMs` (stored as whole seconds), with a commodity ladder per item. */
-function gameScan(store: AuctionStore, id: string, atMs: number, lows: Record<string, number>, character = "Zug") {
+/** An in-game scan of house 113 ending at `atMs` (stored as whole seconds), with a ladder per item; new keys are commodities unless `kinds` says "i". */
+function gameScan(store: AuctionStore, id: string, atMs: number, lows: Record<string, number>, character = "Zug", kinds: Record<string, "c" | "i"> = {}) {
   const keys = Object.keys(lows);
   store.saveGameScan(
     { scanId: id, house: 113, atMs, character, auctions: 1234 },
@@ -251,7 +251,7 @@ function gameScan(store: AuctionStore, id: string, atMs: number, lows: Record<st
       items: keys.map((k) => ({ itemKey: k, itemId: parseInt(k, 10), low: lows[k], median: lows[k], quantity: 5, listings: 1 })),
       ladders: new Map(keys.map((k) => [k, [{ price: lows[k], quantity: 5 }]])),
     },
-    new Map(keys.map((k) => [k, "c" as const])),
+    new Map(keys.map((k) => [k, kinds[k] ?? "c"])),
   );
 }
 
@@ -286,12 +286,12 @@ test("pricesFrom names the newer source, or both when the endpoints' sources dif
   store.saveSnapshot(113, "main", now - 50 * MIN, { items: [], ladders: new Map() });
   store.saveSnapshot(113, "commodities", now - 10 * MIN, { items: [], ladders: new Map() });
   assert.equal(pricesFrom(store, 113, now), "Blizzard snapshot, 10 min ago");
-  gameScan(store, "g1", now - 20 * MIN, { "2840": 5 }); // newer than main's snapshot only
+  gameScan(store, "g1", now - 20 * MIN, { "4417": 5 }, "Zug", { "4417": "i" }); // newer than main's snapshot only
   assert.equal(
     pricesFrom(store, 113, now),
     "in-game scan by Zug, 20 min ago (gear and other items); Blizzard snapshot, 10 min ago (materials and other stackables)",
   );
-  gameScan(store, "g2", now - 3 * MIN - 59_000, { "2840": 5 }, "Thrall");
+  gameScan(store, "g2", now - 3 * MIN - 59_000, { "4417": 5, "2840": 5 }, "Thrall", { "4417": "i" });
   assert.equal(pricesFrom(store, 113, now), "in-game scan by Thrall, 3 min ago");
 });
 
@@ -340,7 +340,7 @@ test("find_auction_deals names both sources when main is from a game scan and co
   const { deps, store } = setup();
   const now = Date.now();
   snap(store, now - HOUR, [["4417", 900, 900]]); // main
-  gameScan(store, "g1", Math.floor((now - 10 * MIN) / 1000) * 1000, { "2840": 40 });
+  gameScan(store, "g1", Math.floor((now - 10 * MIN) / 1000) * 1000, { "4417": 800, "2840": 40 });
   store.saveSnapshot(113, "commodities", now - 2 * MIN, {
     items: [{ itemKey: "2840", itemId: 2840, low: 50, median: 50, quantity: 5, listings: 1 }],
     ladders: new Map([["2840", [{ price: 50, quantity: 5 }]]]),

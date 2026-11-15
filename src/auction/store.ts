@@ -35,10 +35,15 @@ const EP_NAME: Endpoint[] = ["main", "commodities"]; // indexed by EP_CODE
  */
 export const SCHEMA_VERSION = "2";
 const OUR_TABLES = ["meta", "snapshots", "keys", "hourly", "daily", "ladder", "game_scans", "game_hourly", "game_ladder"];
-/** In-game AH scans, beside the Blizzard tables; run on every open so a v2 DB gains them in place. */
+/**
+ * In-game AH scans, beside the Blizzard tables; run on every open so a v2 DB gains them in place.
+ * `main_keys`/`commodity_keys` count the scan's keys per endpoint: a scan observed only the endpoints it
+ * has keys for (GAME_SCAN_KEY_COLUMNS adds them to a DB from before they existed).
+ */
 const GAME_DDL = `
   CREATE TABLE IF NOT EXISTS game_scans (
-    scan_id TEXT PRIMARY KEY, house INTEGER NOT NULL, at_s INTEGER NOT NULL, character TEXT NOT NULL, auctions INTEGER NOT NULL
+    scan_id TEXT PRIMARY KEY, house INTEGER NOT NULL, at_s INTEGER NOT NULL, character TEXT NOT NULL, auctions INTEGER NOT NULL,
+    main_keys INTEGER NOT NULL DEFAULT 0, commodity_keys INTEGER NOT NULL DEFAULT 0
   ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS game_hourly (
     key_id INTEGER NOT NULL, at_s INTEGER NOT NULL,
@@ -52,6 +57,18 @@ const GAME_DDL = `
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS game_scans_house ON game_scans (house, at_s);
 `;
+/** game_scans' per-endpoint key-count column. */
+const KEYS_COLUMN: Record<Endpoint, "main_keys" | "commodity_keys"> = { main: "main_keys", commodities: "commodity_keys" };
+/**
+ * Columns added to game_scans after it first shipped, each with the backfill for existing scans: the
+ * keys of that endpoint among the scan's hourly rows (a scan whose rows were pruned counts 0, and is
+ * too old to be current anyway).
+ */
+const GAME_SCAN_KEY_COLUMNS = ENDPOINTS.map((ep) => ({
+  column: KEYS_COLUMN[ep],
+  backfill: `UPDATE game_scans SET ${KEYS_COLUMN[ep]} = (SELECT COUNT(*) FROM keys k JOIN game_hourly gh ON gh.key_id=k.id AND gh.at_s=game_scans.at_s
+    WHERE k.house=game_scans.house AND k.ep=${EP_CODE[ep]})`,
+}));
 
 /** One imported in-game scan; `atMs` is when it ended (stored as whole seconds). */
 export interface GameScanMeta {
@@ -96,16 +113,18 @@ const IN_HOUR = (t: string) => `hourly.at_s>=${t}.at_s/${HOUR_S}*${HOUR_S} AND h
  * Baseline observations: at most one per key per clock hour, its Blizzard row if it has one, else the
  * hour's newest game row, so several in-game scans in an evening weigh no more than an hour of
  * Blizzard data. `gameCte` is the game half for house ?1 since ?2 (and before ?3 with `upper`), as CTE
- * `gobs(key_id, at_s, low, median, quantity)`: the game rows that count.
+ * `gobs(key_id, at_s, low, median, quantity)`: the game rows that count. Rows in an hour with a
+ * Blizzard row are dropped before they are ranked (the check depends only on key and hour, the
+ * window's partition, so the rule is the same), so a game scan in a Blizzard hour costs an index probe
+ * per row rather than a place in the window's sort.
  */
 const gameCte = (upper: boolean) => `WITH g AS (
     SELECT game_hourly.key_id AS key_id, game_hourly.at_s AS at_s, game_hourly.low AS low, game_hourly.median AS median, game_hourly.quantity AS quantity,
       ROW_NUMBER() OVER (PARTITION BY game_hourly.key_id, game_hourly.at_s/${HOUR_S} ORDER BY game_hourly.at_s DESC) AS rn
     FROM keys k JOIN game_hourly ON game_hourly.key_id=k.id AND game_hourly.at_s>=?2${upper ? " AND game_hourly.at_s<?3" : ""}
-    WHERE k.house=?1
+    WHERE k.house=?1 AND NOT EXISTS (SELECT 1 FROM hourly WHERE hourly.key_id=game_hourly.key_id AND ${IN_HOUR("game_hourly")})
   ), gobs AS (
-    SELECT key_id, at_s, low, median, quantity FROM g
-    WHERE rn=1 AND NOT EXISTS (SELECT 1 FROM hourly WHERE hourly.key_id=g.key_id AND ${IN_HOUR("g")})
+    SELECT key_id, at_s, low, median, quantity FROM g WHERE rn=1
   )`;
 /** Both halves as CTE `obs(key_id, at_s, low, median, quantity)` (see gameCte). */
 const baselineCte = (upper: boolean) => `${gameCte(upper)}, obs AS (
@@ -126,6 +145,8 @@ export const STORE_SQL = {
   itemKeysForItem: `SELECT k.item_key FROM keys k INDEXED BY keys_item WHERE k.house=?1 AND k.item_id=?2
     AND (EXISTS (SELECT 1 FROM hourly WHERE hourly.key_id=k.id) OR EXISTS (SELECT 1 FROM daily WHERE daily.key_id=k.id)
       OR EXISTS (SELECT 1 FROM game_hourly WHERE game_hourly.key_id=k.id))`,
+  /** CTE prefix `g` (game rows ranked per key and hour) and `gobs` (those that count) of house ?1 since ?2 (see gameCte). */
+  gameObs: gameCte(false),
   /** CTE prefix `obs`: the house's (?1) baseline observations since ?2, one per key per hour (see gameCte). */
   baselineObs: baselineCte(false),
   /** One key's (?1) baseline observations since ?2, one per hour, in time order. */
@@ -133,12 +154,12 @@ export const STORE_SQL = {
       SELECT game_hourly.at_s AS at_s, game_hourly.low AS low, game_hourly.median AS median, game_hourly.quantity AS quantity,
         ROW_NUMBER() OVER (PARTITION BY game_hourly.at_s/${HOUR_S} ORDER BY game_hourly.at_s DESC) AS rn
       FROM game_hourly WHERE game_hourly.key_id=?1 AND game_hourly.at_s>=?2
+        AND NOT EXISTS (SELECT 1 FROM hourly WHERE hourly.key_id=?1 AND ${IN_HOUR("game_hourly")})
     )
     SELECT hourly.at_s AS at_s, hourly.low AS low, hourly.median AS median, hourly.quantity AS quantity
     FROM hourly WHERE hourly.key_id=?1 AND hourly.at_s>=?2
     UNION ALL
-    SELECT at_s, low, median, quantity FROM g
-    WHERE rn=1 AND NOT EXISTS (SELECT 1 FROM hourly WHERE hourly.key_id=?1 AND ${IN_HOUR("g")})
+    SELECT at_s, low, median, quantity FROM g WHERE rn=1
     ORDER BY at_s`,
   /** A key's (?1) oldest row in either hourly table. */
   oldestObs: `SELECT MIN(m) AS m FROM (SELECT MIN(hourly.at_s) AS m FROM hourly WHERE hourly.key_id=?1
@@ -155,6 +176,11 @@ export const STORE_SQL = {
   pruneGameHourly: "DELETE FROM game_hourly WHERE key_id IN (SELECT id FROM keys WHERE house=?1) AND at_s<?2",
   /** The house's newest game scan; tie on the second broken by scan id. */
   lastGameScan: "SELECT scan_id, at_s, character, auctions FROM game_scans WHERE house=?1 ORDER BY at_s DESC, scan_id DESC LIMIT 1",
+  /** The house's newest game scan with main keys (its newest game observation of main), like lastGameScan. */
+  lastGameScanMain: "SELECT scan_id, at_s, character, auctions FROM game_scans WHERE house=?1 AND main_keys>0 ORDER BY at_s DESC, scan_id DESC LIMIT 1",
+  /** The house's newest game scan with commodity keys, like lastGameScan. */
+  lastGameScanCommodities:
+    "SELECT scan_id, at_s, character, auctions FROM game_scans WHERE house=?1 AND commodity_keys>0 ORDER BY at_s DESC, scan_id DESC LIMIT 1",
   /** One key's newest in-game row. */
   latestGameHourly: "SELECT at_s, low, median, quantity, listings FROM game_hourly WHERE key_id=?1 ORDER BY at_s DESC LIMIT 1",
   /** Every game ladder step of one endpoint of a house. */
@@ -216,6 +242,7 @@ export class AuctionStore {
         : undefined;
       if (version === SCHEMA_VERSION) {
         this.db.exec(GAME_DDL);
+        this.addGameScanColumns();
         this.db.exec("COMMIT");
         return;
       }
@@ -268,6 +295,16 @@ export class AuctionStore {
       } catch (e) {
         console.error(`[wow-forever-mcp] auction DB vacuum skipped: ${e instanceof Error ? e.message : String(e)}`);
       }
+    }
+  }
+
+  /** Adds (and backfills) game_scans columns a DB from before them lacks; history is kept. Call inside ensureSchema's transaction. */
+  private addGameScanColumns(): void {
+    const have = new Set((this.db.prepare("PRAGMA table_info(game_scans)").all() as Row[]).map((r) => String(r.name)));
+    for (const { column, backfill } of GAME_SCAN_KEY_COLUMNS) {
+      if (have.has(column)) continue;
+      this.db.exec(`ALTER TABLE game_scans ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
+      this.db.exec(backfill);
     }
   }
 
@@ -382,16 +419,21 @@ export class AuctionStore {
   /**
    * Stores an in-game scan in the `game_*` tables (never `snapshots`, so `lastModified` stays
    * Blizzard-only). Returns false (and stores nothing) for a known scan id. A key keeps the endpoint
-   * it already has; a new one takes it from `kinds` ("c" = commodities, else main). The house's game
-   * ladder is replaced only by a scan newer than its last one, so an older scan imported late adds
-   * history but no current prices.
+   * it already has; a new one takes it from `kinds` ("c" = commodities, else main). The scan observed
+   * only the endpoints it has keys for: an endpoint's game ladder is replaced only by a scan with keys
+   * of it that is newer than the last such scan, so an older scan imported late (or one without that
+   * endpoint) adds history but no current prices for it. A scan from before the hourly retention (a
+   * day already pruned) adds no hourly rows, which would bring back a pruned day's history.
    */
   saveGameScan(meta: GameScanMeta, s: SnapshotSummary, kinds: Map<string, CommodityFlag>): boolean {
     const { house } = meta;
     const atS = Math.floor(meta.atMs / 1000);
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const prev = this.st("SELECT MAX(at_s) AS m FROM game_scans WHERE house=?").get(house) as Row;
+      const prev = ENDPOINTS.map((ep) => {
+        const r = this.st(`SELECT MAX(at_s) AS m FROM game_scans WHERE house=? AND ${KEYS_COLUMN[ep]}>0`).get(house) as Row;
+        return r.m === null || r.m === undefined ? undefined : Number(r.m);
+      });
       const ins = this.st("INSERT OR IGNORE INTO game_scans (scan_id, house, at_s, character, auctions) VALUES (?,?,?,?,?)").run(
         meta.scanId,
         house,
@@ -417,18 +459,25 @@ export class AuctionStore {
         cached?.set(itemKey, { ...k });
         return k;
       };
+      const writeHourly = atS >= this.hourlyKeptFrom() * DAY_S;
       const hourly = this.st("INSERT OR REPLACE INTO game_hourly (key_id, at_s, low, median, quantity, listings) VALUES (?,?,?,?,?,?)");
       for (const i of s.items) {
         const k = resolve(i.itemKey, i.itemId);
-        hourly.run(k.id, atS, i.low, i.median, i.quantity, i.listings);
+        if (writeHourly) hourly.run(k.id, atS, i.low, i.median, i.quantity, i.listings);
       }
-      const prevS = prev.m === null || prev.m === undefined ? undefined : Number(prev.m);
-      if (prevS === undefined || atS > prevS) {
-        this.st("DELETE FROM game_ladder WHERE house=?").run(house);
-        const lad = this.st("INSERT OR REPLACE INTO game_ladder (house, endpoint, item_key, price, quantity) VALUES (?,?,?,?,?)");
+      for (const itemKey of s.ladders.keys()) if (!keys.has(itemKey)) resolve(itemKey, parseInt(itemKey, 10));
+      const counts = ENDPOINTS.map(() => 0);
+      for (const k of keys.values()) counts[k.ep]++;
+      this.st("UPDATE game_scans SET main_keys=?, commodity_keys=? WHERE scan_id=?").run(counts[EP_CODE.main], counts[EP_CODE.commodities], meta.scanId);
+      const lad = this.st("INSERT OR REPLACE INTO game_ladder (house, endpoint, item_key, price, quantity) VALUES (?,?,?,?,?)");
+      for (const ep of ENDPOINTS) {
+        const code = EP_CODE[ep];
+        const p = prev[code];
+        if (counts[code] === 0 || (p !== undefined && atS <= p)) continue;
+        this.st("DELETE FROM game_ladder WHERE house=? AND endpoint=?").run(house, ep);
         for (const [itemKey, steps] of s.ladders) {
-          const k = keys.get(itemKey) ?? resolve(itemKey, parseInt(itemKey, 10));
-          for (const st of steps) lad.run(house, EP_NAME[k.ep], itemKey, st.price, st.quantity);
+          if (keys.get(itemKey)!.ep !== code) continue;
+          for (const st of steps) lad.run(house, ep, itemKey, st.price, st.quantity);
         }
       }
       this.rerollIfRolled(house, atS);
@@ -442,25 +491,35 @@ export class AuctionStore {
     }
   }
 
-  /** The house's newest in-game scan by scan time (not import order). */
+  /** The house's newest in-game scan by scan time (not import order), whatever it contained. */
   lastGameScan(house: number): GameScanMeta | undefined {
-    const r = this.st(STORE_SQL.lastGameScan).get(house) as Row | undefined;
+    return this.gameScanRow(STORE_SQL.lastGameScan, house);
+  }
+
+  /** The house's newest in-game scan with keys of `endpoint`: its newest game observation of that endpoint. */
+  private lastGameScanOf(house: number, endpoint: Endpoint): GameScanMeta | undefined {
+    return this.gameScanRow(endpoint === "main" ? STORE_SQL.lastGameScanMain : STORE_SQL.lastGameScanCommodities, house);
+  }
+
+  private gameScanRow(sql: string, house: number): GameScanMeta | undefined {
+    const r = this.st(sql).get(house) as Row | undefined;
     if (!r) return undefined;
     return { scanId: String(r.scan_id), house, atMs: Number(r.at_s) * 1000, character: String(r.character), auctions: Number(r.auctions) };
   }
 
   /**
-   * Where the endpoint's current prices come from: the newest game scan when its second is strictly
-   * later than the newest Blizzard snapshot's (or there is none), else that snapshot.
+   * Where the endpoint's current prices come from: the newest game scan with keys of that endpoint,
+   * when its second is strictly later than the newest Blizzard snapshot's (or there is none), else that
+   * snapshot. A scan without keys of an endpoint did not observe it.
    */
   currentSource(house: number, endpoint: Endpoint): PriceSource | undefined {
     return this.currentSources(house)[EP_CODE[endpoint]];
   }
 
-  /** `currentSource` of both endpoints (indexed by EP_CODE), with one game-scan lookup. */
+  /** `currentSource` of both endpoints (indexed by EP_CODE). */
   private currentSources(house: number): (PriceSource | undefined)[] {
-    const g = this.lastGameScan(house);
     return ENDPOINTS.map((ep) => {
+      const g = this.lastGameScanOf(house, ep);
       const b = this.lastModified(house, ep);
       if (g && (b === undefined || g.atMs / 1000 > Math.floor(b / 1000))) return { kind: "game", at: g.atMs, character: g.character };
       return b === undefined ? undefined : { kind: "blizzard", at: b };
