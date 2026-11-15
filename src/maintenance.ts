@@ -182,9 +182,15 @@ export function quitTrayCommand(): ScheduleCommand {
   return ps(`try { [Threading.EventWaitHandle]::OpenExisting(${psq(TRAY_QUIT_EVENT)}).Set() | Out-Null } catch { }`, true);
 }
 
-export function uninstallNote(projectDir: string): string {
+export function uninstallNote(projectDir: string, wowDir?: string): string {
   return [
     "The WoW Forever tray app is removed from startup and will close.",
+    ...(wowDir
+      ? [
+          `The in-game addon was removed from ${addonTarget(wowDir)} (if it was installed).`,
+          `Your saved scans stay at ${savedVariablesGlob(wowDir)}; delete that file if you don't want it.`,
+        ]
+      : []),
     "What's left for you:",
     `- Delete the project folder: ${projectDir}`,
     "- Remove the server from Claude: run claude mcp remove wow-forever (add --scope user if you added it that way),",
@@ -500,10 +506,24 @@ function doUnscheduleTray(root: string, dbPath: string, dry: boolean): number {
 }
 
 /** Called by the tray's Uninstall… item (the tray quits by itself afterwards). */
-function doUninstall(root: string, dbPath: string, deleteData: boolean, dry: boolean): number {
+function doUninstall(root: string, dbPath: string, wowDir: string, deleteData: boolean, dry: boolean): number {
   let code = startup(false, root, dry);
   code |= removeSchedule("win32", dry);
   forgetLegacyTask(dbPath, dry);
+  if (wowDir) {
+    const addon = addonTarget(wowDir);
+    if (existsSync(addon)) {
+      if (dry) console.log(`would remove ${addon}`);
+      else {
+        try {
+          rmSync(addon, { recursive: true, force: true });
+        } catch (e) {
+          console.error(`could not remove ${addon} (${e instanceof Error ? e.message : String(e)}); close the game and delete it by hand`);
+          code = 1;
+        }
+      }
+    }
+  }
   if (deleteData) {
     try {
       code |= doReset(dbPath, join(root, ".cache"), true, dry);
@@ -512,7 +532,7 @@ function doUninstall(root: string, dbPath: string, deleteData: boolean, dry: boo
       code = 1;
     }
   }
-  console.log(uninstallNote(root));
+  console.log(uninstallNote(root, wowDir || undefined));
   return code;
 }
 
@@ -578,7 +598,7 @@ function main(): number {
         return startup(rest[0] === "on", root, dry);
       case "uninstall":
         if (platform !== "win32") return (console.error("uninstall is for the Windows tray app; use npm run unschedule on macOS and Linux."), 1);
-        return doUninstall(root, config().dbPath, rest.includes("--delete-data"), dry);
+        return doUninstall(root, config().dbPath, config().wowDir, rest.includes("--delete-data"), dry);
       case "settings":
         // Only the tray settings, never credentials.
         console.log(JSON.stringify({ ...traySettings(readText(join(root, ".env"))), WOW_DIR: config().wowDir })); // WOW_DIR is a path, not a credential

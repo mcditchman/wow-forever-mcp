@@ -107,6 +107,12 @@ test("uninstallNote names what is left to the user", () => {
   for (const s of [W`C:\wow`, "claude mcp remove wow-forever", "claude_desktop_config.json"]) assert.ok(n.includes(s), s);
 });
 
+test("uninstallNote says the addon was removed and the saved scans stay", () => {
+  const n = uninstallNote(W`C:\wow`, W`C:\Games\WoW`);
+  for (const s of ["WoWForeverMCP", "SavedVariables"]) assert.ok(n.includes(s), s);
+  assert.ok(!uninstallNote(W`C:\wow`).includes("SavedVariables"), "no wowDir, no addon lines");
+});
+
 test("scheduleCommands has no win32 branch any more", () => assert.throws(() => scheduleCommands("win32", "n", "c", "p", "h", 15), /tray/));
 
 test("scheduleCommands darwin unloads any old job (ignoring failure), then writes a plist and loads it", () => {

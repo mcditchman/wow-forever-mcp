@@ -102,6 +102,20 @@ Real usage is lower when houses don't change every hour. `get_auction_houses` sh
 
 The collector uses conditional requests, so checking a house that hasn't changed is free. When a house has changed, its snapshot is large. With `auto`, all three houses together are about 33 MB per changed hour, up to about 0.8 GB per day if every hour changes. `AH_HOUSES=all` downloads every non-empty house, about 2.5 times as much. To cut it down, list specific house ids in `AH_HOUSES`.
 
+## Live prices from in game
+
+Blizzard publishes auction data about hourly. The `WoWForeverMCP` addon scans the auction house in game, so Claude can use what you see right now.
+
+1. Run `npm run install-addon`. It copies the addon into `<WOW_DIR>/_forever_/Interface/AddOns/WoWForeverMCP`. `WOW_DIR` is your World of Warcraft folder (the one holding `_forever_`). Set it in `.env` if it isn't `C:\Program Files (x86)\World of Warcraft` (Windows) or `/Applications/World of Warcraft` (macOS). Restart the game afterwards.
+2. In game, open the auction house. A full scan starts by itself, at most once every 15 minutes (the game's limit). Or type `/wf scan`.
+3. Type `/wf send` to write the scan to disk. It reloads the UI, which **closes the auction house window**.
+
+Other commands: `/wf` prints status, and `/wf options` opens Options → AddOns → "WoW Forever MCP". There you can turn auto-scan on or off, record other addons' scans, set chat messages (All, Results only, None) and choose how many scans to keep until sent (1 to 5).
+
+**How scans reach Claude.** On Windows the tray watches the save file and imports within seconds, logging "Imported in-game scan". Every auction tool also imports new scans when you call it, so this works without the tray, and on macOS and Linux. Tool output says where prices came from: "in-game scan by <character>, n min ago" or "Blizzard snapshot, n min ago". `get_auction_houses` shows `last_game_scan` for each house, plus a `game_scans` block with `wow_dir`, `save_files` and `recent_skips`.
+
+Only finished scans from rulesets with a confirmed house set are imported. Today that is Normal (see [Which houses get collected](#which-houses-get-collected)). Scans from other rulesets are skipped and listed in `recent_skips`.
+
 ## Settings
 
 Set these in `.env` (see `.env.example`). Restart Claude after editing, because chat can't change them.
@@ -158,6 +172,7 @@ On any OS you can instead leave `npm run collect -- --watch` running in a termin
    - On macOS and Linux, run `npm run unschedule` (if you scheduled it) **before** deleting the folder. A job whose folder is gone can't run, so it can't switch itself off either.
    - Already deleted the folder? Remove what's left by hand. On Windows, delete `WoW Forever prices` from `shell:startup` (paste that into the Run box, Win+R), and if an earlier version made a scheduled task, run `schtasks /Delete /TN wow-forever-collect /F`. On macOS, run `launchctl unload ~/Library/LaunchAgents/com.wow-forever-mcp.collect.plist` and delete that file. On Linux, remove the `# wow-forever-collect` line with `crontab -e`.
    - Unregister the server: `claude mcp remove wow-forever` (add `--scope user` if you added it that way), or delete the `wow-forever` entry from `claude_desktop_config.json` and restart Claude.
+   - Uninstall… also deletes the addon folder `WoWForeverMCP` from `<WOW_DIR>/_forever_/Interface/AddOns`. Your saved scans stay in `<WOW_DIR>/_forever_/WTF/Account/*/SavedVariables/WoWForeverMCP.lua`; delete that file if you want it gone. On macOS and Linux, delete the addon folder yourself.
    - Delete the project folder, plus the `AH_DB_PATH` file if you moved it.
    - Optionally delete the Blizzard API client at develop.battle.net.
 
