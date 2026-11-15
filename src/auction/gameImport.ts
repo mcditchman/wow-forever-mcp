@@ -13,6 +13,10 @@ const SAVE_FILE = "WoWForeverMCP.lua";
 /** Meta key: the last few skipped scans, a JSON array of `{scanId, reason, atMs}`. */
 export const LAST_SKIPS = "game_last_skips";
 const KEEP_SKIPS = 5;
+/** The save format this server reads (`WOWFOREVERMCP_DB.version`, DB_VERSION in the addon's Core.lua). */
+const SAVE_FORMAT = 1;
+/** Read errors that pass (antivirus, backup or WoW itself holding the file): retried on the next call. */
+const TRANSIENT_READ_ERRORS = new Set(["EBUSY", "EPERM", "EACCES"]);
 
 export interface GameImportResult {
   imported: { house: HouseInfo; scanId: string; atMs: number; auctions: number; character: string }[];
@@ -31,6 +35,8 @@ export interface GameImportOptions {
   nowMs?: number;
   /** The save files to read, from `changedSaveFiles` (default: stat every save file under `wowDir` now). */
   files?: SaveFileStat[];
+  /** Test hook: reads a save file (default: readFileSync as UTF-8). */
+  readFile?: (path: string) => string;
 }
 
 export interface SaveFileStat {
@@ -81,6 +87,12 @@ export function changedSaveFiles(store: Pick<AuctionStore, "getMeta">, wowDir: s
 }
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const errorCode = (e: unknown) => (e && typeof e === "object" && "code" in e ? String(e.code) : undefined);
+/** SQLite is busy (another process is writing): the whole import should be retried, so it is thrown. */
+function isDbBusy(e: unknown): boolean {
+  const errcode = e && typeof e === "object" && "errcode" in e ? Number(e.errcode) : NaN;
+  return (errcode & 0xff) === 5 || /database is locked/i.test(errorText(e));
+}
 
 export function importGameScans(o: GameImportOptions): GameImportResult {
   const { store } = o;
@@ -106,6 +118,8 @@ export function importGameScans(o: GameImportOptions): GameImportResult {
       if (typeof scan.character !== "string" || !scan.character) throw new TypeError("character is missing");
       if (!Number.isFinite(scan.auctions)) throw new TypeError("auctions is not a number");
       const items = decodeScanData(scan.data);
+      // Saved as current, an empty scan would make every item look "not listed now".
+      if (items.length === 0) return skip(scanId, "scan has no listings; not imported");
       mapped = mapScanToHouse(scan, items, o.houses, o.region, (h) => store.blizzardLadders(h));
       if ("skip" in mapped) return skip(scanId, mapped.skip);
       built = gameSummary(items);
@@ -113,7 +127,13 @@ export function importGameScans(o: GameImportOptions): GameImportResult {
       return skip(scanId, `scan data unreadable (${errorText(e)}); not imported`);
     }
     const meta = { scanId, house: mapped.house.id, atMs: scan.endedAt * 1000, character: scan.character, auctions: scan.auctions };
-    if (!store.saveGameScan(meta, built.summary, built.kinds)) return; // imported meanwhile by another process
+    try {
+      if (!store.saveGameScan(meta, built.summary, built.kinds)) return; // imported meanwhile by another process
+    } catch (e) {
+      if (isDbBusy(e)) throw e; // retried on the next call; the file's signature isn't recorded
+      // Anything else (say a NOT NULL from malformed numbers) fails the same way every time.
+      return skip(scanId, `scan could not be saved (${errorText(e)}); not imported`);
+    }
     result.imported.push({ house: mapped.house, scanId, atMs: meta.atMs, auctions: meta.auctions, character: meta.character });
   };
 
@@ -121,15 +141,34 @@ export function importGameScans(o: GameImportOptions): GameImportResult {
     const key = fileKey(f);
     const sig = fileSig(f);
     if (store.getMeta(key) === sig) continue;
-    let scans: GameScanRecord[];
+    let parsed: ReturnType<typeof parseSavedVariables>;
     try {
-      scans = parseSavedVariables(readFileSync(f.path, "utf8")).scans;
+      parsed = parseSavedVariables((o.readFile ?? ((p: string) => readFileSync(p, "utf8")))(f.path));
     } catch (e) {
       if (e instanceof IncompleteFileError) continue; // WoW is still writing it: retry next call, quietly
+      if (TRANSIENT_READ_ERRORS.has(errorCode(e) ?? "")) {
+        // Held open for a moment (say by an antivirus scan): retry next call, logging once per file version.
+        const busyKey = `game_file_busy:${f.path}`;
+        if (store.getMeta(busyKey) !== sig) {
+          store.setMeta(busyKey, sig);
+          o.log(`in-game scans: could not read ${f.path}: ${errorText(e)}; will retry`);
+        }
+        continue;
+      }
       o.log(`in-game scans: could not read ${f.path}: ${errorText(e)}`);
       store.setMeta(key, sig);
       continue;
     }
+    if (parsed.version !== SAVE_FORMAT) {
+      o.log(
+        parsed.version > SAVE_FORMAT
+          ? `in-game scans: ${f.path} was written by a newer addon (format ${parsed.version}); update this server`
+          : `in-game scans: ${f.path} has an unknown save format (${parsed.version}); not imported`,
+      );
+      store.setMeta(key, sig);
+      continue;
+    }
+    const scans = parsed.scans;
     for (const scan of scans) {
       if (typeof scan.id !== "string" || !scan.id) continue;
       importScan(scan);

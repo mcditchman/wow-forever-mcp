@@ -28,14 +28,14 @@ const luaString = (s: string) => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"
 const luaValue = (v: unknown) => (typeof v === "string" ? luaString(v) : String(v));
 
 /** A SavedVariables file laid out the way WoW writes it (see gameFormat.test.ts). */
-function savedVariables(scans: GameScanRecord[]): string {
+function savedVariables(scans: GameScanRecord[], version = 1): string {
   const body = scans
     .map((s, i) => {
       const fields = Object.entries(s).map(([k, v]) => `\t\t\t["${k}"] = ${luaValue(v)},`).join("\n");
       return `\t\t{\n${fields}\n\t\t}, -- [${i + 1}]`;
     })
     .join("\n");
-  return `WOWFOREVERMCP_DB = {\n\t["version"] = 1,\n\t["scans"] = {\n${body}\n\t},\n}\n`;
+  return `WOWFOREVERMCP_DB = {\n\t["version"] = ${version},\n\t["scans"] = {\n${body}\n\t},\n}\n`;
 }
 
 interface Ctx {
@@ -43,7 +43,7 @@ interface Ctx {
   store: AuctionStore;
   logs: string[];
   write: (account: string, text: string, name?: string) => string;
-  run: () => ReturnType<typeof importGameScans>;
+  run: (over?: Partial<Parameters<typeof importGameScans>[0]>) => ReturnType<typeof importGameScans>;
 }
 
 function withWow(fn: (c: Ctx) => void): void {
@@ -58,8 +58,8 @@ function withWow(fn: (c: Ctx) => void): void {
     writeFileSync(p, text);
     return p;
   };
-  const run = () =>
-    importGameScans({ store, houses: HOUSES, wowDir, region: "us", hourlyDays: 30, dailyDays: 365, log: (m) => logs.push(m), nowMs: NOW });
+  const run = (over: Partial<Parameters<typeof importGameScans>[0]> = {}) =>
+    importGameScans({ store, houses: HOUSES, wowDir, region: "us", hourlyDays: 30, dailyDays: 365, log: (m) => logs.push(m), nowMs: NOW, ...over });
   try {
     fn({ wowDir, store, logs, write, run });
   } finally {
@@ -257,5 +257,77 @@ test("missing WoW dir returns nothing quietly", () => {
     assert.deepEqual(findSaveFiles(wowDir), []);
     assert.deepEqual(run(), { imported: [], skipped: [] });
     assert.deepEqual(logs, []);
+  });
+});
+
+test("a finished scan with no listings is skipped", () => {
+  withWow(({ store, write, run }) => {
+    write("A", savedVariables([scan({ id: "empty", data: "" }), scan({ id: "after" })]));
+    const r = run();
+    assert.deepEqual(r.skipped, [{ scanId: "empty", reason: "scan has no listings; not imported" }]);
+    assert.deepEqual(r.imported.map((i) => i.scanId), ["after"]);
+    assert.equal(store.hasGameScan("empty"), false);
+  });
+});
+
+test("a save file locked for a moment is retried, and logged once per file version", () => {
+  for (const code of ["EBUSY", "EPERM", "EACCES"]) {
+    withWow(({ store, logs, write, run }) => {
+      const path = write("A", savedVariables([scan({ id: "s1" })]));
+      const locked = () => {
+        throw Object.assign(new Error(`${code}: resource busy or locked, open 'x'`), { code });
+      };
+      assert.deepEqual(run({ readFile: locked }), { imported: [], skipped: [] }, code);
+      assert.deepEqual(run({ readFile: locked }), { imported: [], skipped: [] }, code);
+      assert.equal(logs.length, 1, code);
+      assert.match(logs[0], new RegExp(`could not read .*${code}`));
+      assert.equal(store.getMeta(`game_file:${path}`), undefined, code);
+      assert.deepEqual(run().imported.map((i) => i.scanId), ["s1"], code);
+      assert.equal(logs.length, 1, code);
+    });
+  }
+});
+
+test("a scan that can't be saved is skipped and the file's later scans still import", () => {
+  withWow(({ store, logs, write, run }) => {
+    const path = write("A", savedVariables([scan({ id: "nan", data: "2840|c|50:20:2;3000|c|x:1:1" }), scan({ id: "after" })]));
+    const r = run();
+    assert.deepEqual(r.imported.map((i) => i.scanId), ["after"]);
+    assert.deepEqual(r.skipped.map((s) => s.scanId), ["nan"]);
+    assert.match(r.skipped[0].reason, /^scan could not be saved \(.*NOT NULL.*\); not imported$/);
+    assert.equal(store.hasGameScan("nan"), false);
+    assert.notEqual(store.getMeta(`game_file:${path}`), undefined);
+    assert.equal(logs.length, 1);
+    assert.deepEqual(run(), { imported: [], skipped: [] });
+  });
+});
+
+test("a locked database while saving a scan is thrown, not recorded as a skip", () => {
+  withWow(({ store, write, run }) => {
+    const path = write("A", savedVariables([scan({ id: "s1" })]));
+    const save = store.saveGameScan;
+    store.saveGameScan = () => {
+      throw Object.assign(new Error("database is locked"), { code: "ERR_SQLITE_ERROR", errcode: 5 });
+    };
+    try {
+      assert.throws(() => run(), /database is locked/);
+    } finally {
+      store.saveGameScan = save;
+    }
+    assert.equal(store.getMeta("game_skip:s1"), undefined);
+    assert.equal(store.getMeta(`game_file:${path}`), undefined);
+    assert.deepEqual(run().imported.map((i) => i.scanId), ["s1"]);
+  });
+});
+
+test("a save file from a newer addon format is skipped, logged once", () => {
+  withWow(({ wowDir, store, logs, write, run }) => {
+    const path = write("A", savedVariables([scan({ id: "s1" })], 2));
+    assert.deepEqual(run(), { imported: [], skipped: [] });
+    assert.deepEqual(logs, [`in-game scans: ${path} was written by a newer addon (format 2); update this server`]);
+    assert.deepEqual(run(), { imported: [], skipped: [] });
+    assert.equal(logs.length, 1);
+    assert.equal(store.hasGameScan("s1"), false);
+    assert.deepEqual(changedSaveFiles(store, wowDir).changed, []);
   });
 });
