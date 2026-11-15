@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadAuctionConfig } from "./auction/config.js";
 import { IDLE_DAYS, markScheduled, markUnscheduled } from "./auction/schedule.js";
 import { AuctionStore } from "./auction/store.js";
+import { setEnvValue, TRAY_SETTINGS, traySettings, type TraySetting } from "./envfile.js";
 
 export type Platform = "win32" | "darwin" | "linux";
 export interface ScheduleCommand {
@@ -322,6 +323,25 @@ function doReset(dbPath: string, cacheDir: string, all: boolean, dry: boolean): 
   return 0;
 }
 
+const readText = (p: string) => (existsSync(p) ? readFileSync(p, "utf8") : undefined);
+
+/** `set KEY VALUE`: changes one tray setting in .env after validating it like the server would. */
+function doSet(root: string, key: string | undefined, value: string | undefined, dry: boolean): number {
+  if (!key || value === undefined || !(TRAY_SETTINGS as readonly string[]).includes(key)) {
+    console.error(`usage: maintenance set <${TRAY_SETTINGS.join("|")}> <value>`);
+    return 1;
+  }
+  loadAuctionConfig({ [key]: value }, root); // throws with the same message the server would give
+  const envPath = join(root, ".env");
+  const next = setEnvValue(readText(envPath) ?? "", key as TraySetting, value);
+  if (dry) console.log(`[dry-run] would set ${key}=${value} in ${envPath}`);
+  else {
+    writeFileSync(envPath, next, "utf8");
+    console.log(`set ${key}=${value} in ${envPath}`);
+  }
+  return 0;
+}
+
 function main(): number {
   const [cmd, ...rest] = process.argv.slice(2);
   const dry = rest.includes("--dry-run");
@@ -338,10 +358,16 @@ function main(): number {
         return doSchedule(platform, root, config().pollMinutes, config().dbPath, dry);
       case "unschedule":
         return doUnschedule(platform, config().dbPath, dry);
+      case "settings":
+        // Only the tray settings, never credentials.
+        console.log(JSON.stringify(traySettings(readText(join(root, ".env")))));
+        return 0;
+      case "set":
+        return doSet(root, rest[0], rest[1], dry);
       case "reset-data":
         return doReset(config().dbPath, join(root, ".cache"), rest.includes("--all"), dry);
       default:
-        console.error("usage: maintenance <schedule|unschedule|reset-data [--all]> [--dry-run]");
+        console.error("usage: maintenance <schedule|unschedule|reset-data [--all]|settings|set <KEY> <VALUE>> [--dry-run]");
         return 1;
     }
   } catch (e) {
