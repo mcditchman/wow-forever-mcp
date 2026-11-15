@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { scheduleStatus } from "./schedule.js";
-import { backgroundJobStatus, nextPricesExpected, noteTrayRunEnd, noteTrayRunStart, gameImportLines, gameImportSummary, rotateLog, startWindowsCollection, trayActive, trayFresh, traySummary, withTrayStandDown } from "./tray.js";
+import { backgroundJobStatus, nextPricesExpected, noteTrayRunEnd, noteTrayRunStart, gameImportSummary, rotateLog, startWindowsCollection, trayActive, trayFresh, traySummary, withTrayStandDown } from "./tray.js";
 
 const MIN = 60_000;
 const T0 = Date.UTC(2026, 10, 1, 12);
@@ -135,15 +135,13 @@ test("startWindowsCollection falls back to the server's collector if the tray ca
   }
 });
 
-test("gameImportLines: one line per imported scan, faction capitalised, age in minutes", () => {
+test("gameImportSummary: faction capitalised, age in minutes", () => {
   const r = {
     imported: [{ house: { id: 114, name: "blackwater", faction: "horde" as const, set: 1, ruleset: null }, scanId: "s1", atMs: T0 - 2 * MIN, auctions: 190944, character: "Bob" }],
     skipped: [{ scanId: "s2", reason: "incomplete" }],
   };
-  assert.deepEqual(gameImportLines(r, T0), ["Imported in-game scan · Horde (114) · 190,944 auctions · 2 min old"]);
-  assert.deepEqual(gameImportLines({ imported: [], skipped: [] }, T0), []);
   const s = gameImportSummary(r, T0);
   assert.deepEqual(s.imported, [{ faction: "Horde", house: 114, auctions: 190944, ageMin: 2 }]);
   assert.deepEqual(s.skipped, [{ reason: "incomplete" }]);
-  assert.deepEqual(s.lines, gameImportLines(r, T0));
+  assert.ok(!("lines" in s));
 });

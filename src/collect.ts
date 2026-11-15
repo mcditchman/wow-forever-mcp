@@ -9,7 +9,7 @@ import { collectOnce, startCollector, type CollectResult } from "./auction/colle
 import { resolveHouses } from "./auction/houses.js";
 import { AuctionStore } from "./auction/store.js";
 import { IDLE_DAYS, idleDecision, markUnscheduled, noteScheduledRun } from "./auction/schedule.js";
-import { importGameScans } from "./auction/gameImport.js";
+import { findSaveFiles, importGameScans } from "./auction/gameImport.js";
 import { gameImportSummary, noteTrayRunEnd, noteTrayRunStart, rotateLog, traySummary, type TraySummary } from "./auction/tray.js";
 import { currentPlatform, removeSchedule, SCHEDULED_FLAG } from "./maintenance.js";
 
@@ -68,12 +68,12 @@ const newestOf = (ids: number[]): number | undefined => {
 };
 
 if (IMPORT_GAME) {
-  // Started by the tray when WoW saves the addon's file: one import, one JSON line, no Blizzard fetch.
+  // Started by the tray when WoW saves the addon's file: one import, one JSON line, no auction collect (house lookup may use the API).
   let code = 0;
-  let out: ReturnType<typeof gameImportSummary> = { imported: [], skipped: [], lines: [] };
+  let out: ReturnType<typeof gameImportSummary> = { imported: [], skipped: [] };
   try {
     // No WoW folder or no save files is not an error: the tray reports a missing folder once itself.
-    if (cfg.wowDir) {
+    if (cfg.wowDir && findSaveFiles(cfg.wowDir).length > 0) {
       const houses = await resolveHouses(api, store, cfg, defaultCharacter);
       const r = importGameScans({
         store,

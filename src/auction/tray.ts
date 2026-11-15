@@ -167,18 +167,10 @@ export function rotateLog(path: string, maxBytes = 1_000_000): void {
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const ageMin = (atMs: number, nowMs: number) => Math.max(0, Math.round((nowMs - atMs) / 60_000));
 
-/** The tray log lines for an in-game import, one per imported scan. */
-export function gameImportLines(r: GameImportResult, nowMs: number): string[] {
-  return r.imported.map(
-    (i) => `Imported in-game scan · ${cap(i.house.faction)} (${i.house.id}) · ${i.auctions.toLocaleString("en-US")} auctions · ${ageMin(i.atMs, nowMs)} min old`,
-  );
-}
-
-/** What `collect.js --import-game` prints to stdout; `lines` is what the tray logs. */
+/** What `collect.js --import-game` prints to stdout; the tray builds its log lines from it. */
 export function gameImportSummary(r: GameImportResult, nowMs: number) {
   return {
     imported: r.imported.map((i) => ({ faction: cap(i.house.faction), house: i.house.id, auctions: i.auctions, ageMin: ageMin(i.atMs, nowMs) })),
     skipped: r.skipped.map((k) => ({ reason: k.reason })),
-    lines: gameImportLines(r, nowMs),
   };
 }

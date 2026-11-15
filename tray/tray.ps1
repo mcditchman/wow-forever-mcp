@@ -226,8 +226,9 @@ function Refresh-Settings {
   try {
     $j = $r.Out.Trim() | ConvertFrom-Json
     $script:settings = @{ AH_POLL_MINUTES = [string]$j.AH_POLL_MINUTES; AH_HOUSES = [string]$j.AH_HOUSES }
-    if ($j.WOW_DIR) { $newDir = [string]$j.WOW_DIR; if ($newDir -ne $script:wowDir) { $script:wowDir = $newDir; $script:gameNoticeLogged = $false; Start-GameWatcher } }
+    if ($j.WOW_DIR -and [string]$j.WOW_DIR -ne $script:wowDir) { $script:wowDir = [string]$j.WOW_DIR; $script:gameNoticeLogged = $false; Stop-GameWatcher }
   } catch { Write-TrayLog "could not parse settings: $($_.Exception.Message)"; return }
+  if (-not $script:gameWatcher) { Start-GameWatcher } # also retries when the WoW folder appears later
   $m = 15
   if (-not [int]::TryParse($script:settings.AH_POLL_MINUTES, [ref]$m) -or $m -lt 1 -or $m -gt 1440) { $m = 15 }
   if ($m -ne $script:minutes) {
@@ -292,7 +293,12 @@ function Finish-Collect {
   if ($line) { try { $s = $line | ConvertFrom-Json } catch { $s = $null } }
   if ($script:procKind -eq 'game') {
     if ($code -ne 0 -or -not $s -or $null -eq $s.imported) { Write-TrayLog "in-game import failed: the importer exited with code $code" }
-    else { foreach ($l in @($s.lines)) { if ($l) { Write-TrayLog $l } } }
+    else {
+      foreach ($i in @($s.imported)) {
+        $n = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:N0}', [int64]$i.auctions)
+        Write-TrayLog ("Imported in-game scan $Dot {0} ({1}) $Dot {2} auctions $Dot {3} min old" -f $i.faction, $i.house, $n, $i.ageMin)
+      }
+    }
     return
   }
   if ($s -and $s.finishedAt) {
@@ -323,7 +329,7 @@ $pollTimer.add_Tick({
     if ($quitEvent.WaitOne(0)) { Quit-Tray; return }
     if ($script:proc -and $script:proc.HasExited) { Finish-Collect }
     # The watcher thread only sets the flag; everything else happens here on the UI thread.
-    if ([WoWForeverGameFlag]::Take()) { $script:gamePendingAt = Get-Date }
+    if (Receive-GameEvents) { $script:gamePendingAt = Get-Date }
     # A collect may be running; $script:gamePendingAt stays set and the import starts once it has finished.
     if ($script:gamePendingAt -and -not $script:proc -and ((Get-Date) - $script:gamePendingAt).TotalSeconds -ge 2) {
       $script:gamePendingAt = $null
@@ -333,29 +339,27 @@ $pollTimer.add_Tick({
 
 # ---- in-game scans ----
 
-# The watcher calls its handlers on a thread pool thread, where a PowerShell scriptblock has no runspace.
-# These compiled handlers only set an interlocked flag; nothing on the UI is touched from that thread.
-Add-Type -TypeDefinition @'
-using System.IO;
-using System.Threading;
-public static class WoWForeverGameFlag {
-  private static int flag;
-  public static void Attach(FileSystemWatcher w) {
-    w.Changed += new FileSystemEventHandler(OnEvent);
-    w.Created += new FileSystemEventHandler(OnEvent);
-    w.Renamed += new RenamedEventHandler(OnEvent);
-  }
-  private static void OnEvent(object sender, FileSystemEventArgs e) { Interlocked.Exchange(ref flag, 1); }
-  public static bool Take() { return Interlocked.Exchange(ref flag, 0) == 1; }
-}
-'@
 
 # WoW rewrites the addon's SavedVariables file on /reload, logout and exit; importing then is how a scan reaches the database.
+function Stop-GameWatcher {
+  Get-EventSubscriber -ErrorAction SilentlyContinue | Where-Object { $_.SourceIdentifier -like 'WoWForeverSave*' } | Unregister-Event -ErrorAction SilentlyContinue
+  Get-Event -ErrorAction SilentlyContinue | Where-Object { $_.SourceIdentifier -like 'WoWForeverSave*' } | Remove-Event -ErrorAction SilentlyContinue
+  if ($script:gameWatcher) { try { $script:gameWatcher.EnableRaisingEvents = $false; $script:gameWatcher.Dispose() } catch { }; $script:gameWatcher = $null }
+}
+
+# Queued watcher events (no -Action: the event queue is thread-safe and nothing runs on the watcher's thread).
+function Receive-GameEvents {
+  $ev = @(Get-Event -ErrorAction SilentlyContinue | Where-Object { $_.SourceIdentifier -like 'WoWForeverSave*' })
+  if ($ev.Count -eq 0) { return $false }
+  $ev | Remove-Event -ErrorAction SilentlyContinue
+  $true
+}
+
 function Start-GameWatcher {
-  if ($script:gameWatcher) { $script:gameWatcher.EnableRaisingEvents = $false; $script:gameWatcher.Dispose(); $script:gameWatcher = $null }
+  Stop-GameWatcher
   $dir = Join-Path $script:wowDir '_forever_\WTF\Account'
   if (-not (Test-Path -LiteralPath $dir)) {
-    if (-not $script:gameNoticeLogged) { $script:gameNoticeLogged = $true; Write-TrayLog "in-game scans: no WoW folder at $($script:wowDir); set WOW_DIR" }
+    if (-not $script:gameNoticeLogged) { $script:gameNoticeLogged = $true; Write-TrayLog "in-game scans: no WoW saved-variables folder at $dir; set WOW_DIR" }
     return
   }
   try {
@@ -363,13 +367,16 @@ function Start-GameWatcher {
     $w.Path = $dir
     $w.Filter = 'WoWForeverMCP.lua'
     $w.IncludeSubdirectories = $true
+    $w.InternalBufferSize = 65536
     $w.NotifyFilter = [System.IO.NotifyFilters]'LastWrite, FileName, Size'
-    [WoWForeverGameFlag]::Attach($w) # Changed/Created/Renamed set a flag; $pollTimer turns it into $script:gamePendingAt
+    foreach ($n in 'Changed', 'Created', 'Renamed', 'Error') {
+      [void](Register-ObjectEvent -InputObject $w -EventName $n -SourceIdentifier "WoWForeverSave$n") # Error = buffer overflow: maybe changed
+    }
     $w.EnableRaisingEvents = $true
     $script:gameWatcher = $w
-    # A scan saved while the tray was not running is picked up now.
+    # A scan saved while the tray was not running (or before the watcher existed) is picked up now.
     $script:gamePendingAt = Get-Date
-  } catch { Write-TrayLog "in-game scans: could not watch ${dir}: $($_.Exception.Message)" }
+  } catch { Stop-GameWatcher; Write-TrayLog "in-game scans: could not watch ${dir}: $($_.Exception.Message)" }
 }
 
 function Stop-Collect([int]$waitMs) {
@@ -408,7 +415,7 @@ function Quit-Tray {
   $collectTimer.Stop()
   $pollTimer.Stop()
   $spinTimer.Stop()
-  if ($script:gameWatcher) { try { $script:gameWatcher.EnableRaisingEvents = $false; $script:gameWatcher.Dispose() } catch { } }
+  Stop-GameWatcher
   if ($script:proc -and -not $script:proc.HasExited) { try { $script:proc.Kill() } catch { } }
   $icon.Visible = $false
   $icon.Dispose()
@@ -419,7 +426,6 @@ function Quit-Tray {
 # ---- start ----
 
 Refresh-Settings
-if (-not $script:gameWatcher) { Start-GameWatcher }
 $collectTimer.Interval = $script:minutes * 60000
 Set-Status "Starting$Ellipsis"
 $icon.Visible = $true
