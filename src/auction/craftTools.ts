@@ -5,7 +5,7 @@ import { AH_CUT } from "./config.js";
 import type { ProfessionState, Recipe } from "./recipes.js";
 import { planRoute } from "./route.js";
 import type { LadderStep } from "./summarize.js";
-import { characterArg, pickHouse, pricesFrom, type AuctionDeps, type HouseArgs, type Who } from "./tools.js";
+import { characterArg, nextBlizzardPrices, pickHouse, pricesFrom, type AuctionDeps, type HouseArgs, type Who } from "./tools.js";
 
 const DAY = 86_400_000;
 const GUARD_MS = 45_000;
@@ -144,6 +144,7 @@ export async function planProfessionLeveling(deps: AuctionDeps, args: LevelingAr
     target,
     as_of: iso(last),
     prices_from: pricesFrom(store, house.id, Date.now()),
+    next_blizzard_prices: nextBlizzardPrices(store, house.id, Date.now()),
     steps: route.steps.map((s) => ({
       range: `${s.from}→${s.to}`,
       recipe: s.name,
@@ -272,6 +273,7 @@ export async function findCraftingProfit(deps: AuctionDeps, args: ProfitArgs): P
     profession: st.name,
     as_of: iso(last),
     prices_from: pricesFrom(store, house.id, Date.now()),
+    next_blizzard_prices: nextBlizzardPrices(store, house.id, Date.now()),
     recipes: [...priced, ...unknown].slice(0, limit).map((x) => x.row),
     note: "profit = product low x (1 - 5% AH cut) x crafted quantity - cheapest current reagent lows (base item key). Blizzard provides no sales data; resale speed is unknown.",
   };

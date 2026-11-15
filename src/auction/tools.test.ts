@@ -274,9 +274,11 @@ test("get_item_prices names an in-game scan as the source", async () => {
 
 test("get_item_prices says a Blizzard snapshot is the source, in whole minutes", async () => {
   const { deps, store } = setup();
-  snap(store, Date.now() - 41 * MIN - 30_000, [["2840", 900, 900]]);
+  const at = Date.now() - 41 * MIN - 30_000;
+  snap(store, at, [["2840", 900, 900]]);
   const r: any = await getItemPrices(deps, { items: [2840], house: 113 });
   assert.equal(r.prices_from, "Blizzard snapshot, 41 min ago");
+  assert.equal(r.next_blizzard_prices, new Date(at + HOUR).toISOString());
 });
 
 test("pricesFrom names the newer source, or both when the endpoints' sources differ", () => {
@@ -333,6 +335,7 @@ test("find_auction_deals finds a deal from the game scan", async () => {
   assert.equal(r.deals.length, 1);
   assert.equal(r.deals[0].price, fmt.money(40));
   assert.match(r.prices_from, /^in-game scan by /);
+  assert.equal(r.next_blizzard_prices, null, "the newest Blizzard snapshot is an hour old: due any minute");
   assert.equal(r.as_of, new Date(at).toISOString());
 });
 
@@ -346,6 +349,7 @@ test("find_auction_deals names both sources when main is from a game scan and co
     ladders: new Map([["2840", [{ price: 50, quantity: 5 }]]]),
   });
   const r: any = await findAuctionDeals(deps, { house: 113 });
+  assert.equal(r.next_blizzard_prices, new Date(now - 2 * MIN + HOUR).toISOString());
   assert.equal(
     r.prices_from,
     "in-game scan by Zug, 10 min ago (gear and other items); Blizzard snapshot, 2 min ago (materials and other stackables)",

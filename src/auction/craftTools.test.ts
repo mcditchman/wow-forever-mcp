@@ -113,6 +113,7 @@ test("plan_profession_leveling prices the route from the ladder", async () => {
   assert.equal(r.resale_fyi[0].total, "0g 20s 0c");
   assert.equal(r.top_choices_now[0].cost_per_point, "0g 1s 0c");
   assert.equal(r.prices_from, "Blizzard snapshot, 1 min ago");
+  assert.equal(r.next_blizzard_prices, new Date(store.lastSnapshot(113)! + 3_600_000).toISOString());
 });
 
 test("plan_profession_leveling prices reagents from a newer in-game scan's ladder", async () => {
@@ -150,6 +151,7 @@ test("find_crafting_profit: 1000 product, 500 reagents, 5% cut gives 450", async
   assert.equal(r.recipes[0].profit, "0g 4s 50c");
   assert.equal(r.recipes[0].profit_copper, 450);
   assert.equal(r.prices_from, "Blizzard snapshot, 1 min ago");
+  assert.equal(r.next_blizzard_prices, new Date(store.lastSnapshot(113)! + 3_600_000).toISOString());
 });
 
 test("find_crafting_profit lists an unpriced reagent as profit null, last", async () => {

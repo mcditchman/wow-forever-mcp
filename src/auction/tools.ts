@@ -12,7 +12,7 @@ import type { RecipeBook } from "./recipes.js";
 import { LAST_SKIPS, changedSaveFiles, findSaveFiles, importGameScans } from "./gameImport.js";
 import type { AuctionStore, PriceSource } from "./store.js";
 import { noteToolUse } from "./schedule.js";
-import { backgroundJobStatus } from "./tray.js";
+import { backgroundJobStatus, nextPricesExpected } from "./tray.js";
 
 export interface AuctionDeps {
   api: BlizzardClient;
@@ -114,6 +114,15 @@ export function pricesFrom(store: AuctionStore, houseId: number, nowMs: number):
   }
   const newer = main && commodities ? (commodities.at > main.at ? commodities : main) : (main ?? commodities);
   return newer ? label(newer) : "no data yet";
+}
+
+/**
+ * When Blizzard's next snapshot for the house is due (about an hour after its newest one), as an ISO
+ * time; null when there is none yet or it is overdue (due any minute).
+ */
+export function nextBlizzardPrices(store: AuctionStore, houseId: number, nowMs: number): string | null {
+  const next = nextPricesExpected(store.lastSnapshot(houseId), nowMs);
+  return next === undefined ? null : new Date(next).toISOString();
 }
 
 /** The recently skipped in-game scans (meta written by importGameScans), read defensively. */
@@ -265,7 +274,7 @@ export async function getItemPrices(deps: AuctionDeps, args: ItemPricesArgs): Pr
       results.push({ name, id: r.id, variants: rows, all_variants: { low: listed.length ? fmt.money(Math.min(...listed)) : null } });
     }
   }
-  return { house: houseOut, prices_from: source, items: results };
+  return { house: houseOut, prices_from: source, next_blizzard_prices: nextBlizzardPrices(store, house.id, now), items: results };
 }
 
 export interface PriceHistoryArgs extends HouseArgs {
@@ -359,6 +368,7 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
     house: houseOut,
     as_of: iso(last),
     prices_from: pricesFrom(store, house.id, now),
+    next_blizzard_prices: nextBlizzardPrices(store, house.id, now),
     threshold,
     deals: top.map((d) => {
       const row: Record<string, unknown> = {
