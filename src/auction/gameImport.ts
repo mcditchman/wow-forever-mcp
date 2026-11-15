@@ -1,0 +1,128 @@
+// Imports the in-game addon's scans from WoW's SavedVariables into the auction store. Runs at the
+// start of every auction tool call (and from the tray), so an unchanged file costs one stat.
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { IncompleteFileError, decodeScanData, parseSavedVariables, type GameScanRecord } from "./gameFormat.js";
+import { mapScanToHouse } from "./gameHouse.js";
+import { gameSummary } from "./gameSummary.js";
+import type { HouseInfo } from "./houses.js";
+import type { AuctionStore } from "./store.js";
+
+/** The addon's SavedVariables file name (ADDON_NAME in maintenance.ts, which this module doesn't import). */
+const SAVE_FILE = "WoWForeverMCP.lua";
+const LAST_SKIPS = "game_last_skips";
+const KEEP_SKIPS = 5;
+
+export interface GameImportResult {
+  imported: { house: HouseInfo; scanId: string; atMs: number; auctions: number; character: string }[];
+  /** Skips found for the first time in this call (each is logged once). */
+  skipped: { scanId: string; reason: string }[];
+}
+
+export interface GameImportOptions {
+  store: AuctionStore;
+  houses: HouseInfo[];
+  wowDir: string;
+  region: string;
+  hourlyDays: number;
+  dailyDays: number;
+  log: (m: string) => void;
+  nowMs?: number;
+}
+
+/** Every account's save file with its stat (one stat per file); [] when any directory is missing. */
+function saveFileStats(wowDir: string): { path: string; mtimeMs: number; size: number }[] {
+  const root = join(wowDir, "_forever_", "WTF", "Account");
+  let accounts;
+  try {
+    accounts = readdirSync(root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out: { path: string; mtimeMs: number; size: number }[] = [];
+  for (const a of accounts) {
+    if (!a.isDirectory()) continue;
+    const path = join(root, a.name, "SavedVariables", SAVE_FILE);
+    let st;
+    try {
+      st = statSync(path, { throwIfNoEntry: false });
+    } catch {
+      continue;
+    }
+    if (st?.isFile()) out.push({ path, mtimeMs: st.mtimeMs, size: st.size });
+  }
+  return out;
+}
+
+/** Every `_forever_/WTF/Account/<account>/SavedVariables/WoWForeverMCP.lua` (never `.bak`). */
+export function findSaveFiles(wowDir: string): string[] {
+  return saveFileStats(wowDir).map((f) => f.path);
+}
+
+const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+export function importGameScans(o: GameImportOptions): GameImportResult {
+  const { store } = o;
+  const nowMs = o.nowMs ?? Date.now();
+  const result: GameImportResult = { imported: [], skipped: [] };
+
+  const skip = (scanId: string, reason: string) => {
+    const key = `game_skip:${scanId}`;
+    if (store.getMeta(key) !== undefined) return;
+    store.setMeta(key, reason);
+    o.log(`in-game scan ${scanId} skipped: ${reason}`);
+    result.skipped.push({ scanId, reason });
+  };
+
+  const importScan = (scan: GameScanRecord) => {
+    const scanId = scan.id;
+    if (store.hasGameScan(scanId)) return;
+    if (scan.finished === false) return skip(scanId, `scan cut short (${scan.auctions} read); not imported`);
+    let mapped, built;
+    try {
+      if (!Number.isFinite(scan.endedAt)) throw new TypeError("endedAt is not a number");
+      const items = decodeScanData(scan.data);
+      mapped = mapScanToHouse(scan, items, o.houses, o.region, (h) => store.blizzardLadders(h));
+      if ("skip" in mapped) return skip(scanId, mapped.skip);
+      built = gameSummary(items);
+    } catch (e) {
+      return skip(scanId, `scan data unreadable (${errorText(e)}); not imported`);
+    }
+    const meta = { scanId, house: mapped.house.id, atMs: scan.endedAt * 1000, character: scan.character, auctions: scan.auctions };
+    if (!store.saveGameScan(meta, built.summary, built.kinds)) return; // imported meanwhile by another process
+    result.imported.push({ house: mapped.house, scanId, atMs: meta.atMs, auctions: meta.auctions, character: meta.character });
+  };
+
+  for (const f of saveFileStats(o.wowDir)) {
+    const key = `game_file:${f.path}`;
+    const sig = `${f.mtimeMs}:${f.size}`;
+    if (store.getMeta(key) === sig) continue;
+    let scans: GameScanRecord[];
+    try {
+      scans = parseSavedVariables(readFileSync(f.path, "utf8")).scans;
+    } catch (e) {
+      if (e instanceof IncompleteFileError) continue; // WoW is still writing it: retry next call, quietly
+      o.log(`in-game scans: could not read ${f.path}: ${errorText(e)}`);
+      store.setMeta(key, sig);
+      continue;
+    }
+    for (const scan of scans) {
+      if (typeof scan.id !== "string" || !scan.id) continue;
+      importScan(scan);
+    }
+    store.setMeta(key, sig);
+  }
+
+  if (result.skipped.length > 0) {
+    let prev: unknown;
+    try {
+      prev = JSON.parse(store.getMeta(LAST_SKIPS) ?? "[]");
+    } catch {
+      prev = [];
+    }
+    const fresh = result.skipped.map((s) => ({ ...s, atMs: nowMs }));
+    store.setMeta(LAST_SKIPS, JSON.stringify([...(Array.isArray(prev) ? prev : []), ...fresh].slice(-KEEP_SKIPS)));
+  }
+  if (result.imported.length > 0) store.rollupAndPrune(nowMs, o.hourlyDays, o.dailyDays);
+  return result;
+}

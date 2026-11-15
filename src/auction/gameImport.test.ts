@@ -1,0 +1,217 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { findSaveFiles, importGameScans } from "./gameImport.js";
+import type { GameScanRecord } from "./gameFormat.js";
+import type { HouseInfo } from "./houses.js";
+import { AuctionStore } from "./store.js";
+
+const HOUSES: HouseInfo[] = [
+  { id: 111, name: "Alliance Auction House", faction: "alliance", set: 2, ruleset: "Normal" },
+  { id: 114, name: "Horde Auction House", faction: "horde", set: 2, ruleset: "Normal" },
+  { id: 117, name: "Blackwater Auction House", faction: "blackwater", set: 2, ruleset: "Normal" },
+];
+
+const NOW = Date.UTC(2026, 10, 15, 12);
+const END_S = NOW / 1000 - 120;
+
+const scan = (over: Partial<GameScanRecord> = {}): GameScanRecord => ({
+  id: "s1", startedAt: END_S - 60, endedAt: END_S, finished: true, auctions: 1234, unloaded: 0,
+  region: "us", ruleset: "normal", character: "Zug", playerFaction: "Horde", ahFaction: "Horde",
+  zone: "Orgrimmar", subzone: "", mapID: 1454, interface: 11507, addon: "0.1.0",
+  data: "2840|c|50:20:2,55:5:1;2077:12701.12742|i|9000:1:1", ...over,
+});
+
+const luaString = (s: string) => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n")}"`;
+const luaValue = (v: unknown) => (typeof v === "string" ? luaString(v) : String(v));
+
+/** A SavedVariables file laid out the way WoW writes it (see gameFormat.test.ts). */
+function savedVariables(scans: GameScanRecord[]): string {
+  const body = scans
+    .map((s, i) => {
+      const fields = Object.entries(s).map(([k, v]) => `\t\t\t["${k}"] = ${luaValue(v)},`).join("\n");
+      return `\t\t{\n${fields}\n\t\t}, -- [${i + 1}]`;
+    })
+    .join("\n");
+  return `WOWFOREVERMCP_DB = {\n\t["version"] = 1,\n\t["scans"] = {\n${body}\n\t},\n}\n`;
+}
+
+interface Ctx {
+  wowDir: string;
+  store: AuctionStore;
+  logs: string[];
+  write: (account: string, text: string, name?: string) => string;
+  run: () => ReturnType<typeof importGameScans>;
+}
+
+function withWow(fn: (c: Ctx) => void): void {
+  const dir = mkdtempSync(join(tmpdir(), "game-import-"));
+  const wowDir = join(dir, "World of Warcraft");
+  const store = new AuctionStore(join(dir, "auction.db"));
+  const logs: string[] = [];
+  const write = (account: string, text: string, name = "WoWForeverMCP.lua") => {
+    const sv = join(wowDir, "_forever_", "WTF", "Account", account, "SavedVariables");
+    mkdirSync(sv, { recursive: true });
+    const p = join(sv, name);
+    writeFileSync(p, text);
+    return p;
+  };
+  const run = () =>
+    importGameScans({ store, houses: HOUSES, wowDir, region: "us", hourlyDays: 30, dailyDays: 365, log: (m) => logs.push(m), nowMs: NOW });
+  try {
+    fn({ wowDir, store, logs, write, run });
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("imports finished scans from every account folder once", () => {
+  withWow(({ wowDir, store, logs, write, run }) => {
+    const a = write("A", savedVariables([scan({ id: "s1" })]));
+    const b = write("B", savedVariables([scan({ id: "s2", ahFaction: "Alliance", character: "Bob", auctions: 99, endedAt: END_S - 600 })]));
+    assert.deepEqual(findSaveFiles(wowDir).sort(), [a, b].sort());
+
+    const r = run();
+    assert.equal(r.imported.length, 2);
+    assert.deepEqual(r.skipped, []);
+    const s1 = r.imported.find((i) => i.scanId === "s1");
+    const s2 = r.imported.find((i) => i.scanId === "s2");
+    assert.deepEqual(s1 && { house: s1.house.id, atMs: s1.atMs, auctions: s1.auctions, character: s1.character }, {
+      house: 114, atMs: END_S * 1000, auctions: 1234, character: "Zug",
+    });
+    assert.deepEqual(s2 && { house: s2.house.id, atMs: s2.atMs, auctions: s2.auctions, character: s2.character }, {
+      house: 111, atMs: (END_S - 600) * 1000, auctions: 99, character: "Bob",
+    });
+    assert.ok(store.hasGameScan("s1") && store.hasGameScan("s2"));
+    assert.equal(store.lastGameScan(114)?.character, "Zug");
+
+    const again = run();
+    assert.deepEqual(again, { imported: [], skipped: [] });
+    assert.deepEqual(logs, []);
+  });
+});
+
+test("the same scan id in two files is stored once", () => {
+  withWow(({ store, write, run }) => {
+    write("A", savedVariables([scan({ id: "dup" })]));
+    write("B", savedVariables([scan({ id: "dup" })]));
+    const r = run();
+    assert.deepEqual(r.imported.map((i) => i.scanId), ["dup"]);
+    assert.deepEqual(r.skipped, []);
+    assert.ok(store.hasGameScan("dup"));
+  });
+});
+
+test("an unfinished scan is skipped with its reason and logged once", () => {
+  withWow(({ store, logs, write, run }) => {
+    const cut = scan({ id: "cut", finished: false, auctions: 400 });
+    write("A", savedVariables([cut]));
+    const r = run();
+    assert.deepEqual(r.imported, []);
+    assert.deepEqual(r.skipped, [{ scanId: "cut", reason: "scan cut short (400 read); not imported" }]);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0], /scan cut short \(400 read\); not imported/);
+    assert.equal(store.hasGameScan("cut"), false);
+    const last = JSON.parse(store.getMeta("game_last_skips") ?? "[]") as { scanId: string; reason: string }[];
+    assert.deepEqual(last.map((s) => [s.scanId, s.reason]), [["cut", "scan cut short (400 read); not imported"]]);
+
+    // The file changes (a new scan is added): the old skip is not logged or reported again.
+    write("A", savedVariables([cut, scan({ id: "next" })]));
+    const r2 = run();
+    assert.deepEqual(r2.imported.map((i) => i.scanId), ["next"]);
+    assert.deepEqual(r2.skipped, []);
+    assert.equal(logs.length, 1);
+  });
+});
+
+test("the last 5 skips are kept", () => {
+  withWow(({ store, write, run }) => {
+    write("A", savedVariables(Array.from({ length: 7 }, (_, i) => scan({ id: `c${i}`, finished: false, auctions: i }))));
+    assert.equal(run().skipped.length, 7);
+    const last = JSON.parse(store.getMeta("game_last_skips") ?? "[]") as { scanId: string }[];
+    assert.deepEqual(last.map((s) => s.scanId), ["c2", "c3", "c4", "c5", "c6"]);
+  });
+});
+
+test("unreadable scan data is skipped and the file's other scans still import", () => {
+  withWow(({ logs, write, run }) => {
+    const noEnd: Partial<GameScanRecord> = scan({ id: "noEnd" });
+    delete noEnd.endedAt;
+    write("A", savedVariables([scan({ id: "bad", data: "2840|c" }), noEnd as GameScanRecord, scan({ id: "good" })]));
+    const r = run();
+    assert.deepEqual(r.imported.map((i) => i.scanId), ["good"]);
+    assert.deepEqual(r.skipped.map((s) => s.scanId), ["bad", "noEnd"]);
+    for (const s of r.skipped) assert.match(s.reason, /^scan data unreadable \(.+\); not imported$/);
+    assert.equal(logs.length, 2);
+  });
+});
+
+test("a scan mapped to no house is skipped with mapScanToHouse's reason", () => {
+  withWow(({ write, run }) => {
+    write("A", savedVariables([scan({ id: "rp", ruleset: "rp" })]));
+    assert.deepEqual(run().skipped, [{ scanId: "rp", reason: "scan from rp ruleset: no confirmed house set yet" }]);
+  });
+});
+
+test("a truncated file is retried later without logging", () => {
+  withWow(({ store, logs, write, run }) => {
+    const full = savedVariables([scan({ id: "s1" })]);
+    const path = write("A", full.slice(0, full.indexOf('["data"]') + 3));
+    assert.deepEqual(run(), { imported: [], skipped: [] });
+    assert.deepEqual(logs, []);
+    assert.equal(store.getMeta(`game_file:${path}`), undefined);
+
+    write("A", full);
+    assert.deepEqual(run().imported.map((i) => i.scanId), ["s1"]);
+    assert.deepEqual(logs, []);
+  });
+});
+
+test("a corrupt file is logged once and not re-read until it changes", () => {
+  withWow(({ logs, write, run }) => {
+    write("A", "WOWFOREVERMCP_DB = { oops }\n");
+    assert.deepEqual(run(), { imported: [], skipped: [] });
+    assert.equal(logs.length, 1);
+    assert.deepEqual(run(), { imported: [], skipped: [] });
+    assert.equal(logs.length, 1);
+
+    write("A", savedVariables([scan({ id: "s1" })]));
+    assert.deepEqual(run().imported.map((i) => i.scanId), ["s1"]);
+  });
+});
+
+test("an unchanged file is not read again", () => {
+  withWow(({ logs, write, run }) => {
+    const text = savedVariables([scan({ id: "s1" })]);
+    const path = write("A", text);
+    const t = END_S; // whole seconds, so the mtime survives being set again exactly
+    utimesSync(path, t, t);
+    assert.equal(run().imported.length, 1);
+    // Same size and mtime but unparseable contents: reading it would log an error.
+    writeFileSync(path, "x".repeat(Buffer.byteLength(text)));
+    utimesSync(path, t, t);
+    assert.equal(statSync(path).size, Buffer.byteLength(text));
+    assert.deepEqual(run(), { imported: [], skipped: [] });
+    assert.deepEqual(logs, []);
+  });
+});
+
+test("a .bak alone is ignored", () => {
+  withWow(({ wowDir, logs, write, run }) => {
+    write("A", savedVariables([scan()]), "WoWForeverMCP.lua.bak");
+    assert.deepEqual(findSaveFiles(wowDir), []);
+    assert.deepEqual(run(), { imported: [], skipped: [] });
+    assert.deepEqual(logs, []);
+  });
+});
+
+test("missing WoW dir returns nothing quietly", () => {
+  withWow(({ wowDir, logs, run }) => {
+    assert.deepEqual(findSaveFiles(wowDir), []);
+    assert.deepEqual(run(), { imported: [], skipped: [] });
+    assert.deepEqual(logs, []);
+  });
+});
