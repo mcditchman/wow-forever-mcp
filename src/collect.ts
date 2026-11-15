@@ -9,12 +9,14 @@ import { collectOnce, startCollector, type CollectResult } from "./auction/colle
 import { resolveHouses } from "./auction/houses.js";
 import { AuctionStore } from "./auction/store.js";
 import { IDLE_DAYS, idleDecision, markUnscheduled, noteScheduledRun } from "./auction/schedule.js";
-import { noteTrayRunEnd, noteTrayRunStart, rotateLog, traySummary, type TraySummary } from "./auction/tray.js";
+import { importGameScans } from "./auction/gameImport.js";
+import { gameImportSummary, noteTrayRunEnd, noteTrayRunStart, rotateLog, traySummary, type TraySummary } from "./auction/tray.js";
 import { currentPlatform, removeSchedule, SCHEDULED_FLAG } from "./maintenance.js";
 
 // Load .env from the project root, regardless of cwd.
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const TRAY = process.argv.includes("--tray");
+const IMPORT_GAME = process.argv.includes("--import-game");
+const TRAY = process.argv.includes("--tray") || IMPORT_GAME;
 if (TRAY) {
   // Started by the Windows tray app: stdout carries only the final JSON summary; everything else goes to the log.
   const cacheDir = join(root, ".cache");
@@ -65,7 +67,33 @@ const newestOf = (ids: number[]): number | undefined => {
   return all.length ? Math.max(...all) : undefined;
 };
 
-if (process.argv.includes("--watch")) {
+if (IMPORT_GAME) {
+  // Started by the tray when WoW saves the addon's file: one import, one JSON line, no Blizzard fetch.
+  let code = 0;
+  let out: ReturnType<typeof gameImportSummary> = { imported: [], skipped: [], lines: [] };
+  try {
+    // No WoW folder or no save files is not an error: the tray reports a missing folder once itself.
+    if (cfg.wowDir) {
+      const houses = await resolveHouses(api, store, cfg, defaultCharacter);
+      const r = importGameScans({
+        store,
+        houses: houses.all,
+        wowDir: cfg.wowDir,
+        region: REGION,
+        hourlyDays: cfg.hourlyDays,
+        dailyDays: cfg.dailyDays,
+        log: (m) => console.error(`[wow-forever-mcp] ${m}`),
+      });
+      out = gameImportSummary(r, Date.now());
+    }
+  } catch (e) {
+    console.error(`[wow-forever-mcp] in-game import failed: ${e instanceof Error ? e.message : String(e)}`);
+    code = 1;
+  }
+  store.close();
+  process.stdout.write(`${JSON.stringify(out)}
+`, () => process.exit(code));
+} else if (process.argv.includes("--watch")) {
   console.error(`[wow-forever-mcp] collecting every ${cfg.pollMinutes} min (db ${cfg.dbPath})`);
   startCollector(() => run(), cfg.pollMinutes);
   setInterval(() => {}, 1 << 30); // keep the process alive; the collector timer is unref'd

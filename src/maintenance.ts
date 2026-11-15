@@ -581,7 +581,7 @@ function main(): number {
         return doUninstall(root, config().dbPath, rest.includes("--delete-data"), dry);
       case "settings":
         // Only the tray settings, never credentials.
-        console.log(JSON.stringify(traySettings(readText(join(root, ".env")))));
+        console.log(JSON.stringify({ ...traySettings(readText(join(root, ".env"))), WOW_DIR: config().wowDir })); // WOW_DIR is a path, not a credential
         return 0;
       case "set":
         return doSet(root, rest[0], rest[1], dry);
