@@ -63,7 +63,7 @@ The price, deal and profession tools (every auction tool except `get_auction_hou
 
 | Tool | What it does | Try asking |
 |---|---|---|
-| `get_auction_houses` | Lists the houses, which are being collected and why, last snapshot time, days of history, DB size, and whether a background job is collecting (and when it switches itself off) | "Is the auction collector running? How much history do you have?" |
+| `get_auction_houses` | Lists the houses, which are being collected and why, last snapshot time, days of history, DB size, and whether something collects in the background (the Windows tray app, or the macOS/Linux scheduled job and when it switches itself off) | "Is the auction collector running? How much history do you have?" |
 | `get_item_prices` | Current lowest price, median and quantity for items (ids or names), with 7- and 30-day medians and how today compares | "What's Copper Bar going for, and is that normal?" |
 | `get_price_history` | Hourly or daily price series for one item, with min, max and trend | "How has Peacebloom moved over the last week?" |
 | `find_auction_deals` | Current listings priced well below the 7-day median (default 30% below); `flip` also shows resale value after the 5% cut | "Anything on the auction house worth flipping right now?" |
@@ -111,32 +111,50 @@ Set these in `.env` (see `.env.example`). Restart Claude after editing, because 
 
 ## Always-on collection
 
-The collector runs inside the MCP server, so it only records while Claude has the server open. For continuous history, `npm run schedule` registers a job that runs one short collection every `AH_POLL_MINUTES` (15 by default) and exits. Nothing stays running between runs.
+The collector runs inside the MCP server, so it only records while Claude has the server open. For continuous history, use the tray app on Windows or a scheduled job on macOS and Linux. Run `npm run build` first either way.
+
+### Windows: the tray app
+
+A small gold coin icon by the clock collects prices every `AH_POLL_MINUTES` (15 by default) for as long as it runs. If the icon is there, prices are being collected; quit it and collection stops. There is no hidden background job.
+
+- `npm run tray` starts it now. `npm run schedule` also makes it start with Windows (a shortcut named `WoW Forever prices` in your Startup folder) and starts it.
+- Click the icon for its menu: when prices were last checked and how new the newest ones are (or why the last check failed), **Update now**, **Settings** (update interval, auction houses, Start with Windows, and **Edit settings file…** for everything else), **Open log** (`.cache/collect.log`), **Uninstall…** and **Quit**.
+- The menu edits only `AH_POLL_MINUTES` and `AH_HOUSES` in `.env`. The tray uses a change straight away; Claude picks it up the next time it starts the server.
+- While the tray is collecting, the MCP server's own collector pauses, so the same data isn't downloaded twice. It resumes by itself within about two update intervals after the tray quits, or straight away if the tray's checks are all failing.
+- `get_auction_houses` reports whether the tray is running, when it last checked and any error, so you can ask "is anything collecting in the background?"
+- `npm run unschedule` closes the tray and removes the Startup shortcut. It also removes the Task Scheduler job `wow-forever-collect` if an earlier version created one.
+- Uses only Windows PowerShell 5.1, which comes with Windows. Nothing is installed.
+
+### macOS and Linux: a scheduled job
+
+`npm run schedule` registers a job that runs one short collection every `AH_POLL_MINUTES` and exits. Nothing stays running between runs.
 
 | OS | What `npm run schedule` creates |
 |---|---|
-| Windows | A Task Scheduler task named `wow-forever-collect`, with a description saying what it is and how to remove it |
 | macOS | A launchd agent `com.wow-forever-mcp.collect` in `~/Library/LaunchAgents`, with errors logged to `.cache/collect.log` |
 | Linux | A crontab line tagged `# wow-forever-collect` |
 
-**It switches itself off when you stop using it.** Each scheduled run checks when an auction tool was last used in Claude. After 14 days without one (counted from when you scheduled it, if you haven't used one since), the job removes itself. Run `npm run schedule` again to turn it back on. `get_auction_houses` reports whether the job is on, when it last ran, and the date it will switch off if unused, so you can ask "is anything collecting in the background?"
+**It switches itself off when you stop using it.** Each scheduled run checks when an auction tool was last used in Claude. After 14 days without one (counted from when you scheduled it, if you haven't used one since), the job removes itself. Run `npm run schedule` again to turn it back on. `get_auction_houses` reports whether the job is on, when it last ran, and the date it will switch off if unused.
 
-- `npm run schedule -- --dry-run` prints what it would do without changing anything.
+- `npm run schedule -- --dry-run` prints what it would do without changing anything (this works on Windows too).
 - `npm run unschedule` removes exactly that job (also supports `-- --dry-run`).
-- Neither runs automatically. Run `npm run build` first, and re-run `npm run schedule` if you move the folder.
-- Alternative: leave `npm run collect -- --watch` running in a terminal. `npm run collect` on its own does a single collection and exits.
+- Neither runs automatically. Re-run `npm run schedule` if you move the folder.
+
+On any OS you can instead leave `npm run collect -- --watch` running in a terminal. `npm run collect` on its own does a single collection and exits.
 
 ## Stop or uninstall
 
-1. **Pause:** set `AH_COLLECT=off` in `.env` and restart Claude. If you scheduled collection, also run `npm run unschedule`.
-2. **Delete history only:** `npm run reset-data` deletes `auction.db` (and its `-wal` / `-shm` files) after printing the path and size. `npm run reset-data -- --all` also clears the rest of `.cache/` (recipe cache, ZugZugDB page cache, quest index). Add `--dry-run` to preview. A scheduled job loses its usage record with the database, so it switches itself off at its next run; run `npm run schedule` again if you want it.
+1. **Pause:** set `AH_COLLECT=off` in `.env` and restart Claude. On Windows, also quit the tray app; on macOS and Linux, run `npm run unschedule` if you scheduled collection.
+2. **Delete history only:** `npm run reset-data` deletes `auction.db` (and its `-wal` / `-shm` files) after printing the path and size. `npm run reset-data -- --all` also clears the rest of `.cache/` (recipe cache, ZugZugDB page cache, quest index). Add `--dry-run` to preview. Close Claude and quit the tray app first, since Windows can't delete a database that's open. On macOS and Linux a scheduled job loses its usage record with the database, so it switches itself off at its next run; run `npm run schedule` again if you want it.
 3. **Remove completely:**
-   - Run `npm run unschedule` (if you scheduled it) **before** deleting the folder. A job whose folder is gone can't run, so it can't switch itself off either. If you already deleted it, remove the job by hand: on Windows `schtasks /Delete /TN wow-forever-collect /F`; on macOS `launchctl unload ~/Library/LaunchAgents/com.wow-forever-mcp.collect.plist` and delete that file; on Linux remove the `# wow-forever-collect` line with `crontab -e`.
+   - On Windows, use the tray's **Uninstall…** item. It removes the Startup shortcut and any old scheduled task, asks whether to delete the saved data, and lists what's left. `npm run unschedule` does the same, minus the data question.
+   - On macOS and Linux, run `npm run unschedule` (if you scheduled it) **before** deleting the folder. A job whose folder is gone can't run, so it can't switch itself off either.
+   - Already deleted the folder? Remove what's left by hand. On Windows, delete `WoW Forever prices` from `shell:startup` (paste that into the Run box, Win+R), and if an earlier version made a scheduled task, run `schtasks /Delete /TN wow-forever-collect /F`. On macOS, run `launchctl unload ~/Library/LaunchAgents/com.wow-forever-mcp.collect.plist` and delete that file. On Linux, remove the `# wow-forever-collect` line with `crontab -e`.
    - Unregister the server: `claude mcp remove wow-forever` (add `--scope user` if you added it that way), or delete the `wow-forever` entry from `claude_desktop_config.json` and restart Claude.
    - Delete the project folder, plus the `AH_DB_PATH` file if you moved it.
    - Optionally delete the Blizzard API client at develop.battle.net.
 
-Nothing else is installed: no global packages, services or registry entries beyond the optional schedule.
+Nothing else is installed: no global packages, services or registry entries beyond the optional Startup shortcut (Windows) or schedule (macOS/Linux).
 
 ## Known limitations
 
