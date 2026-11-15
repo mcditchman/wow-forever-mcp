@@ -26,3 +26,28 @@ test("gameSummary matches summarize for the same listings", () => {
   assert.equal(kinds.get("2840"), "c");
   assert.equal(kinds.get("2077:12701.12742"), "i");
 });
+
+test("gameSummary sorts, rounds and merges steps like summarize", () => {
+  const raw: RawListing[] = [
+    { id: 1, item: { id: 2840 }, unit_price: 55, quantity: 5 },
+    { id: 2, item: { id: 2840 }, unit_price: 50, quantity: 10 },
+    { id: 3, item: { id: 2840 }, unit_price: 50.4, quantity: 10 },
+    { id: 4, item: { id: 2840 }, unit_price: 40, quantity: 1 },
+  ];
+  const game: GameItem[] = [
+    {
+      itemKey: "2840", itemId: 2840, kind: "c",
+      steps: [
+        { price: 55, quantity: 5, listings: 1 },
+        { price: 50, quantity: 10, listings: 1 },
+        { price: 50.4, quantity: 10, listings: 1 },
+        { price: 40, quantity: 0, listings: 1 },
+      ],
+    },
+  ];
+  const { summary } = gameSummary(game);
+  const expected = summarize(raw);
+  assert.deepEqual(summary.items, expected.items);
+  assert.deepEqual([...summary.ladders], [...expected.ladders]);
+  assert.equal(summary.items[0].low, 40);
+});
