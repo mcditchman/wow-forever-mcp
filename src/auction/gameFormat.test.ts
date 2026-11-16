@@ -416,7 +416,16 @@ test("WindowLines gives the WF window's status lines", () => {
   );
   assert.equal(
     f(`{ ${base}, cooldownLeft = 601, lastFullAt = 10000 - 600, capture = { endedAt = 9955, items = 5, coverage = "partial", fullSource = "self" } }`),
-    "Horde AH\nCheapest prices: 45 s ago \u00b7 5 items (your scan) (partial)\nFull scan: 10 min ago \u00b7 next allowed in 11 min\nUnsent: 2",
+    "Horde AH\nCheapest prices: 45 s ago \u00b7 5 items (searches) (partial)\nFull scan: 10 min ago \u00b7 next allowed in 11 min\nUnsent: 2",
+  );
+  // a search that reached its last page is recorded with a source but no blank full read: still searches
+  assert.equal(
+    runSettings(`return WFM.WindowLines({ ${base}, capture = { endedAt = 9955, items = 5, coverage = "partial", fullSource = "other" } })[2]`),
+    "Cheapest prices: 45 s ago \u00b7 5 items (searches) (partial)",
+  );
+  assert.equal(
+    runSettings(`return WFM.WindowLines({ ${base}, capture = { endedAt = 9955, items = 5, coverage = "full", fullSource = "self" } })[2]`),
+    "Cheapest prices: 45 s ago \u00b7 5 items (your scan)",
   );
   assert.equal(
     f(`{ ${base}, capture = { endedAt = 9000, items = 300, coverage = "partial" } }`),
@@ -453,7 +462,7 @@ test("PanelStatus shows the cheapest prices line in the window's wording", () =>
   const cap = `capture = { endedAt = 880, items = 1200, coverage = "partial", fullSource = "self" }`;
   assert.equal(
     runSettings(`return WFM.PanelStatus({ ${base}, ${cap} })[2]`),
-    "Cheapest prices: 2 min ago · 1,200 items (your scan) (partial)",
+    "Cheapest prices: 2 min ago · 1,200 items (searches) (partial)",
   );
   assert.equal(
     runSettings(`return WFM.PanelStatus({ ${base}, capture = { open = true, items = 5 } })[2]`),

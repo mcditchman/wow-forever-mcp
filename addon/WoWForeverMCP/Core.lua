@@ -65,6 +65,7 @@ local updatedAtCount = 0  -- queryCount at the last UPDATED event
 local resultsFor = { blank = false, own = false } -- the query the current results answer
 local resultsKnown = false   -- an UPDATED was seen, so resultsFor is set
 local otherQuerySeen = false -- a query we didn't send went out during this AH visit
+local firstPageMissing = false -- the current results' first page couldn't be read, so they never make the capture full
 
 -- Our own cheapest scan while it runs: { step = WFM.ScanStep state, items, startedAt = time(), answered }.
 local cheap
@@ -402,7 +403,7 @@ end
 
 -- The results reached the last page: the capture is full for the query they answer.
 local function CheckFull()
-  if not (capture and HasFull()) then
+  if firstPageMissing or not (capture and HasFull()) then
     return
   end
   capture:MarkFull(time(), resultsFor.own and "self" or "other", resultsFor.blank)
@@ -428,14 +429,21 @@ end
 
 local function OnBrowseUpdated()
   session.updated = session.updated + 1
-  -- The query is known only when the hook saw one since the last UPDATED.
-  if queryCount ~= updatedAtCount and newestQuery then
+  -- The query is known only when the hook saw exactly one since the last UPDATED: after two, the
+  -- results may answer either.
+  if queryCount - updatedAtCount == 1 and newestQuery then
     resultsFor = { blank = newestQuery.blank, own = newestQuery.own }
   else
     resultsFor = { blank = false, own = false }
   end
   resultsKnown = true
   updatedAtCount = queryCount
+  firstPageMissing = false
+  -- A late page after AUCTION_HOUSE_CLOSED would open a capture that the next visit (maybe at
+  -- another house) takes over.
+  if not ahOpen then
+    return
+  end
   local ours = cheap ~= nil and resultsFor.own -- the first page of our scan's results
   if not (ours or ShouldRecord()) then
     return
@@ -444,8 +452,10 @@ local function OnBrowseUpdated()
   local api = C_AuctionHouse
   if api and api.GetBrowseResults then
     local ok, got = pcall(api.GetBrowseResults)
-    rows = ok and got or nil
+    rows = ok and type(got) == "table" and got or nil
   end
+  -- Without the first page these results can't be a full read, even when later pages reach the end.
+  firstPageMissing = rows == nil
   if rows and ShouldRecord() then
     ReadRows(rows)
   end
@@ -456,6 +466,9 @@ end
 
 local function OnBrowseAdded(rows)
   session.added = session.added + 1
+  if not ahOpen then
+    return -- a late page after AUCTION_HOUSE_CLOSED (see OnBrowseUpdated)
+  end
   if ShouldRecord() then
     ReadRows(rows)
   end
@@ -1215,7 +1228,7 @@ SlashCmdList["WOWFOREVERMCP"] = function(msg)
       Say("the options panel isn't available", "reply")
     end
   else
-    Say("/wf (the window), /wf status, /wf cheap (cheapest scan: start or stop), /wf scan (full scan), /wf send (save and reload, so Claude gets it), /wf options", "reply")
+    Say("/wf (the window), /wf status, /wf cheap (cheapest scan: start or stop), /wf scan (full scan), /wf send (save and reload, so Claude gets it), /wf debug (what the search hook saw), /wf options", "reply")
   end
 end
 

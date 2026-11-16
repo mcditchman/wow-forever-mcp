@@ -155,7 +155,10 @@ local function CheapestLine(info)
   if not c then
     return "Cheapest prices: none yet"
   end
-  local source = c.fullSource == "other" and "another addon" or c.fullSource == "self" and "your scan" or "searches"
+  -- Only a full (blank) read has a source: a search that reached its last page is still searches.
+  local full = c.coverage == "full"
+  local source = full and c.fullSource == "other" and "another addon" or full and c.fullSource == "self" and "your scan"
+    or "searches"
   local age = c.open and "now" or WindowAge((info.now or 0) - (c.endedAt or info.now or 0))
   return string.format("Cheapest prices: %s \194\183 %s items (%s)%s", age, WFM.Thousands(c.items or 0), source,
     c.coverage == "partial" and " (partial)" or "")

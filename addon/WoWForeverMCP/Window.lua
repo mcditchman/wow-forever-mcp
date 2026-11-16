@@ -22,7 +22,7 @@ frame:EnableMouse(true)
 frame:Hide()
 
 if frame.TitleText then
-  frame.TitleText:SetText("WoW Forever")
+  frame.TitleText:SetText("WoW Forever MCP")
 end
 if not frame.CloseButton then
   local closeButton = CreateFrame("Button", nil, frame, "UIPanelCloseButton")
