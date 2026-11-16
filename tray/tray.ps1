@@ -298,6 +298,17 @@ function Finish-Collect {
         $n = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:N0}', [int64]$i.auctions)
         Write-TrayLog ("Imported in-game scan $Dot {0} ({1}) $Dot {2} auctions $Dot {3} min old" -f $i.faction, $i.house, $n, $i.ageMin)
       }
+      foreach ($c in @($s.captures)) {
+        $n = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:N0}', [int64]$c.items)
+        $msg = "Imported in-game cheapest prices $Dot {0} ({1}) $Dot {2} items" -f $c.faction, $c.house, $n
+        if ([int]$c.setAside -gt 0) {
+          $a = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:N0}', [int64]$c.setAside)
+          $msg += " $Dot $a gear versions not matched"
+        }
+        $msg += " $Dot {0} min old" -f $c.ageMin
+        if ($c.partial) { $msg += ' (partial)' }
+        Write-TrayLog $msg
+      }
     }
     return
   }

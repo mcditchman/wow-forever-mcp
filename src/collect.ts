@@ -70,7 +70,7 @@ const newestOf = (ids: number[]): number | undefined => {
 if (IMPORT_GAME) {
   // Started by the tray when WoW saves the addon's file: one import, one JSON line, no auction collect (house lookup may use the API).
   let code = 0;
-  let out: ReturnType<typeof gameImportSummary> = { imported: [], skipped: [] };
+  let out: ReturnType<typeof gameImportSummary> = { imported: [], skipped: [], captures: [] };
   try {
     // No WoW folder or no save files is not an error: the tray reports a missing folder once itself.
     if (cfg.wowDir && findSaveFiles(cfg.wowDir).length > 0) {
