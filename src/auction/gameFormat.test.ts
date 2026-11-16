@@ -634,3 +634,120 @@ test("WindowLines adds the sales line only when given", () => {
   assert.equal(runSettings(`return #WFM.WindowLines({ now = 1, unsent = 2, salesNew = 0 })`), "5");
   assert.equal(runSettings(`return #WFM.WindowLines({ now = 1, unsent = 2 })`), "4");
 });
+
+// ---- Sales record (save format 2, additive keys)
+
+const SALES_FIXTURE = String.raw`WOWFOREVERMCP_DB = {
+	["version"] = 2,
+	["scans"] = {},
+	["cheapest"] = {},
+	["posts"] = {
+		{
+			["id"] = "1763200000-Zuggy-4242", ["at"] = 1763200000, ["character"] = "Zuggy", ["itemID"] = 2840,
+			["rawKey"] = "2840:0:0:0", ["link"] = "|cff1eff00|Hitem:2840::::::::|h[Copper Bar]|h|r", ["name"] = "Copper Bar",
+			["qty"] = 20, ["unitPrice"] = 50, ["duration"] = 2, ["deposit"] = 12, ["auctionID"] = 99,
+			["commodity"] = true, ["ahFaction"] = "Horde", ["region"] = "us", ["ruleset"] = "Classic Anniversary",
+		},
+		"junk",
+	},
+	["mail"] = {
+		{
+			["kind"] = "sold", ["character"] = "Zuggy", ["item"] = "Copper Bar", ["count"] = 20, ["money"] = 950,
+			["sentAt"] = 1763201000, ["seenAt"] = 1763201100, ["invoice"] = true, ["bid"] = 0, ["buyout"] = 1000, ["cut"] = 50,
+			["other"] = "Bob", ["faction"] = "Horde",
+		},
+		{
+			["kind"] = "expired", ["character"] = "Zuggy", ["item"] = "Linen Cloth", ["count"] = 5, ["money"] = 0,
+			["sentAt"] = 1763202000, ["seenAt"] = 1763202100,
+		},
+		42,
+	},
+	["owned"] = {
+		{
+			["character"] = "Zuggy", ["at"] = 1763203000, ["ahFaction"] = "Horde", ["region"] = "us", ["ruleset"] = "Classic Anniversary",
+			["items"] = {
+				{ ["id"] = 7, ["itemID"] = 2840, ["rawKey"] = "2840:0:0:0", ["qty"] = 20, ["buyout"] = 1000, ["timeLeftS"] = 3600, ["status"] = 0 },
+			},
+		},
+		{ ["character"] = "NoItems", ["at"] = 1 },
+	},
+	["characters"] = {
+		{ ["name"] = "Zuggy", ["surname"] = "Smith", ["faction"] = "Horde", ["at"] = 1763204000 },
+	},
+	["spike"] = { "whatever" },
+}
+`;
+
+test("a v2 file with posts, mail, owned and characters parses them", () => {
+  const r = parseSavedVariables(SALES_FIXTURE);
+  assert.equal(r.version, 2);
+  assert.equal(r.posts.length, 1);
+  assert.equal(r.posts[0].qty, 20);
+  assert.equal(r.posts[0].commodity, true);
+  assert.equal(r.posts[0].auctionID, 99);
+  assert.equal(r.posts[0].name, "Copper Bar");
+  assert.equal(r.mail.length, 2);
+  assert.equal(r.mail[0].kind, "sold");
+  assert.equal(r.mail[0].invoice, true);
+  assert.equal(r.mail[0].money, 950);
+  assert.equal(r.mail[1].kind, "expired");
+  assert.equal(r.mail[1].invoice, undefined);
+  assert.equal(r.owned.length, 2);
+  assert.equal(r.owned[0].items.length, 1);
+  assert.equal(r.owned[0].items[0].timeLeftS, 3600);
+  assert.deepEqual(r.owned[1].items, []);
+  assert.equal(r.characters[0].surname, "Smith");
+});
+
+test("a v2 file without them gives empty lists and the same scans and captures", () => {
+  const old = parseSavedVariables(FIXTURE);
+  assert.deepEqual([old.posts, old.mail, old.owned, old.characters], [[], [], [], []]);
+  assert.equal(old.scans.length, 2);
+  const v2 = parseSavedVariables(`WOWFOREVERMCP_DB = { ["version"] = 2, ["scans"] = {}, ["cheapest"] = {} }`);
+  assert.deepEqual([v2.posts, v2.mail, v2.owned, v2.characters], [[], [], [], []]);
+});
+
+test("extra keys don't change what an older reader sees", () => {
+  const base = parseSavedVariables(FIXTURE);
+  const extra = parseSavedVariables(FIXTURE.replace(`["version"] = 1,`, `["version"] = 2, ["posts"] = { { ["id"] = "x" } }, ["mail"] = { { ["kind"] = "sold" } }, ["spike"] = { "e" },`));
+  assert.deepEqual(extra.scans, base.scans);
+  assert.deepEqual(extra.cheapest, base.cheapest);
+  assert.equal(extra.posts.length, 1);
+});
+
+test("a Lua sales record round-trips", () => {
+  const lua = runSettings(`
+    local function ser(v)
+      if type(v) == "table" then
+        local parts = {}
+        for k, x in pairs(v) do parts[#parts + 1] = "[" .. ser(k) .. "]=" .. ser(x) end
+        return "{" .. table.concat(parts, ",") .. "}"
+      elseif type(v) == "string" then return string.format("%q", v)
+      else return tostring(v) end
+    end
+    local db = WFM.UpgradeDB({ version = 1, scans = {}, cheapest = {} })
+    db.posts[1] = { id = "100-Zug-1", at = 100, character = "Zug", itemID = 2840, rawKey = "2840:0:0:0", link = "[Copper Bar]", name = "Copper Bar",
+      qty = 5, unitPrice = 30, duration = 2, commodity = true, ahFaction = "Horde", region = "us", ruleset = "R" }
+    local read = {
+      { kind = "sold", character = "Zug", item = "Copper Bar", count = 5, money = 140, sentAt = 150, invoice = true, buyout = 150, cut = 10 },
+      { kind = "bought", character = "Zug", item = "Tin Bar", count = 1, money = 20, sentAt = 160, itemID = 3576, link = "[Tin Bar]" },
+    }
+    WFM.MergeMailRead(db.mail, read, 200)
+    WFM.TrimSales(db, 300)
+    db.owned[1] = { character = "Zug", at = 250, ahFaction = "Horde", region = "us", ruleset = "R",
+      items = { { id = 1, itemID = 2840, rawKey = "2840:0:0:0", qty = 5, buyout = 150, status = 0 } } }
+    db.characters[1] = { name = "Zug", surname = "Gee", faction = "Horde", at = 1 }
+    return "WOWFOREVERMCP_DB = " .. ser(db) .. string.char(10)
+  `);
+  const r = parseSavedVariables(lua);
+  assert.equal(r.version, 2);
+  assert.equal(r.posts[0].unitPrice, 30);
+  assert.equal(r.posts[0].commodity, true);
+  assert.equal(r.mail.length, 2);
+  assert.equal(r.mail[0].kind, "sold");
+  assert.equal(r.mail[0].seenAt, 200);
+  assert.equal(r.mail[0].invoice, true);
+  assert.equal(r.mail[1].itemID, 3576);
+  assert.equal(r.owned[0].items[0].buyout, 150);
+  assert.equal(r.characters[0].surname, "Gee");
+});

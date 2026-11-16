@@ -21,6 +21,34 @@ export interface CheapestRaw {
   minPrice: number; totalQty: number; seenAt: number;
 }
 
+/** One of my posts, as the addon records it. */
+export interface GamePostRecord {
+  id: string; at: number; character: string; itemID: number; rawKey: string; link: string; name: string;
+  qty: number; unitPrice: number; duration: number; deposit?: number; auctionID?: number;
+  commodity: boolean; ahFaction: string; region: string; ruleset: string;
+}
+/** One auction-house mail (one per mail). */
+export interface GameMailRecord {
+  kind: "sold" | "bought" | "expired" | "cancelled"; character: string; item: string; count: number; money: number;
+  sentAt: number; seenAt: number;
+  itemID?: number; link?: string; other?: string; bid?: number; buyout?: number; deposit?: number; cut?: number;
+  invoice?: boolean; faction?: string; region?: string; ruleset?: string;
+}
+export interface GameOwnedItem {
+  id: number; itemID: number; rawKey: string; link?: string; qty: number;
+  buyout?: number; bid?: number; timeLeftS?: number; status: number;
+}
+/** One character's open listings, replaced on each owned-auctions update. */
+export interface GameOwnedRecord {
+  character: string; at: number; ahFaction: string; region: string; ruleset: string; items: GameOwnedItem[];
+}
+export interface GameCharacterRecord { name: string; surname: string; faction: string; at: number }
+
+export interface ParsedSavedVariables {
+  version: number; scans: GameScanRecord[]; cheapest: GameCaptureRecord[];
+  posts: GamePostRecord[]; mail: GameMailRecord[]; owned: GameOwnedRecord[]; characters: GameCharacterRecord[];
+}
+
 /** The file ends mid-value: WoW is probably still writing it. Try again later. */
 export class IncompleteFileError extends Error {
   constructor(message = "SavedVariables file is incomplete") {
@@ -158,14 +186,22 @@ function arrayOf(table: LuaValue | undefined): LuaValue[] {
   return out;
 }
 
-export function parseSavedVariables(text: string): { version: number; scans: GameScanRecord[]; cheapest: GameCaptureRecord[] } {
+function tables(v: LuaValue | undefined): LuaTable[] {
+  return arrayOf(v).filter((s): s is LuaTable => s !== null && typeof s === "object");
+}
+
+export function parseSavedVariables(text: string): ParsedSavedVariables {
   const db = new Reader(text).globals()["WOWFOREVERMCP_DB"];
   if (db === undefined && !text.trim()) throw new IncompleteFileError("SavedVariables file is empty");
   if (db === null || typeof db !== "object") throw new Error("WOWFOREVERMCP_DB not found in SavedVariables file");
   const version = typeof db["version"] === "number" ? db["version"] : 0;
-  const scans = arrayOf(db["scans"]).filter((s): s is LuaTable => s !== null && typeof s === "object") as unknown as GameScanRecord[];
-  const cheapest = arrayOf(db["cheapest"]).filter((s): s is LuaTable => s !== null && typeof s === "object") as unknown as GameCaptureRecord[];
-  return { version, scans, cheapest };
+  const scans = tables(db["scans"]) as unknown as GameScanRecord[];
+  const cheapest = tables(db["cheapest"]) as unknown as GameCaptureRecord[];
+  const posts = tables(db["posts"]) as unknown as GamePostRecord[];
+  const mail = tables(db["mail"]) as unknown as GameMailRecord[];
+  const owned = tables(db["owned"]).map((o) => ({ ...o, items: tables(o["items"]) })) as unknown as GameOwnedRecord[];
+  const characters = tables(db["characters"]) as unknown as GameCharacterRecord[];
+  return { version, scans, cheapest, posts, mail, owned, characters };
 }
 
 export function decodeScanData(data: string): GameItem[] {
