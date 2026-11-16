@@ -456,3 +456,23 @@ test("bad captures are skipped with a reason, old ones silently, and a busy data
     assert.equal(run().captures.length, 1);
   });
 });
+
+test("a locked database while reading for a capture is thrown, not recorded as a skip", () => {
+  for (const method of ["blizzardLadders", "itemKeysForItem"] as const) {
+    withWow(({ store, write, run }) => {
+      const path = write("A", savedVariables([], 2, [capture()]));
+      const orig = store[method];
+      (store as unknown as Record<string, unknown>)[method] = () => {
+        throw Object.assign(new Error("database is locked"), { code: "ERR_SQLITE_ERROR", errcode: 5 });
+      };
+      try {
+        assert.throws(() => run(), /database is locked/);
+      } finally {
+        (store as unknown as Record<string, unknown>)[method] = orig;
+      }
+      assert.equal(store.getMeta("game_skip:c1"), undefined);
+      assert.equal(store.getMeta(`game_file:${path}`), undefined);
+      assert.equal(run().captures.length, 1);
+    });
+  }
+});

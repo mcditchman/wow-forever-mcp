@@ -186,6 +186,7 @@ export function importGameScans(o: GameImportOptions): GameImportResult {
       mapped = m.mapped;
       setAside = m.setAside.suffix + m.setAside.bonus + m.setAside.pets;
     } catch (e) {
+      if (isDbBusy(e)) throw e; // retried on the next call; the file's signature isn't recorded
       return skip(id, `capture data unreadable (${errorText(e)}); not imported`);
     }
     try {
