@@ -57,3 +57,11 @@ test("tray.ps1 logs each imported cheapest-price capture, partial and set-aside 
   assert.ok(!src.includes("$c.setAside"), "the note counts gear versions, not pets");
   assert.ok(/^[\x00-\x7F]*$/.test(src), "the script stays ASCII");
 });
+
+test("tray.ps1 logs the imported sales record", { skip: !windows && "Windows only" }, () => {
+  const src = readFileSync(script, "utf8");
+  for (const s of ["Imported sales record $Dot", "if ($null -ne $s.sales)", "$s.sales.posts", "$s.sales.mail"]) {
+    assert.ok(src.includes(s), s);
+  }
+  assert.ok(/^[\x00-\x7F]*$/.test(src), "the script stays ASCII");
+});

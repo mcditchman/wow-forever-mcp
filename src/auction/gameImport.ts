@@ -9,12 +9,17 @@ import {
   decodeScanData,
   parseSavedVariables,
   type GameCaptureRecord,
+  type GameCharacterRecord,
   type GameItem,
+  type GameMailRecord,
+  type GameOwnedRecord,
+  type GamePostRecord,
   type GameScanRecord,
 } from "./gameFormat.js";
 import { mapScanToHouse } from "./gameHouse.js";
 import { gameSummary } from "./gameSummary.js";
 import type { HouseInfo } from "./houses.js";
+import type { MailRow, OwnedRow, PostRow } from "./salesStore.js";
 import type { AuctionStore, CaptureMeta } from "./store.js";
 
 /** The addon's SavedVariables file name (ADDON_NAME in maintenance.ts, which this module doesn't import). */
@@ -43,6 +48,8 @@ export interface GameImportResult {
   captures: { house: HouseInfo; captureId: string; atMs: number; items: number; coverage: "full" | "partial"; setAside: number; gearSetAside: number; character: string }[];
   /** Gear-version table entries (suffix -> bonus id) new or changed in this call. */
   learned: number;
+  /** Sales-record rows new or changed in this call (posts, mail entries, owned lists replaced, characters noted). */
+  sales: { posts: number; mail: number; owned: number; characters: number };
 }
 
 export interface GameImportOptions {
@@ -68,11 +75,18 @@ export interface SaveFileStat {
 
 const fileKey = (f: SaveFileStat) => `game_file:${f.path}`;
 /**
- * What `game_file:<path>` holds once the file is read. The `f2` tag (save format 2) makes a server
- * that couldn't read captures, and so marked a format-2 file read, read every file once more;
- * re-importing is a no-op (hasGameScan / hasCheapestCapture).
+ * What `game_file:<path>` holds once the file is read. The `f3` tag (the sales record) makes a server
+ * that couldn't read it, and so marked the file read, read every file once more; re-importing is a
+ * no-op (hasGameScan / hasCheapestCapture, post ids, nearest-time mail matching, owned views).
  */
-const fileSig = (f: SaveFileStat) => `${f.mtimeMs}:${f.size}:f2`;
+const fileSig = (f: SaveFileStat) => `${f.mtimeMs}:${f.size}:f3`;
+
+/** The account folder of a save file: the one after `Account` in its path ("" when the path has none). */
+export function accountOf(path: string): string {
+  const parts = path.split(/[\\/]/);
+  const i = parts.lastIndexOf("Account");
+  return i >= 0 && i + 1 < parts.length ? parts[i + 1] : "";
+}
 
 /** Every account's save file with its stat (one stat per file); [] when any directory is missing. */
 function saveFileStats(wowDir: string): SaveFileStat[] {
@@ -123,7 +137,7 @@ function isDbBusy(e: unknown): boolean {
 export function importGameScans(o: GameImportOptions): GameImportResult {
   const { store } = o;
   const nowMs = o.nowMs ?? Date.now();
-  const result: GameImportResult = { imported: [], skipped: [], captures: [], learned: 0 };
+  const result: GameImportResult = { imported: [], skipped: [], captures: [], learned: 0, sales: { posts: 0, mail: 0, owned: 0, characters: 0 } };
   let suffixMap: Map<number, number> | undefined; // loaded from meta on first use
 
   const skip = (scanId: string, reason: string) => {
@@ -253,6 +267,108 @@ export function importGameScans(o: GameImportOptions): GameImportResult {
     }
   };
 
+  const isStr = (v: unknown): v is string => typeof v === "string";
+  const nonEmpty = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+  const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+  const optNum = (v: unknown): number | null => (isNum(v) ? v : null);
+  const optStr = (v: unknown): string | null => (isStr(v) ? v : null);
+  const MAIL_KINDS = new Set(["sold", "bought", "expired", "cancelled"]);
+  /** The house of a sales record, or the reason it has none. Faction must be real; region and ruleset must be text. */
+  const salesHouse = (faction: unknown, region: unknown, ruleset: unknown): HouseInfo | string => {
+    if (typeof faction !== "string" || !AH_FACTIONS.has(faction)) return "faction is not Alliance, Horde or Neutral";
+    if (!isStr(region) || !isStr(ruleset)) return "region or ruleset is missing";
+    const h = mapScanToHouse({ region, ruleset, ahFaction: faction as GameCaptureRecord["ahFaction"] }, [], o.houses, o.region, () => new Map());
+    return "skip" in h ? h.skip : h.house;
+  };
+  /** Runs one record's save: a busy database is thrown (retried next call), anything else is skipped with its reason. */
+  const guarded = (key: string, what: string, fn: () => void) => {
+    try {
+      fn();
+    } catch (e) {
+      if (isDbBusy(e)) throw e;
+      skip(key, `${what} could not be saved (${errorText(e)}); not imported`);
+    }
+  };
+
+  const importPost = (account: string, p: GamePostRecord) => {
+    if (!nonEmpty(p.id)) return;
+    const key = `post:${p.id}`;
+    if (
+      !nonEmpty(p.character) || !isNum(p.at) || !isNum(p.itemID) || !isNum(p.qty) || p.qty < 1 || !isNum(p.unitPrice) ||
+      !isNum(p.duration) || !isStr(p.name) || !isStr(p.link)
+    ) return skip(key, "post record is incomplete or has a bad number; not imported");
+    const house = salesHouse(p.ahFaction, p.region, p.ruleset);
+    if (typeof house === "string") return skip(key, house);
+    guarded(key, "post", () => {
+      const row: PostRow = {
+        postId: p.id, account, character: p.character, house: house.id, atMs: p.at * 1000, itemId: p.itemID,
+        // Read per item id: gear versions of one item are not told apart.
+        itemKey: String(p.itemID), itemName: p.name, link: p.link, quantity: p.qty, unitPrice: p.unitPrice, duration: p.duration,
+        deposit: optNum(p.deposit), auctionId: optNum(p.auctionID), commodity: p.commodity === true,
+      };
+      if (store.sales.savePost(row)) result.sales.posts++;
+    });
+  };
+
+  const importMailFile = (path: string, account: string, mails: GameMailRecord[]) => {
+    const rows: MailRow[] = [];
+    for (const m of mails) {
+      const key = `mail:${String(m.character)}|${String(m.kind)}|${String(m.item)}|${String(m.count)}|${String(m.money)}|${String(m.sentAt)}`;
+      if (
+        !nonEmpty(m.character) || !MAIL_KINDS.has(m.kind) || !isStr(m.item) || !isNum(m.count) || m.count < 1 || !isNum(m.money) ||
+        !isNum(m.sentAt)
+      ) {
+        skip(key, "mail record is incomplete or has a bad value; not imported");
+        continue;
+      }
+      const house = salesHouse(m.faction, m.region, m.ruleset);
+      if (typeof house === "string") {
+        skip(key, house);
+        continue;
+      }
+      rows.push({
+        account, character: m.character, kind: m.kind, itemName: m.item, count: m.count, money: m.money, sentMs: m.sentAt * 1000,
+        house: house.id, itemId: optNum(m.itemID), link: optStr(m.link), other: optStr(m.other), bid: optNum(m.bid), buyout: optNum(m.buyout),
+        deposit: optNum(m.deposit), cut: optNum(m.cut), invoice: m.invoice === true, firstSeenMs: (isNum(m.seenAt) ? m.seenAt : m.sentAt) * 1000,
+      });
+    }
+    if (rows.length === 0) return;
+    guarded(`mail-read:${path}`, "mail", () => {
+      const r = store.sales.saveMailRead(account, rows);
+      result.sales.mail += r.added + r.filled;
+    });
+  };
+
+  const importOwned = (account: string, ow: GameOwnedRecord) => {
+    const key = `owned:${String(ow.character)}`;
+    if (!nonEmpty(ow.character) || !isNum(ow.at) || !Array.isArray(ow.items)) return skip(key, "owned record is incomplete; not imported");
+    const house = salesHouse(ow.ahFaction, ow.region, ow.ruleset);
+    if (typeof house === "string") return skip(key, house);
+    const items: OwnedRow[] = [];
+    for (const it of ow.items) {
+      if (!it || !isNum(it.id) || !isNum(it.itemID) || !isNum(it.qty) || it.qty < 1 || !isNum(it.status)) continue;
+      items.push({
+        auctionId: it.id, itemId: it.itemID, itemKey: String(it.itemID), quantity: it.qty, buyout: optNum(it.buyout), bid: optNum(it.bid),
+        timeLeftS: optNum(it.timeLeftS), status: it.status,
+      });
+    }
+    guarded(key, "owned list", () => {
+      if (store.sales.replaceOwned(account, ow.character, house.id, ow.at * 1000, items)) result.sales.owned++;
+    });
+  };
+
+  const importCharacters = (account: string, chars: GameCharacterRecord[]) => {
+    const known = new Map(store.sales.characters().filter((c) => c.account === account).map((c) => [c.name, c.surname]));
+    for (const c of chars) {
+      if (!nonEmpty(c.name) || !isStr(c.surname) || !isNum(c.at)) continue;
+      guarded(`character:${c.name}`, "character", () => {
+        store.sales.noteCharacter(account, c.name, c.surname, c.at * 1000);
+        if (known.get(c.name) !== c.surname) result.sales.characters++;
+        known.set(c.name, c.surname);
+      });
+    }
+  };
+
   for (const f of o.files ?? saveFileStats(o.wowDir)) {
     const key = fileKey(f);
     const sig = fileSig(f);
@@ -293,6 +409,11 @@ export function importGameScans(o: GameImportOptions): GameImportResult {
       if (typeof cap.id !== "string" || !cap.id) continue;
       importCapture(cap);
     }
+    const account = accountOf(f.path);
+    for (const p of parsed.posts) importPost(account, p);
+    importMailFile(f.path, account, parsed.mail);
+    for (const ow of parsed.owned) importOwned(account, ow);
+    importCharacters(account, parsed.characters);
     store.setMeta(key, sig);
   }
 

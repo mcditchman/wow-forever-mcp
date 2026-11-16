@@ -139,7 +139,7 @@ test("gameImportSummary: faction capitalised, age in minutes", () => {
   const r = {
     imported: [{ house: { id: 114, name: "blackwater", faction: "horde" as const, set: 1, ruleset: null }, scanId: "s1", atMs: T0 - 2 * MIN, auctions: 190944, character: "Bob" }],
     skipped: [{ scanId: "s2", reason: "incomplete" }],
-    captures: [], learned: 0,
+    captures: [], learned: 0, sales: { posts: 0, mail: 0, owned: 0, characters: 0 },
   };
   const s = gameImportSummary(r, T0);
   assert.deepEqual(s.imported, [{ faction: "Horde", house: 114, auctions: 190944, ageMin: 2 }]);
@@ -152,7 +152,7 @@ test("gameImportSummary: captures carry faction, house, items, age, partial and 
   const house = { id: 114, name: "blackwater", faction: "horde" as const, set: 1, ruleset: null };
   const r = {
     imported: [],
-    skipped: [], learned: 0,
+    skipped: [], learned: 0, sales: { posts: 0, mail: 0, owned: 0, characters: 0 },
     captures: [
       { house, captureId: "c1", atMs: T0 - 3 * MIN, items: 1234, coverage: "partial" as const, setAside: 9, gearSetAside: 7, character: "Bob" },
       { house, captureId: "c2", atMs: T0 - 1 * MIN, items: 50, coverage: "full" as const, setAside: 2, gearSetAside: 0, character: "Bob" },
@@ -162,4 +162,9 @@ test("gameImportSummary: captures carry faction, house, items, age, partial and 
     { faction: "Horde", house: 114, items: 1234, ageMin: 3, partial: true, gearNotMatched: 7 },
     { faction: "Horde", house: 114, items: 50, ageMin: 1, partial: false, gearNotMatched: 0 },
   ]);
+});
+
+test("gameImportSummary has sales counts", () => {
+  const r = { imported: [], skipped: [], captures: [], learned: 0, sales: { posts: 3, mail: 5, owned: 2, characters: 1 } };
+  assert.deepEqual(gameImportSummary(r, T0).sales, { posts: 3, mail: 5 });
 });

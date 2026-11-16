@@ -312,6 +312,12 @@ function Finish-Collect {
           Write-TrayLog $msg
         }
       }
+      # An older collect.js prints no sales record.
+      if ($null -ne $s.sales) {
+        if ([int]$s.sales.posts -gt 0 -or [int]$s.sales.mail -gt 0) {
+          Write-TrayLog ("Imported sales record $Dot {0} posts $Dot {1} mail" -f $s.sales.posts, $s.sales.mail)
+        }
+      }
     }
     return
   }

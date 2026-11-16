@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { changedSaveFiles, findSaveFiles, importGameScans } from "./gameImport.js";
+import { accountOf, changedSaveFiles, findSaveFiles, importGameScans } from "./gameImport.js";
 import type { GameCaptureRecord, GameScanRecord } from "./gameFormat.js";
 import type { HouseInfo } from "./houses.js";
 import { AuctionStore } from "./store.js";
@@ -123,7 +123,7 @@ test("imports finished scans from every account folder once", () => {
     assert.equal(store.lastGameScan(114)?.character, "Zug");
 
     const again = run();
-    assert.deepEqual(again, { imported: [], skipped: [], captures: [], learned: 0 });
+    assert.deepEqual(again, { imported: [], skipped: [], captures: [], learned: 0, sales: { posts: 0, mail: 0, owned: 0, characters: 0 } });
     assert.deepEqual(logs, []);
   });
 });
@@ -220,7 +220,7 @@ test("a truncated file is retried later without logging", () => {
   withWow(({ store, logs, write, run }) => {
     const full = savedVariables([scan({ id: "s1" })]);
     const path = write("A", full.slice(0, full.indexOf('["data"]') + 3));
-    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0 });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0, sales: { posts: 0, mail: 0, owned: 0, characters: 0 } });
     assert.deepEqual(logs, []);
     assert.equal(store.getMeta(`game_file:${path}`), undefined);
 
@@ -233,9 +233,9 @@ test("a truncated file is retried later without logging", () => {
 test("a corrupt file is logged once and not re-read until it changes", () => {
   withWow(({ logs, write, run }) => {
     write("A", "WOWFOREVERMCP_DB = { oops }\n");
-    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0 });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0, sales: { posts: 0, mail: 0, owned: 0, characters: 0 } });
     assert.equal(logs.length, 1);
-    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0 });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0, sales: { posts: 0, mail: 0, owned: 0, characters: 0 } });
     assert.equal(logs.length, 1);
 
     write("A", savedVariables([scan({ id: "s1" })]));
@@ -254,7 +254,7 @@ test("an unchanged file is not read again", () => {
     writeFileSync(path, "x".repeat(Buffer.byteLength(text)));
     utimesSync(path, t, t);
     assert.equal(statSync(path).size, Buffer.byteLength(text));
-    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0 });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0, sales: { posts: 0, mail: 0, owned: 0, characters: 0 } });
     assert.deepEqual(logs, []);
   });
 });
@@ -263,7 +263,7 @@ test("a .bak alone is ignored", () => {
   withWow(({ wowDir, logs, write, run }) => {
     write("A", savedVariables([scan()]), "WoWForeverMCP.lua.bak");
     assert.deepEqual(findSaveFiles(wowDir), []);
-    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0 });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0, sales: { posts: 0, mail: 0, owned: 0, characters: 0 } });
     assert.deepEqual(logs, []);
   });
 });
@@ -271,7 +271,7 @@ test("a .bak alone is ignored", () => {
 test("missing WoW dir returns nothing quietly", () => {
   withWow(({ wowDir, logs, run }) => {
     assert.deepEqual(findSaveFiles(wowDir), []);
-    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0 });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0, sales: { posts: 0, mail: 0, owned: 0, characters: 0 } });
     assert.deepEqual(logs, []);
   });
 });
@@ -293,8 +293,8 @@ test("a save file locked for a moment is retried, and logged once per file versi
       const locked = () => {
         throw Object.assign(new Error(`${code}: resource busy or locked, open 'x'`), { code });
       };
-      assert.deepEqual(run({ readFile: locked }), { imported: [], skipped: [], captures: [], learned: 0 }, code);
-      assert.deepEqual(run({ readFile: locked }), { imported: [], skipped: [], captures: [], learned: 0 }, code);
+      assert.deepEqual(run({ readFile: locked }), { imported: [], skipped: [], captures: [], learned: 0, sales: { posts: 0, mail: 0, owned: 0, characters: 0 } }, code);
+      assert.deepEqual(run({ readFile: locked }), { imported: [], skipped: [], captures: [], learned: 0, sales: { posts: 0, mail: 0, owned: 0, characters: 0 } }, code);
       assert.equal(logs.length, 1, code);
       assert.match(logs[0], new RegExp(`could not read .*${code}`));
       assert.equal(store.getMeta(`game_file:${path}`), undefined, code);
@@ -314,7 +314,7 @@ test("a scan that can't be saved is skipped and the file's later scans still imp
     assert.equal(store.hasGameScan("nan"), false);
     assert.notEqual(store.getMeta(`game_file:${path}`), undefined);
     assert.equal(logs.length, 1);
-    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0 });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0, sales: { posts: 0, mail: 0, owned: 0, characters: 0 } });
   });
 });
 
@@ -339,9 +339,9 @@ test("a locked database while saving a scan is thrown, not recorded as a skip", 
 test("a save file from a newer addon format is skipped, logged once", () => {
   withWow(({ wowDir, store, logs, write, run }) => {
     const path = write("A", savedVariables([scan({ id: "s1" })], 3));
-    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0 });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0, sales: { posts: 0, mail: 0, owned: 0, characters: 0 } });
     assert.deepEqual(logs, [`in-game scans: ${path} was written by a newer addon (format 3); update this server`]);
-    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0 });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0, sales: { posts: 0, mail: 0, owned: 0, characters: 0 } });
     assert.equal(logs.length, 1);
     assert.equal(store.hasGameScan("s1"), false);
     assert.deepEqual(changedSaveFiles(store, wowDir).changed, []);
@@ -558,5 +558,145 @@ test("learned counts only new or changed entries", () => {
     store.setMeta("suffix_bonus_map", JSON.stringify({ 14299: 12720 }));
     write("A", savedVariables([], 2, [capture({ id: "g4", coverage: "full", data: gearRows })]));
     assert.equal(run().learned, 0);
+  });
+});
+
+// ---- the sales record ----
+
+/** A save file holding only the sales-record tables (nested tables allowed), version 2. */
+function salesFile(extra: Record<string, object[]>): string {
+  const lua = (v: unknown, ind: string): string => {
+    if (Array.isArray(v)) return `{\n${v.map((x) => `${ind}\t${lua(x, ind + "\t")},`).join("\n")}\n${ind}}`;
+    if (v && typeof v === "object") return `{\n${Object.entries(v).map(([k, x]) => `${ind}\t["${k}"] = ${lua(x, ind + "\t")},`).join("\n")}\n${ind}}`;
+    return luaValue(v);
+  };
+  const body = Object.entries(extra).map(([k, rows]) => `\t["${k}"] = ${lua(rows, "\t")},\n`).join("");
+  return `WOWFOREVERMCP_DB = {\n\t["version"] = 2,\n\t["scans"] = {\n\t},\n${body}}\n`;
+}
+
+const post = (over: Record<string, unknown> = {}) => ({
+  id: "p1", at: END_S - 300, character: "Zug", itemID: 2840, rawKey: "2840:0:0:0", link: "|Hitem:2840|h[Copper Bar]|h", name: "Copper Bar",
+  qty: 20, unitPrice: 55, duration: 2, deposit: 11, auctionID: 77, commodity: true, ahFaction: "Horde", region: "us", ruleset: "normal", ...over,
+});
+const mail = (over: Record<string, unknown> = {}) => ({
+  kind: "sold", character: "Zug", item: "Copper Bar", count: 20, money: 1000, sentAt: END_S - 200, seenAt: END_S - 100,
+  itemID: 2840, cut: 50, invoice: true, faction: "Horde", region: "us", ruleset: "normal", ...over,
+});
+const owned = (over: Record<string, unknown> = {}) => ({
+  character: "Zug", at: END_S - 50, ahFaction: "Horde", region: "us", ruleset: "normal",
+  items: [{ id: 77, itemID: 2840, rawKey: "2840:0:0:0", qty: 20, buyout: 55, timeLeftS: 3600, status: 0 }], ...over,
+});
+const toon = { name: "Zug", surname: "Orc", faction: "Horde", at: END_S - 10 };
+
+test("accountOf is the folder after Account", () => {
+  assert.equal(accountOf("C:\\wow\\_forever_\\WTF\\Account\\ACC1\\SavedVariables\\WoWForeverMCP.lua"), "ACC1");
+  assert.equal(accountOf("/x/WTF/Account/ACC2/SavedVariables/WoWForeverMCP.lua"), "ACC2");
+});
+
+test("imports posts and mail into the character's house", () => {
+  withWow(({ store, write, run }) => {
+    write("ACC1", salesFile({ posts: [post()], mail: [mail()], owned: [owned()], characters: [toon] }));
+    const r = run();
+    assert.deepEqual(r.sales, { posts: 1, mail: 1, owned: 1, characters: 1 });
+    const p = store.sales.posts();
+    assert.equal(p.length, 1);
+    assert.equal(p[0].house, 114);
+    assert.equal(p[0].account, "ACC1");
+    assert.equal(p[0].itemKey, "2840");
+    assert.equal(p[0].unitPrice, 55);
+    assert.equal(p[0].commodity, true);
+    const m = store.sales.mail();
+    assert.equal(m.length, 1);
+    assert.equal(m[0].house, 114);
+    assert.equal(m[0].kind, "sold");
+    assert.equal(m[0].money, 1000);
+    const o = store.sales.owned();
+    assert.equal(o.length, 1);
+    assert.equal(o[0].house, 114);
+    assert.equal(o[0].items[0].auctionId, 77);
+    assert.deepEqual(store.sales.characters(), [{ account: "ACC1", name: "Zug", surname: "Orc" }]);
+  });
+});
+
+test("an Alliance post maps to the Alliance house", () => {
+  withWow(({ store, write, run }) => {
+    write("ACC1", salesFile({ posts: [post({ ahFaction: "Alliance" })], mail: [mail({ faction: "Alliance" })] }));
+    run();
+    assert.equal(store.sales.posts()[0].house, 111);
+    assert.equal(store.sales.mail()[0].house, 111);
+  });
+});
+
+test("the same file read twice adds nothing", () => {
+  withWow(({ store, write, run }) => {
+    const path = write("ACC1", salesFile({ posts: [post()], mail: [mail()], owned: [owned()], characters: [toon] }));
+    run();
+    store.setMeta(`game_file:${path}`, "stale"); // force a second read of the same content
+    const again = run();
+    assert.deepEqual(again.sales, { posts: 0, mail: 0, owned: 0, characters: 0 });
+    assert.equal(store.sales.posts().length, 1);
+    assert.equal(store.sales.mail().length, 1);
+  });
+});
+
+test("a file already read as f2 is read again once", () => {
+  withWow(({ store, wowDir, write, run }) => {
+    const path = write("ACC1", salesFile({ posts: [post()] }));
+    const st = statSync(path);
+    store.setMeta(`game_file:${path}`, `${st.mtimeMs}:${st.size}:f2`);
+    assert.equal(changedSaveFiles(store, wowDir).changed.length, 1);
+    assert.equal(run().sales.posts, 1);
+    assert.equal(run().sales.posts, 0);
+    assert.equal(changedSaveFiles(store, wowDir).changed.length, 0);
+  });
+});
+
+test("an unmapped record is skipped with a reason, once", () => {
+  withWow(({ store, write, run, logs }) => {
+    const path = write("ACC1", salesFile({ posts: [post({ region: "eu" })], mail: [mail({ ruleset: "hardcore" })], owned: [owned({ ahFaction: "Orc" })] }));
+    const r = run();
+    assert.deepEqual(r.sales, { posts: 0, mail: 0, owned: 0, characters: 0 });
+    assert.equal(r.skipped.length, 3);
+    assert.ok(r.skipped.some((k) => /region eu/.test(k.reason)));
+    assert.equal(logs.filter((l) => /skipped/.test(l)).length, 3);
+    store.setMeta(`game_file:${path}`, "stale");
+    const again = run();
+    assert.equal(again.skipped.length, 0);
+    assert.equal(logs.filter((l) => /skipped/.test(l)).length, 3);
+    assert.equal(store.sales.posts().length, 0);
+  });
+});
+
+test("invalid fields are skipped, valid records beside them still import", () => {
+  withWow(({ store, write, run }) => {
+    write("ACC1", salesFile({
+      posts: [post({ id: "bad1", character: "" }), post({ id: "bad2", qty: 0 }), post({ id: "bad3", unitPrice: "x" }), post({ id: "ok" })],
+      mail: [mail({ kind: "weird" }), mail({ count: 0 }), mail({ money: "lots" }), mail({ character: "" }), mail({ sentAt: "soon" }), mail()],
+      owned: [owned({ character: "" }), owned({ items: [{ id: 1, itemID: 5, qty: 0, status: 0 }, { id: 2, itemID: 6, qty: 3, status: 0 }] })],
+    }));
+    const r = run();
+    assert.deepEqual(store.sales.posts().map((p) => p.postId), ["ok"]);
+    assert.equal(store.sales.mail().length, 1);
+    assert.equal(r.sales.owned, 1);
+    assert.equal(store.sales.owned()[0].items.length, 1);
+    assert.ok(r.skipped.length >= 8);
+  });
+});
+
+test("equal mails sent at once stay separate entries", () => {
+  withWow(({ store, write, run }) => {
+    write("ACC1", salesFile({ mail: [mail(), mail(), mail()] }));
+    assert.equal(run().sales.mail, 3);
+    assert.equal(store.sales.mail().length, 3);
+  });
+});
+
+test("a locked database while saving the record is thrown", () => {
+  withWow(({ store, write, run }) => {
+    write("ACC1", salesFile({ posts: [post()] }));
+    store.sales.savePost = () => {
+      throw Object.assign(new Error("database is locked"), { errcode: 5 });
+    };
+    assert.throws(() => run(), /locked/);
   });
 });
