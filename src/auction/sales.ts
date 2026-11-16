@@ -123,6 +123,7 @@ export interface CostedSale extends Outcome {
   method: "paid" | "mats" | "none";
   cost: number | null;
   costPartial?: string[];
+  vendorEstimated?: string[];
   recipe?: string;
   proceeds: number;
 }
@@ -140,6 +141,10 @@ function sameItem(
 }
 
 /**
+ * `craft` returns the cost of ONE unit of the product (one craft's reagent cost divided by the units the
+ * recipe makes), for one house.
+ * A sale without an invoice is never costed: its money includes the returned deposit and its count may be 1
+ * for a whole stack. It gets method "none" and consumes no purchases.
  * Sales are costed in time order, so purchases are consumed oldest first across sales. A flip needs the
  * purchases to cover the whole count; otherwise nothing is consumed. The result is in time order.
  */
@@ -157,6 +162,10 @@ export function costSales(
   for (const i of order) {
     const s = sold[i];
     const proceeds = proceedsOf(s);
+    if (!s.invoice) {
+      out.push({ ...s, method: "none", cost: null, proceeds });
+      continue;
+    }
     const cand = pool.filter(
       (x) => x.left > 0 && x.p.sentMs >= s.sentMs - FLIP_DAYS * DAY && x.p.sentMs <= s.sentMs && sameItem(x.p, s),
     );
@@ -174,10 +183,11 @@ export function costSales(
       continue;
     }
     const c = s.itemId === null ? undefined : craft(s.itemId, Math.floor(s.sentMs / DAY) * DAY);
+    const vend = c && c.vendorEstimated.length > 0 ? { vendorEstimated: [...c.vendorEstimated] } : {};
     if (c && c.missing.length > 0) {
-      out.push({ ...s, method: "mats", cost: null, costPartial: c.missing, recipe: c.recipe, proceeds });
+      out.push({ ...s, method: "mats", cost: null, costPartial: [...c.missing], ...vend, recipe: c.recipe, proceeds });
     } else if (c && c.cost !== null) {
-      out.push({ ...s, method: "mats", cost: Math.round(c.cost * s.count), recipe: c.recipe, proceeds });
+      out.push({ ...s, method: "mats", cost: Math.round(c.cost * s.count), ...vend, recipe: c.recipe, proceeds });
     } else {
       out.push({ ...s, method: "none", cost: null, proceeds });
     }

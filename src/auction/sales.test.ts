@@ -162,6 +162,24 @@ test("cost: proceeds without an invoice are the money", () => {
   assert.equal(c[0].proceeds, 480);
 });
 
+test("cost: an invoice-less sale is none, consumes nothing and stays out of profit", () => {
+  const noInv = sold({ invoice: false, buyout: null, cut: null, money: 480, count: 1, sentMs: T0 });
+  const c = costSales([noInv, sold({ sentMs: T0 + 1000 })], [buy()], noCraft);
+  assert.equal(c[0].method, "none");
+  assert.equal(c[0].cost, null);
+  assert.equal(c[1].method, "paid");
+  assert.equal(c[1].cost, 500);
+  const t = ledger(c, [], [], "item").totals;
+  assert.equal(t.no_cost_sales, 1);
+  assert.equal(t.no_cost_proceeds, 480);
+  assert.equal(t.estimated_profit, 475 - 500);
+});
+
+test("cost: a craft marks vendor-priced reagents, copying the arrays", () => {
+  const c = costSales([sold()], [], () => ({ cost: 10, missing: [], vendorEstimated: ["Thread"], recipe: "R" }));
+  assert.deepEqual(c[0].vendorEstimated, ["Thread"]);
+});
+
 test("totals: profit leaves out no-cost and partial sales", () => {
   const ps = [buy({ paid: 400 })];
   const craft = (id: number): CraftCost | undefined =>
