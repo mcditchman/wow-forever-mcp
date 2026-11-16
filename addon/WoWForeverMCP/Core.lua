@@ -8,8 +8,10 @@ local ADDON = ...
 local COOLDOWN = 15 * 60 -- the game gives the full copy once every 15 minutes
 local ASK_WAIT = 20      -- seconds without REPLICATE_ITEM_LIST_UPDATE after asking: the game said "not now"
 local CHUNK = 500        -- auctions read per frame
-local LOAD_WAIT = 10     -- seconds, in total, to wait for auctions whose item isn't loaded yet
-local RETRY_EVERY = 1    -- seconds between passes over those auctions
+local RETRY_EVERY = 1    -- seconds between passes over auctions whose item isn't loaded yet
+local RE_REQUEST = 5     -- seconds without progress before asking for their item info again
+local NOTE_EVERY = 15    -- seconds between "still loading" lines (chat setting All)
+-- How long to wait for item info: WFM.LoadWait (Settings.lua).
 local SAME_COPY = 120    -- another REPLICATE_ITEM_LIST_UPDATE this soon is the same copy again
 local DB_VERSION = 1
 
@@ -332,14 +334,26 @@ local function Unloaded(r)
   return #r.still + (#r.pending - r.cursor + 1)
 end
 
+-- Auctions waiting for item info once the first pass is over (nil before).
+local function Waiting(r)
+  if r.next >= r.total then
+    return Unloaded(r)
+  end
+  return nil
+end
+
+-- At most this many auctions may stay unloaded in a finished scan.
+local function Allowed(r)
+  return math.max(50, math.floor(r.total * 0.01))
+end
+
 local function Finish(ahStillOpen)
   local r = read
   read = nil
   reader:SetScript("OnUpdate", nil)
   local unloaded = Unloaded(r)
   local done = r.next - unloaded
-  local finished = ahStillOpen and r.next >= r.total
-    and unloaded <= math.max(50, math.floor(r.total * 0.01))
+  local finished = ahStillOpen and r.next >= r.total and unloaded <= Allowed(r)
   local rec = r.record
   rec.endedAt = ServerTime()
   rec.finished = finished
@@ -352,7 +366,11 @@ local function Finish(ahStillOpen)
   WFM.TrimScans(scans, db.settings.keep)
   session.unsent = session.unsent + 1
   local seconds = GetTime() - r.clock
-  session.lastRead = { total = r.total, noBuyout = r.noBuyout, seconds = seconds }
+  session.lastRead = {
+    total = r.total, noBuyout = r.noBuyout, seconds = seconds,
+    firstPassUnloaded = r.firstPassUnloaded or 0,
+    loadSeconds = r.loadStart and (GetTime() - r.loadStart) or 0,
+  }
   if finished then
     local items = 0
     for _ in pairs(r.agg.items) do
@@ -360,8 +378,11 @@ local function Finish(ahStillOpen)
     end
     Say(string.format("scanned %s items / %s auctions in %.1f s. /wf send to update Claude",
       Num(items), Num(rec.auctions), seconds))
+  elseif ahStillOpen then
+    Say(string.format("scan stopped: the game didn't send item info for %s of %s auctions, so it won't be sent. The next scan is faster (the items are cached now)",
+      Num(unloaded), Num(r.total)))
   else
-    Say(string.format("scan cut short (%s/%s); it won't be sent", Num(done), Num(r.total)))
+    Say(string.format("the auction house closed while reading (%s/%s); this scan won't be sent", Num(done), Num(r.total)))
   end
   Changed()
 end
@@ -386,22 +407,43 @@ local function Step()
     end
     r.next = last + 1
     if r.next >= r.total then
-      r.loadUntil = GetTime() + LOAD_WAIT
-      r.retryAt = GetTime() + RETRY_EVERY
+      local now = GetTime()
+      r.loadStart, r.progressAt, r.requestedAt = now, now, now
+      r.retryAt = now + RETRY_EVERY
+      r.noteAt = now + NOTE_EVERY
+      r.firstPassUnloaded = Unloaded(r)
+      if r.firstPassUnloaded > Allowed(r) then
+        Say(string.format("read %s auctions; waiting for the game to send item info for %s more (up to 3 min, keep the auction house open)",
+          Num(r.next - r.firstPassUnloaded), Num(r.firstPassUnloaded)))
+      end
+      Changed()
     end
     return
   end
-  if Unloaded(r) == 0 or GetTime() >= r.loadUntil then
+  local now = GetTime()
+  if WFM.LoadWait({ unloaded = Unloaded(r), startedAt = r.loadStart, progressAt = r.progressAt }, now) ~= "wait" then
     Finish(true)
     return
   end
-  if r.cursor == 1 and GetTime() < r.retryAt then
-    return
+  if now >= r.noteAt then
+    r.noteAt = now + NOTE_EVERY
+    Say(string.format("still loading item info: %s auctions left", Num(Unloaded(r))), "progress")
+  end
+  if r.cursor == 1 then
+    if now < r.retryAt then
+      return
+    end
+    -- The game may drop item requests: after a quiet spell, ask again for what's still missing.
+    if now - r.progressAt >= RE_REQUEST and now - r.requestedAt >= RE_REQUEST then
+      r.requested, r.requestedAt = {}, now
+    end
   end
   local last = math.min(#r.pending, r.cursor + CHUNK - 1)
   for i = r.cursor, last do
     local index = r.pending[i]
-    if not ReadSafely(r, index) then
+    if ReadSafely(r, index) then
+      r.progressAt = now
+    else
       r.still[#r.still + 1] = index
     end
   end
@@ -441,7 +483,8 @@ local function StartRead()
     clock = GetTime(),
   }
   sendAnyway = false
-  Say(string.format("scanning the %s AH\226\128\166", record.ahFaction), "progress") -- "…"
+  Say(string.format("scanning the %s AH: %s auctions\226\128\166 (keep it open until \"scanned\")", -- "…"
+    record.ahFaction, Num(total)))
   reader:SetScript("OnUpdate", Step)
   return true
 end
@@ -585,12 +628,14 @@ local function StatusLines()
   Add(string.format("unsent scans %.0f (kept %.0f of %.0f) · next full scan allowed in %s · auto scan in %s · last ask: %s",
     math.min(session.unsent, #scans), #scans, db.settings.keep, MinSec(CooldownLeft()), MinSec(AutoLeft()), session.lastAsk))
   if read then
-    Add(string.format("reading now: %s/%s", Num(read.next), Num(read.total)))
+    local waiting = Waiting(read)
+    Add(string.format("reading now: %s/%s%s", Num(read.next), Num(read.total),
+      waiting and string.format(", loading item info for %s", Num(waiting)) or ""))
   end
   local lr = session.lastRead
   if lr then
-    Add(string.format("this session's last read: %s in the game's copy, %s without buyout, %.1f s",
-      Num(lr.total), Num(lr.noBuyout), lr.seconds))
+    Add(string.format("this session's last read: %s in the game's copy, %s without buyout, %.1f s (%s needed item info, waited %.0f s)",
+      Num(lr.total), Num(lr.noBuyout), lr.seconds, Num(lr.firstPassUnloaded), lr.loadSeconds))
   end
   local label, source, rules = Ruleset()
   local parts = {}
@@ -663,7 +708,7 @@ function WFM.PanelStatusLines()
     now = time(),
     unsent = math.min(session.unsent, #scans),
     cooldownLeft = CooldownLeft(),
-    reading = read and { next = read.next, total = read.total } or nil,
+    reading = read and { next = read.next, total = read.total, waiting = Waiting(read) } or nil,
   })
 end
 WFM.ScanNow = ManualScan

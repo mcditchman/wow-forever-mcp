@@ -236,3 +236,20 @@ test("PanelStatus gives the compact status lines", () => {
   assert.equal(runSettings(`return WFM.AgeText(45)`), "45 s ago");
   assert.equal(runSettings(`return WFM.Thousands(1234567) .. WFM.Thousands(12)`), "1,234,56712");
 });
+
+test("LoadWait keeps waiting while item info arrives, and stops when it stalls or runs too long", () => {
+  const w = (unloaded: number, progressAt: number, now: number) =>
+    runSettings(`return WFM.LoadWait({ unloaded = ${unloaded}, startedAt = 0, progressAt = ${progressAt} }, ${now})`);
+  assert.equal(w(0, 0, 5), "done");
+  assert.equal(w(33667, 10, 25), "wait"); // 15 s since the last item loaded
+  assert.equal(w(33667, 10, 30), "stalled"); // 20 s without progress
+  assert.equal(w(100, 170, 175), "wait");
+  assert.equal(w(100, 179, 180), "stalled"); // 3 min in all
+});
+
+test("PanelStatus says when the read is waiting for item info", () => {
+  assert.equal(
+    runSettings(`local l = WFM.PanelStatus({ now = 1000, unsent = 0, cooldownLeft = 0, reading = { next = 221385, total = 221385, waiting = 33667 } }) return l[4]`),
+    "Reading now: 221,385/221,385 · loading item info, 33,667 left",
+  );
+});

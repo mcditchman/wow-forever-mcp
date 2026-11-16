@@ -67,7 +67,8 @@ function WFM.TrimScans(scans, keep)
   end
 end
 
--- kind: "progress" (scan under way), "result" (a scan's outcome, problems) or "reply" (to a slash command).
+-- kind: "progress" (updates while a scan runs), "result" (a scan starting, its outcome, problems)
+-- or "reply" (to a slash command).
 function WFM.ChatAllows(chat, kind)
   if kind == "reply" or chat == "all" then
     return true
@@ -97,7 +98,7 @@ function WFM.AgeText(seconds)
 end
 
 -- The panel's status lines. info = { last = scan record or nil, now = time(), unsent = n,
--- cooldownLeft = seconds, reading = { next, total } or nil }.
+-- cooldownLeft = seconds, reading = { next, total, waiting = auctions whose item info is loading } or nil }.
 function WFM.PanelStatus(info)
   local lines = {}
   local last = info.last
@@ -110,8 +111,29 @@ function WFM.PanelStatus(info)
   lines[2] = string.format("Unsent scans: %.0f   (/wf send or the button below)", info.unsent)
   local left = info.cooldownLeft or 0
   lines[3] = "Next full scan allowed in: " .. (left > 0 and string.format("%.0f min", math.ceil(left / 60)) or "now")
-  if info.reading then
-    lines[4] = string.format("Reading now: %s/%s", WFM.Thousands(info.reading.next), WFM.Thousands(info.reading.total))
+  local r = info.reading
+  if r then
+    lines[4] = string.format("Reading now: %s/%s", WFM.Thousands(r.next), WFM.Thousands(r.total))
+    if r.waiting then
+      lines[4] = lines[4] .. string.format(" \194\183 loading item info, %s left", WFM.Thousands(r.waiting))
+    end
   end
   return lines
+end
+
+-- After the first pass over the game's copy, the game still has to send item info for auctions
+-- whose item this client hasn't seen; tens of thousands can take well over 10 s. Keep waiting while
+-- it arrives. w = { unloaded = auctions left, startedAt = when the wait began, progressAt = when an
+-- auction last loaded }. Returns "done", "wait" or "stalled".
+local LOAD_STALL = 20 -- seconds without a newly loaded auction
+local LOAD_MAX = 180  -- seconds in all
+
+function WFM.LoadWait(w, now)
+  if w.unloaded <= 0 then
+    return "done"
+  end
+  if now - w.progressAt >= LOAD_STALL or now - w.startedAt >= LOAD_MAX then
+    return "stalled"
+  end
+  return "wait"
 end
