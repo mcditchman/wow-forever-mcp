@@ -121,6 +121,28 @@ Only finished captures from rulesets with a confirmed house set are imported. To
 
 **Random-stat gear** ("of the Bear" and similar) is matched automatically. The server learns which in-game version is which Blizzard version from full captures (a complete read of the auction house: a Cheapest scan, or another addon's whole-auction-house scan such as AuctionDetonator's sniff) taken within an hour of a Blizzard snapshot. A few searches never teach it. Until it has learned a version, that version's in-game price is skipped.
 
+## Sales record and sell speed
+
+Blizzard's data only shows what is listed now, so Claude learns how fast items sell in two ways.
+
+**Market estimate.** The collector compares each hourly snapshot with the one before it and counts listings that disappeared, using their time-left bands. Each figure is labeled: "left the AH: an estimate. Cancels count in it, and listings bought within an hour of posting don't." It is kept as long as the hourly history (`AH_HOURLY_DAYS`, `AH_DAILY_DAYS`). `get_auction_houses` shows its status in `left_ah_estimate`.
+
+**Your own record.** With the addon installed, it writes down what you post, reads your auction house mail (sold, bought, expired, cancelled) without taking it, and notes your open listings when you open the Auctions tab. The `Record my auctions and AH mail` setting turns this on or off, and the WF window shows `Sales record: N new since last send`. It travels with **Send to Claude** like the scans, and the tray logs "Imported sales record · N posts · N mail". Without the tray, the next auction tool call imports it.
+
+`/wf spike` is a read-only diagnostic. It prints and saves what the game reports about AH mail, post hooks, owned auctions and character names, and `/wf spike reset` clears the saved lines. It changes nothing.
+
+**Your characters.** Set `WOW_CHARACTERS` in `.env` to `Name Surname, Name Surname`. Claude uses it for the record and to know which recipes your characters can craft.
+
+**Tools.**
+- `get_sales_record` shows what you sold and bought, AH cut, deposits lost, estimated cost and profit, per item, day or character, per house, plus the share of your listings that sold, median time to sell and your open listings.
+- `get_market_report` compares up to 25 items over a window (default 30 days): prices now and at the start, daily medians, quantity listed and how fast each leaves the AH. Use `search_items` first to find groups like ores.
+- Item results also carry `sells`, how fast the item sells. It is yours when you have 3 or more listings of it in the last 30 days on that house, otherwise the market estimate.
+
+**How profit is costed.** A sale's cost is one of:
+- **Flip:** what you paid, when you bought the same item within the last 14 days and that purchase covers the whole count sold.
+- **Craft:** the reagents at that day's median price, per unit, using the cheapest recipe that a character in `WOW_CHARACTERS` knows.
+- **No known cost:** anything else, and every sale without full invoice data. These are counted apart and never added to profit.
+
 ## Settings
 
 Set these in `.env` (see `.env.example`). Restart Claude after editing, because chat can't change them.
@@ -186,7 +208,7 @@ Nothing else is installed: no global packages, services or registry entries beyo
 ## Known limitations
 
 - **House-to-set mapping is unconfirmed.** Which set of houses belongs to your ruleset isn't documented. `auto` collects all three houses of one market set, picked once for your default character's faction (the set whose house for that faction had the most listings) and kept, and says so in `get_auction_houses`. If the prices look wrong, compare one against what you see in game and set `AH_HOUSES` to specific ids.
-- **No sales data.** Blizzard only exposes current listings, so the flip mode can't tell how fast something resells. It judges risk from supply and price stability instead.
+- **Sales data is partial.** Blizzard only exposes current listings, so market sell speed is an estimate (see [Sales record and sell speed](#sales-record-and-sell-speed)), and your own record only covers what the addon saw.
 - **The first leveling run per profession takes a few minutes.** Recipe skill-up levels come from ZugZugDB, which is rate-limited to one request every 2 seconds. The tool replies "loading", and later calls use the cache (30 days).
 - **Vendor reagent prices are estimates.** Reagents that only vendors sell (thread, flux and the like) are priced from an estimate, not from the auction house.
 - **History only exists from when you start collecting.** Deals and 7- and 30-day comparisons need days or weeks of data first.
