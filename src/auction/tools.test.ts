@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as fmt from "../format.js";
 import { clearHouseCache } from "./houses.js";
+import { LEFT_LABEL } from "./leftAh.js";
 import { AuctionStore, type CaptureMeta } from "./store.js";
 import {
   characterArg,
@@ -634,4 +635,21 @@ test("pricesFrom has no prefix when a newer capture's rows apply to no key", () 
   snap(store, now - 38 * MIN, [["2840", 900, 900]]);
   cheapestCapture(store, now, 2, {});
   assert.equal(pricesFrom(store, 113, now), "Blizzard snapshot, 38 min ago");
+});
+
+test("get_auction_houses shows the left-the-AH status with the label", async () => {
+  const { deps, store } = setup();
+  const empty = await handlersFor(deps)("get_auction_houses");
+  assert.deepEqual(empty.left_ah_estimate, {
+    label: LEFT_LABEL,
+    since: null,
+    intervals: 0,
+    skipped_long_gaps: 0,
+    bucket_check: { checked: 0, inconsistent: 0, by_transition: {} },
+  });
+  store.setMeta("left_long_gaps", "2");
+  store.setMeta("left_bucket_check", JSON.stringify({ "LONG>MEDIUM": [10, 0], "VERY_LONG>LONG": [8, 2] }));
+  const r = await handlersFor(deps)("get_auction_houses");
+  assert.equal(r.left_ah_estimate.skipped_long_gaps, 2);
+  assert.deepEqual(r.left_ah_estimate.bucket_check, { checked: 20, inconsistent: 2, by_transition: { "VERY_LONG>LONG": [8, 2] } });
 });

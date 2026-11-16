@@ -3,7 +3,8 @@ import type { BlizzardClient } from "../blizzard.js";
 import type { CollectorWorkerData } from "./collectorWorker.js";
 import type { AuctionConfig } from "./config.js";
 import { URL_RULESET } from "./houses.js";
-import { summarize } from "./summarize.js";
+import { compareSnapshots, toPrevAuctions } from "./leftAh.js";
+import { summarize, type RawListing } from "./summarize.js";
 import type { AuctionStore, Endpoint } from "./store.js";
 
 export interface CollectResult {
@@ -18,6 +19,32 @@ const LOG = "[wow-forever-mcp] collector:";
 
 const pathFor = (house: number, endpoint: Endpoint): string =>
   `/data/wow/ruleset/${URL_RULESET}/auctions/${house}${endpoint === "commodities" ? "/commodities" : ""}`;
+
+/**
+ * The left-the-AH step for a snapshot just saved as new: compares it with the stored previous one and stores the
+ * result (or "first" / "long gap"), always replacing the stored previous snapshot. No gap (the stored one is not older) stores nothing.
+ * May throw; collectOnce catches.
+ */
+export function recordLeft(
+  store: Pick<AuctionStore, "leftPrev" | "saveLeftInterval">,
+  house: number,
+  endpoint: Endpoint,
+  atMs: number,
+  auctions: RawListing[] | undefined,
+): void {
+  const current = toPrevAuctions(auctions);
+  const prev = store.leftPrev(house, endpoint);
+  if (prev === undefined) {
+    store.saveLeftInterval(house, endpoint, atMs, current, "first");
+    return;
+  }
+  const out = compareSnapshots(prev, Math.floor(atMs / 1000), current, endpoint);
+  if ("skip" in out) {
+    if (out.skip === "long gap") store.saveLeftInterval(house, endpoint, atMs, current, "long gap");
+    return;
+  }
+  store.saveLeftInterval(house, endpoint, atMs, current, out);
+}
 
 /**
  * Fetch each house's endpoints sequentially (one large body in memory at a time)
@@ -42,8 +69,16 @@ export async function collectOnce(
           results.push({ house, endpoint, status: "unchanged" });
           continue;
         }
-        const saved = store.saveSnapshot(house, endpoint, res.lastModified, summarize(res.data?.auctions));
+        const auctions = res.data?.auctions;
+        const saved = store.saveSnapshot(house, endpoint, res.lastModified, summarize(auctions));
         results.push({ house, endpoint, status: saved ? "new" : "duplicate" });
+        if (saved) {
+          try {
+            recordLeft(store, house, endpoint, res.lastModified, auctions);
+          } catch (e) {
+            console.error(`${LOG} left-AH comparison for house ${house} ${endpoint} failed: ${e instanceof Error ? e.message : String(e)}`);
+          }
+        }
       } catch (e) {
         const error = e instanceof Error ? e.message : String(e);
         console.error(`${LOG} house ${house} ${endpoint}: ${error}`);

@@ -11,6 +11,7 @@ import type { ItemNames } from "./items.js";
 import type { RecipeBook } from "./recipes.js";
 import { LAST_SKIPS, changedSaveFiles, findSaveFiles, importGameScans } from "./gameImport.js";
 import type { AuctionStore, CheapestOverlay, PriceSource } from "./store.js";
+import { LEFT_LABEL } from "./leftAh.js";
 import { noteToolUse } from "./schedule.js";
 import { backgroundJobStatus, nextPricesExpected } from "./tray.js";
 
@@ -38,6 +39,22 @@ export interface AuctionDeps {
 
 export interface GameImportStatus {
   saveFiles: number;
+}
+
+/** get_auction_houses' left-the-AH status: how much the comparison has seen, and how the bucket rule is holding up. */
+function leftStatus(store: AuctionStore) {
+  const c = store.leftCheck();
+  return {
+    label: LEFT_LABEL,
+    since: c.since === null ? null : new Date(c.since).toISOString(),
+    intervals: c.intervals,
+    skipped_long_gaps: c.longGaps,
+    bucket_check: {
+      checked: c.checked,
+      inconsistent: c.inconsistent,
+      by_transition: Object.fromEntries(Object.entries(c.byTransition).filter(([, [, bad]]) => bad > 0)),
+    },
+  };
 }
 
 const stderr = (m: string) => console.error(`[wow-forever-mcp] ${m}`);
@@ -532,6 +549,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
           ? `collects every ${cfg.pollMinutes} min while this server runs`
           : "disabled in this server (AH_COLLECT=off)",
         background_job: backgroundJobStatus(deps.platform ?? process.platform, store, now),
+        left_ah_estimate: leftStatus(store),
         game_scans: {
           wow_dir: cfg.wowDir || null,
           save_files: saveFiles ?? (cfg.wowDir ? findSaveFiles(cfg.wowDir).length : 0),
