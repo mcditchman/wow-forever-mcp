@@ -10,6 +10,17 @@ export interface GameScanRecord {
   zone: string; subzone: string; mapID: number; interface: number; addon: string; data: string;
 }
 
+export interface GameCaptureRecord {
+  id: string; startedAt: number; endedAt: number; coverage: "full" | "partial";
+  fullAt?: number; fullSource?: "self" | "other"; fullBlank?: boolean; items: number;
+  region: string; ruleset: string; character: string; playerFaction: string; ahFaction: "Alliance" | "Horde" | "Neutral";
+  zone: string; subzone: string; mapID: number; interface: number; addon: string; data: string;
+}
+export interface CheapestRaw {
+  rawKey: string; itemId: number; itemLevel: number; suffix: number; petSpecies: number;
+  minPrice: number; totalQty: number; seenAt: number;
+}
+
 /** The file ends mid-value: WoW is probably still writing it. Try again later. */
 export class IncompleteFileError extends Error {
   constructor(message = "SavedVariables file is incomplete") {
@@ -147,13 +158,14 @@ function arrayOf(table: LuaValue | undefined): LuaValue[] {
   return out;
 }
 
-export function parseSavedVariables(text: string): { version: number; scans: GameScanRecord[] } {
+export function parseSavedVariables(text: string): { version: number; scans: GameScanRecord[]; cheapest: GameCaptureRecord[] } {
   const db = new Reader(text).globals()["WOWFOREVERMCP_DB"];
   if (db === undefined && !text.trim()) throw new IncompleteFileError("SavedVariables file is empty");
   if (db === null || typeof db !== "object") throw new Error("WOWFOREVERMCP_DB not found in SavedVariables file");
   const version = typeof db["version"] === "number" ? db["version"] : 0;
   const scans = arrayOf(db["scans"]).filter((s): s is LuaTable => s !== null && typeof s === "object") as unknown as GameScanRecord[];
-  return { version, scans };
+  const cheapest = arrayOf(db["cheapest"]).filter((s): s is LuaTable => s !== null && typeof s === "object") as unknown as GameCaptureRecord[];
+  return { version, scans, cheapest };
 }
 
 export function decodeScanData(data: string): GameItem[] {
@@ -169,5 +181,15 @@ export function decodeScanData(data: string): GameItem[] {
         return { price, quantity, listings };
       }),
     };
+  });
+}
+
+/** Decodes a capture's `rawKey|minPrice|totalQty|seenOffsetS` rows; seenAt is epoch seconds. */
+export function decodeCaptureData(data: string, startedAt: number): CheapestRaw[] {
+  if (!data) return [];
+  return data.split(";").map((entry) => {
+    const [rawKey, price, qty, offset] = entry.split("|");
+    const [itemId, itemLevel, suffix, petSpecies] = rawKey.split(":").map(Number);
+    return { rawKey, itemId, itemLevel, suffix, petSpecies, minPrice: Number(price), totalQty: Number(qty), seenAt: startedAt + Number(offset) };
   });
 }

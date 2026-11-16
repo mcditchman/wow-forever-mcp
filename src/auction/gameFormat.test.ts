@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { IncompleteFileError, decodeScanData, parseSavedVariables } from "./gameFormat.js";
+import { IncompleteFileError, decodeCaptureData, decodeScanData, parseSavedVariables } from "./gameFormat.js";
 import { variantKey } from "./summarize.js";
 
 const require = createRequire(import.meta.url);
@@ -315,4 +315,53 @@ test("PanelStatus says when the read is waiting for item info", () => {
     runSettings(`local l = WFM.PanelStatus({ now = 1000, unsent = 0, cooldownLeft = 0, reading = { next = 221385, total = 221385, waiting = 33667 } }) return l[4]`),
     "Reading now: 221,385/221,385 · loading item info, 33,667 left",
   );
+});
+
+test("parseSavedVariables reads cheapest captures", () => {
+  const text = `WOWFOREVERMCP_DB = {
+	["version"] = 2,
+	["scans"] = {
+		{ ["id"] = "s1", ["startedAt"] = 1, ["endedAt"] = 2, ["finished"] = true, ["data"] = "" },
+	},
+	["cheapest"] = {
+		{
+			["id"] = "c1000-Not",
+			["startedAt"] = 1000,
+			["endedAt"] = 1030,
+			["coverage"] = "full",
+			["fullAt"] = 1020,
+			["fullSource"] = "other",
+			["fullBlank"] = true,
+			["items"] = 1,
+			["data"] = "2772:15:0:0|450|38|30",
+		},
+	},
+}
+`;
+  const parsed = parseSavedVariables(text);
+  assert.equal(parsed.version, 2);
+  assert.equal(parsed.scans.length, 1);
+  assert.equal(parsed.cheapest.length, 1);
+  assert.equal(parsed.cheapest[0].coverage, "full");
+  assert.equal(parseSavedVariables(FIXTURE).cheapest.length, 0);
+});
+
+test("decodeCaptureData decodes rows", () => {
+  assert.deepEqual(decodeCaptureData("2772:15:0:0|450|38|30;15000:30:1203:0|99000|1|2", 1000), [
+    { rawKey: "2772:15:0:0", itemId: 2772, itemLevel: 15, suffix: 0, petSpecies: 0, minPrice: 450, totalQty: 38, seenAt: 1030 },
+    { rawKey: "15000:30:1203:0", itemId: 15000, itemLevel: 30, suffix: 1203, petSpecies: 0, minPrice: 99000, totalQty: 1, seenAt: 1002 },
+  ]);
+  assert.deepEqual(decodeCaptureData("", 1000), []);
+});
+
+test("Lua capture encoder round-trips through decodeCaptureData", () => {
+  const data = runSettings(`
+    local c = WFM.NewCapture(1000)
+    c:Add("2772:15:0:0", 450, 38, 1030)
+    c:Add("15000:30:1203:0", 99000, 1, 1002)
+    return c:Record({}).data`);
+  assert.deepEqual(decodeCaptureData(data, 1000).map((r) => [r.rawKey, r.minPrice, r.totalQty, r.seenAt]), [
+    ["15000:30:1203:0", 99000, 1, 1002],
+    ["2772:15:0:0", 450, 38, 1030],
+  ]);
 });
