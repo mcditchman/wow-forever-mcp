@@ -13,7 +13,7 @@ local RE_REQUEST = 5     -- seconds without progress before asking for their ite
 local NOTE_EVERY = 15    -- seconds between "still loading" lines (chat setting All)
 -- How long to wait for item info: WFM.LoadWait (Settings.lua).
 local SAME_COPY = 120    -- another REPLICATE_ITEM_LIST_UPDATE this soon is the same copy again
-local DB_VERSION = 1
+local DB_VERSION = 2
 
 -- SPIKE: settle in game. The neutral (Blackwater) auction houses: Booty Bay (Stranglethorn Vale),
 -- Gadgetzan (Tanaris), Everlook (Winterspring). Map ids from C_Map.GetBestMapForUnit("player");
@@ -42,7 +42,23 @@ local session = {
   readError = nil,
   readAt = nil,        -- time() the last read started
   missingEvents = {},
+  unsentCaptures = 0,  -- captures saved since the last UI load
+  hookCalls = 0, hookBlank = 0, hookOwn = 0, -- SendBrowseQuery calls the hook saw
+  updated = 0, added = 0,                    -- browse result events seen
+  sampleRows = {},     -- the first three browse rows, as text
+  suffixSeen = false,  -- an itemSuffix other than 0 was seen
+  hookError = nil,
+  captureError = nil,
 }
+
+-- Browse-result capture (one per AH visit).
+local capture             -- the open capture, or nil
+local lastCapture         -- the newest capture record saved this session
+local newestQuery         -- { blank, own, at } of the newest SendBrowseQuery the hook saw
+local ownMark             -- { blank } set by WFM.MarkOwnQuery just before our own query goes out
+local queryCount = 0      -- SendBrowseQuery calls the hook saw
+local updatedAtCount = 0  -- queryCount at the last UPDATED event
+local resultsFor = { blank = false, own = false } -- the query the current results answer
 
 ---------------------------------------------------------------- helpers
 
@@ -242,6 +258,191 @@ local function NewRecord(startedAt)
     addon = AddonVersion(),
     data = "",
   }
+end
+
+-- NewRecord's fields without the full scan's (finished, auctions, unloaded, data); Capture:Record adds the rest.
+local function NewRecordMeta()
+  local mapID, zone, subzone = Location()
+  return {
+    character = Text(function() return UnitName("player") end),
+    region = Region(),
+    ruleset = (Ruleset()),
+    playerFaction = PlayerFaction(),
+    ahFaction = AHFaction(mapID, zone, subzone),
+    zone = zone,
+    subzone = subzone,
+    mapID = mapID,
+    interface = Interface(),
+    addon = AddonVersion(),
+  }
+end
+
+---------------------------------------------------------------- recording browse results
+
+-- Saves the open capture (if it holds anything) and closes it.
+local function CloseCapture()
+  local c = capture
+  capture = nil
+  newestQuery, ownMark = nil, nil
+  if not (c and db) then
+    return
+  end
+  local ok, rec = pcall(function()
+    return c:Record(NewRecordMeta())
+  end)
+  if not ok then
+    session.captureError = tostring(rec)
+    return
+  end
+  if rec then
+    local list = db.cheapest
+    list[#list + 1] = rec
+    WFM.TrimCaptures(list, db.settings.keep)
+    session.unsentCaptures = session.unsentCaptures + 1
+    lastCapture = rec
+  end
+  Changed()
+end
+
+-- The hook on C_AuctionHouse.SendBrowseQuery: every call, ours or anyone's.
+local function OnBrowseQuery(query)
+  local blank = WFM.IsBlankQuery(query)
+  local own = ownMark ~= nil
+  ownMark = nil
+  newestQuery = { blank = blank, own = own, at = time() }
+  queryCount = queryCount + 1
+  session.hookCalls = session.hookCalls + 1
+  if blank then
+    session.hookBlank = session.hookBlank + 1
+  end
+  if own then
+    session.hookOwn = session.hookOwn + 1
+  end
+  if WFM.OnBrowseQuerySeen then
+    pcall(WFM.OnBrowseQuerySeen, own, blank)
+  end
+end
+
+local function InstallHook()
+  if not (C_AuctionHouse and type(C_AuctionHouse.SendBrowseQuery) == "function" and hooksecurefunc) then
+    session.hookError = "no C_AuctionHouse.SendBrowseQuery to hook"
+    return
+  end
+  local ok, err = pcall(hooksecurefunc, C_AuctionHouse, "SendBrowseQuery", function(...)
+    local ok2, err2 = pcall(OnBrowseQuery, ...)
+    if not ok2 then
+      session.hookError = tostring(err2)
+    end
+  end)
+  if not ok then
+    session.hookError = tostring(err)
+  end
+end
+
+-- Adds one browse row to the capture; the capture opens with the visit's first row.
+local function AddRow(row)
+  if type(row) ~= "table" or type(row.itemKey) ~= "table" then
+    return
+  end
+  local key = WFM.RawKey(row.itemKey)
+  if not key then
+    return
+  end
+  local price = tonumber(Plain(row.minPrice)) or 0
+  local qty = tonumber(Plain(row.totalQuantity)) or 0
+  if #session.sampleRows < 3 then
+    session.sampleRows[#session.sampleRows + 1] = string.format("%s %.0f %.0f", key, price, qty)
+  end
+  if not session.suffixSeen and (tonumber(Plain(row.itemKey.itemSuffix)) or 0) ~= 0 then
+    session.suffixSeen = true
+  end
+  if not capture then
+    capture = WFM.NewCapture(time())
+  end
+  capture:Add(key, price, qty, time())
+end
+
+local function ShouldRecord()
+  return db.settings.recordSearches or (newestQuery ~= nil and newestQuery.own)
+end
+
+-- The results reached the last page: the capture is full for the query they answer.
+local function CheckFull()
+  if not capture then
+    return
+  end
+  local api = C_AuctionHouse
+  if not (api and api.HasFullBrowseResults) then
+    return
+  end
+  local ok, full = pcall(api.HasFullBrowseResults)
+  if not (ok and Plain(full) == true) then
+    return
+  end
+  capture:MarkFull(time(), resultsFor.own and "self" or "other", resultsFor.blank)
+  if resultsFor.blank and not resultsFor.own and not capture.announced then
+    capture.announced = true
+    Say(string.format("recorded cheapest prices from another addon's AH scan (%s items)", Num(capture:Count())))
+  end
+end
+
+local function ReadRows(rows)
+  if type(rows) ~= "table" then
+    return
+  end
+  for i = 1, #rows do
+    local ok, err = pcall(AddRow, rows[i])
+    if not ok then
+      session.captureError = tostring(err)
+    end
+  end
+  CheckFull()
+  Changed()
+end
+
+local function OnBrowseUpdated()
+  session.updated = session.updated + 1
+  -- The query is known only when the hook saw one since the last UPDATED.
+  if queryCount ~= updatedAtCount and newestQuery then
+    resultsFor = { blank = newestQuery.blank, own = newestQuery.own }
+  else
+    resultsFor = { blank = false, own = newestQuery ~= nil and newestQuery.own or false }
+  end
+  updatedAtCount = queryCount
+  if not ShouldRecord() then
+    return
+  end
+  local api = C_AuctionHouse
+  if not (api and api.GetBrowseResults) then
+    return
+  end
+  local ok, rows = pcall(api.GetBrowseResults)
+  if ok then
+    ReadRows(rows)
+  end
+end
+
+local function OnBrowseAdded(rows)
+  session.added = session.added + 1
+  if ShouldRecord() then
+    ReadRows(rows)
+  end
+end
+
+-- What the other files and the panel call.
+function WFM.Capture()
+  return capture
+end
+function WFM.LastCapture()
+  return lastCapture
+end
+function WFM.UnsentCount()
+  local scans = db and db.scans or {}
+  local caps = db and db.cheapest or {}
+  return math.min(session.unsent, #scans) + math.min(session.unsentCaptures, #caps)
+end
+function WFM.MarkOwnQuery(isBlank)
+  ownMark = { blank = isBlank and true or false }
 end
 
 ---------------------------------------------------------------- reading the copy
@@ -578,6 +779,7 @@ end
 
 local function OnClosed()
   ahOpen = false
+  CloseCapture()
   if read then
     Finish(false) -- tells the panel
   else
@@ -688,7 +890,32 @@ local function ManualScan()
   end
 end
 
+local function Debug()
+  local c = capture
+  Say(string.format("hook calls %.0f (blank %.0f, own %.0f)%s; browse events: UPDATED %.0f, ADDED %.0f",
+    session.hookCalls, session.hookBlank, session.hookOwn,
+    session.hookError and (", hook error: " .. session.hookError) or "", session.updated, session.added), "reply")
+  if c then
+    local cov = (c.fullAt and c.fullBlank) and "full" or "partial"
+    Say(string.format("open capture: %s items, %s%s", Num(c:Count()), cov,
+      c.fullAt and (" (full read by " .. tostring(c.fullSource) .. ", blank " .. tostring(c.fullBlank) .. ")") or ""), "reply")
+  else
+    Say("no open capture", "reply")
+  end
+  if #session.sampleRows == 0 then
+    Say("no browse rows seen yet", "reply")
+  end
+  for i = 1, #session.sampleRows do
+    Say("row " .. i .. ": " .. session.sampleRows[i], "reply")
+  end
+  Say("itemSuffix ever non-zero: " .. (session.suffixSeen and "yes" or "no"), "reply")
+  if session.captureError then
+    Say("recording failed: " .. session.captureError, "reply")
+  end
+end
+
 local function Send()
+  CloseCapture()
   if read and not sendAnyway then
     sendAnyway = true
     Say(string.format("still reading a scan (%s/%s): wait for the \"scanned\" line, or /wf send again to reload now",
@@ -730,6 +957,8 @@ SlashCmdList["WOWFOREVERMCP"] = function(msg)
     ManualScan()
   elseif cmd == "send" then
     Send()
+  elseif cmd == "debug" then
+    Debug()
   elseif cmd == "options" then
     if WFM.OpenOptions then
       WFM.OpenOptions()
@@ -748,6 +977,9 @@ local handlers = {
   AUCTION_HOUSE_SHOW = OnShow,
   AUCTION_HOUSE_CLOSED = OnClosed,
   REPLICATE_ITEM_LIST_UPDATE = OnCopy,
+  AUCTION_HOUSE_BROWSE_RESULTS_UPDATED = OnBrowseUpdated,
+  AUCTION_HOUSE_BROWSE_RESULTS_ADDED = OnBrowseAdded,
+  PLAYER_LOGOUT = CloseCapture,
 }
 
 events:RegisterEvent("ADDON_LOADED")
@@ -758,27 +990,23 @@ for name in pairs(handlers) do
   end
 end
 
+InstallHook()
+
 events:SetScript("OnEvent", function(_, event, arg1)
   if event == "ADDON_LOADED" then
     if arg1 ~= ADDON then
       return
     end
     events:UnregisterEvent("ADDON_LOADED")
-    local oldSettings = type(WOWFOREVERMCP_DB) == "table" and WOWFOREVERMCP_DB.settings or nil
-    if type(WOWFOREVERMCP_DB) ~= "table" or WOWFOREVERMCP_DB.version ~= DB_VERSION then
-      WOWFOREVERMCP_DB = { version = DB_VERSION, scans = {}, settings = oldSettings }
-    end
+    WOWFOREVERMCP_DB = WFM.UpgradeDB(WOWFOREVERMCP_DB)
     db = WOWFOREVERMCP_DB
-    if type(db.scans) ~= "table" then
-      db.scans = {}
-    end
-    db.settings = WFM.NormalizeSettings(db.settings)
+    db.version = DB_VERSION
     if #session.missingEvents > 0 then
       Say("this game doesn't know " .. table.concat(session.missingEvents, ", ") .. "; scans may not work (see /wf)")
     end
     return
   end
   if db and handlers[event] then
-    handlers[event]()
+    handlers[event](arg1)
   end
 end)
