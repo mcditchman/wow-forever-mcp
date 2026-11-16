@@ -151,12 +151,55 @@ function WFM.PanelStatus(info)
   lines[2] = string.format("Unsent scans: %.0f   (/wf send or the button below)", info.unsent)
   local left = info.cooldownLeft or 0
   lines[3] = "Next full scan allowed in: " .. (left > 0 and string.format("%.0f min", math.ceil(left / 60)) or "now")
-  local r = info.reading
-  if r then
-    lines[4] = string.format("Reading now: %s/%s", WFM.Thousands(r.next), WFM.Thousands(r.total))
-    if r.waiting then
-      lines[4] = lines[4] .. string.format(" \194\183 loading item info, %s left", WFM.Thousands(r.waiting))
-    end
+  if info.reading then
+    lines[4] = WFM.ReadingText(info.reading)
+  end
+  return lines
+end
+
+-- "Reading now: 500/1,200", plus " · loading item info, N left" while item info loads.
+function WFM.ReadingText(r)
+  local text = string.format("Reading now: %s/%s", WFM.Thousands(r.next), WFM.Thousands(r.total))
+  if r.waiting then
+    text = text .. string.format(" \194\183 loading item info, %s left", WFM.Thousands(r.waiting))
+  end
+  return text
+end
+
+-- Seconds -> "45 s ago", "12 min ago", or from 120 min on "3 h ago".
+local function WindowAge(seconds)
+  seconds = math.max(0, seconds)
+  if seconds >= 7200 then
+    return string.format("%.0f h ago", math.floor(seconds / 3600))
+  end
+  return WFM.AgeText(seconds)
+end
+
+-- The WF window's status lines. info = { ahFaction, capture = { endedAt, items, coverage, fullSource,
+-- open = true while it is the open capture } or nil, now, lastFullAt, cooldownLeft, unsent,
+-- cheapScan = { pages, items } or nil, fullReading = { next, total, waiting } or nil }.
+function WFM.WindowLines(info)
+  local dot = " \194\183 "
+  local lines = {}
+  lines[1] = info.ahFaction and (tostring(info.ahFaction) .. " AH") or "AH unknown"
+  local c = info.capture
+  if c then
+    local source = c.fullSource == "other" and "another addon" or c.fullSource == "self" and "your scan" or "searches"
+    local age = c.open and "now" or WindowAge((info.now or 0) - (c.endedAt or info.now or 0))
+    lines[2] = string.format("Cheapest prices: %s%s%s items (%s)%s", age, dot, WFM.Thousands(c.items or 0), source,
+      c.coverage == "partial" and " (partial)" or "")
+  else
+    lines[2] = "Cheapest prices: none yet"
+  end
+  local full = info.lastFullAt and WindowAge((info.now or 0) - info.lastFullAt) or "none yet"
+  local left = info.cooldownLeft or 0
+  lines[3] = "Full scan: " .. full .. dot .. (left > 0 and string.format("next allowed in %.0f min", math.ceil(left / 60)) or "next allowed now")
+  lines[4] = string.format("Unsent: %.0f", info.unsent or 0)
+  if info.cheapScan then
+    lines[#lines + 1] = string.format("Cheapest scan: page %.0f%s%s items", info.cheapScan.pages or 0, dot, WFM.Thousands(info.cheapScan.items or 0))
+  end
+  if info.fullReading then
+    lines[#lines + 1] = WFM.ReadingText(info.fullReading)
   end
   return lines
 end

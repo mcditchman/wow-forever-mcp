@@ -319,7 +319,7 @@ test("every addon Lua file listed in the .toc compiles", () => {
     .split(/\r?\n/)
     .filter((line) => /\.lua$/.test(line.trim()))
     .map((line) => line.trim());
-  assert.deepEqual(files, ["Encode.lua", "Settings.lua", "Cheapest.lua", "Core.lua", "Options.lua"]);
+  assert.deepEqual(files, ["Encode.lua", "Settings.lua", "Cheapest.lua", "Core.lua", "Window.lua", "Options.lua"]);
   for (const file of files) {
     const L = lauxlib.luaL_newstate();
     const status = lauxlib.luaL_loadstring(L, to_luastring(readFileSync(dir + file, "utf8")));
@@ -405,4 +405,45 @@ test("Lua capture encoder round-trips through decodeCaptureData", () => {
     ["15000:30:1203:0", 99000, 1, 1002],
     ["2772:15:0:0", 450, 38, 1030],
   ]);
+});
+
+test("WindowLines gives the WF window's status lines", () => {
+  const f = (info: string) => runSettings(`local l = WFM.WindowLines(${info}) return table.concat(l, string.char(10))`);
+  const base = `now = 10000, unsent = 2, cooldownLeft = 0, ahFaction = "Horde"`;
+  assert.equal(
+    f(`{ ${base}, lastFullAt = 10000 - 3 * 3600, capture = { endedAt = 10000 - 120, items = 19741, coverage = "full", fullSource = "other" } }`),
+    "Horde AH\nCheapest prices: 2 min ago \u00b7 19,741 items (another addon)\nFull scan: 3 h ago \u00b7 next allowed now\nUnsent: 2",
+  );
+  assert.equal(
+    f(`{ ${base}, cooldownLeft = 601, lastFullAt = 10000 - 600, capture = { endedAt = 9955, items = 5, coverage = "partial", fullSource = "self" } }`),
+    "Horde AH\nCheapest prices: 45 s ago \u00b7 5 items (your scan) (partial)\nFull scan: 10 min ago \u00b7 next allowed in 11 min\nUnsent: 2",
+  );
+  assert.equal(
+    f(`{ ${base}, capture = { endedAt = 9000, items = 300, coverage = "partial" } }`),
+    "Horde AH\nCheapest prices: 16 min ago \u00b7 300 items (searches) (partial)\nFull scan: none yet \u00b7 next allowed now\nUnsent: 2",
+  );
+  assert.equal(
+    f(`{ ${base} }`),
+    "Horde AH\nCheapest prices: none yet\nFull scan: none yet \u00b7 next allowed now\nUnsent: 2",
+  );
+  // an open capture counts as now
+  assert.equal(
+    runSettings(`return WFM.WindowLines({ ${base}, capture = { open = true, items = 1200, coverage = "partial" } })[2]`),
+    "Cheapest prices: now \u00b7 1,200 items (searches) (partial)",
+  );
+  // under 120 minutes keeps the minutes form, from 120 on whole hours
+  assert.equal(runSettings(`return WFM.WindowLines({ ${base}, lastFullAt = 10000 - 7199 })[3]`), "Full scan: 119 min ago \u00b7 next allowed now");
+  assert.equal(runSettings(`return WFM.WindowLines({ ${base}, lastFullAt = 10000 - 7200 })[3]`), "Full scan: 2 h ago \u00b7 next allowed now");
+});
+
+test("WindowLines adds the running scan's line", () => {
+  const f = (extra: string) =>
+    runSettings(`local l = WFM.WindowLines({ now = 1, unsent = 0, ahFaction = "Alliance", ${extra} }) return #l .. "|" .. l[5]`);
+  assert.equal(f(`cheapScan = { pages = 14, items = 9800 }`), "5|Cheapest scan: page 14 \u00b7 9,800 items");
+  assert.equal(f(`fullReading = { next = 500, total = 1200 }`), "5|Reading now: 500/1,200");
+  assert.equal(
+    f(`fullReading = { next = 221385, total = 221385, waiting = 33667 }`),
+    "5|Reading now: 221,385/221,385 \u00b7 loading item info, 33,667 left",
+  );
+  assert.equal(runSettings(`return #WFM.WindowLines({ now = 1, unsent = 0 })`), "4");
 });

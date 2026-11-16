@@ -85,6 +85,9 @@ local function Changed()
   if WFM.OnScanChanged then
     pcall(WFM.OnScanChanged)
   end
+  if WFM.OnWindowChanged then
+    pcall(WFM.OnWindowChanged)
+  end
 end
 
 -- WoW may hand out "secret" values that can't be compared: treat them as missing.
@@ -1102,6 +1105,33 @@ function WFM.PanelStatusLines()
     reading = read and { next = read.next, total = read.total, waiting = Waiting(read) } or nil,
   })
 end
+-- The WF window's status lines (the open capture counts while one is open).
+function WFM.WindowStatusLines()
+  local scans = db.scans
+  local last = scans[#scans]
+  local open, saved = capture, lastCapture
+  local cap
+  if open and open:Count() > 0 then
+    cap = { open = true, items = open:Count(), coverage = (open.fullAt and open.fullBlank) and "full" or "partial",
+      fullSource = open.fullSource }
+  elseif saved then
+    cap = { endedAt = saved.endedAt, items = saved.items, coverage = saved.coverage, fullSource = saved.fullSource }
+  end
+  local faction = saved and saved.ahFaction or last and last.ahFaction
+  if ahOpen then
+    faction = AHFaction(Location())
+  end
+  return WFM.WindowLines({
+    ahFaction = faction,
+    capture = cap,
+    now = time(),
+    lastFullAt = last and last.startedAt or nil,
+    cooldownLeft = CooldownLeft(),
+    unsent = WFM.UnsentCount(),
+    cheapScan = WFM.CheapScanState(),
+    fullReading = read and { next = read.next, total = read.total, waiting = Waiting(read) } or nil,
+  })
+end
 WFM.FullScan = FullScan
 WFM.ScanNow = FullScan -- the options page's "Scan now" button, until it gets its own buttons
 WFM.FullCooldownLeft = function()
@@ -1128,6 +1158,12 @@ SlashCmdList["WOWFOREVERMCP"] = function(msg)
   end
   local cmd = string.lower(string.match(msg or "", "^%s*(%S*)") or "")
   if cmd == "" then
+    if WFM.ToggleWindow then
+      WFM.ToggleWindow()
+    else
+      Status()
+    end
+  elseif cmd == "status" then
     Status()
   elseif cmd == "scan" then
     FullScan()
@@ -1144,7 +1180,7 @@ SlashCmdList["WOWFOREVERMCP"] = function(msg)
       Say("the options panel isn't available", "reply")
     end
   else
-    Say("/wf (status), /wf cheap (cheapest scan: start or stop), /wf scan (full scan), /wf send (save and reload, so Claude gets it), /wf options", "reply")
+    Say("/wf (the window), /wf status, /wf cheap (cheapest scan: start or stop), /wf scan (full scan), /wf send (save and reload, so Claude gets it), /wf options", "reply")
   end
 end
 
