@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { AuctionStore, SCHEMA_VERSION, STORE_SQL, type GameScanMeta } from "./store.js";
+import { AuctionStore, SCHEMA_VERSION, STORE_SQL, type CaptureMeta, type GameScanMeta } from "./store.js";
+import type { MappedRow } from "./cheapest.js";
 import type { CommodityFlag } from "./gameFormat.js";
 import type { ItemSummary, SnapshotSummary } from "./summarize.js";
 
@@ -978,5 +979,242 @@ test("a late game scan older than the hourly retention adds no hourly rows but c
     // A house with nothing newer: the late scan is its current source and ladder.
     assert.deepEqual(s.currentSource(111, "commodities"), { kind: "game", at: D1 + 5 * HOUR, character: "Tester-Realm" });
     assert.deepEqual(s.allLadders(111).get("2840"), [{ price: 2, quantity: 1 }]);
+  });
+});
+
+// ---- Cheapest-price captures ----
+
+function capture(captureId: string, startedMs: number, endedMs: number, coverage: "full" | "partial" = "full", house = 110): CaptureMeta {
+  return { captureId, house, startedMs, endedMs, coverage, character: "Tester-Realm", items: 1, setAside: 0 };
+}
+
+function crow(itemKey: string, minPrice: number, atMs: number, totalQty = 10): MappedRow {
+  return { itemKey, minPrice, totalQty, atMs };
+}
+
+test("a capture newer than the base list lays its cheapest price over the ladder", () => {
+  withStore((_p, open) => {
+    const s = open();
+    s.saveSnapshot(110, "commodities", T0, snap([item("2772", 50, 55)], { "2772": [[50, 3], [60, 2]] }));
+    assert.equal(s.saveCheapestCapture(capture("c1", T0 + 5 * MIN, T0 + 15 * MIN), [crow("2772", 55, T0 + 10 * MIN, 7)], T0 + 20 * MIN), true);
+    assert.deepEqual(s.ladder(110, "2772"), [{ price: 55, quantity: 1, unknown: true }, { price: 60, quantity: 2 }]);
+    assert.deepEqual(s.allLadders(110).get("2772"), s.ladder(110, "2772"));
+    assert.deepEqual(s.ladders(110, ["2772"]).get("2772"), s.ladder(110, "2772"));
+    const l = s.latest(110, ["2772"]).get("2772")!;
+    assert.deepEqual(l, {
+      ...item("2772", 55, 55, 7),
+      at: T0 + 10 * MIN,
+      listedNow: true,
+      cheapest: { atMs: T0 + 10 * MIN, coverage: "full", captureId: "c1" },
+    });
+    // Blizzard's own ladder is still there.
+    assert.deepEqual(s.blizzardLadders(110).get("2772"), [{ price: 50, quantity: 3 }, { price: 60, quantity: 2 }]);
+    const ov = s.cheapestOverlay(110, ["2772"]);
+    assert.deepEqual(ov.rows.get("2772"), { itemKey: "2772", minPrice: 55, totalQty: 7, atMs: T0 + 10 * MIN, coverage: "full", captureId: "c1" });
+    assert.deepEqual([...ov.unlisted], []);
+  });
+});
+
+test("a capture older than the endpoint's current source changes nothing", () => {
+  withStore((_p, open) => {
+    const s = open();
+    s.saveSnapshot(110, "commodities", T0, snap([item("2772", 50, 55), item("2589", 7, 7)], { "2772": [[50, 3]], "2589": [[7, 1]] }));
+    s.saveSnapshot(110, "main", T0 + HOUR, snap([item("4417", 9, 9)], { "4417": [[9, 1]] }));
+    const before = { all: s.allLadders(110), latest: s.latest(110, ["2772", "2589", "4417"]) };
+    // A full capture that ended before the commodities snapshot (it lacks 2589 too): nothing changes.
+    s.saveCheapestCapture(capture("old", T0 - 20 * MIN, T0 - 10 * MIN), [crow("2772", 40, T0 - 15 * MIN)], T0 + HOUR);
+    // Same second as the snapshot: not newer.
+    s.saveCheapestCapture(capture("same", T0 - 5 * MIN, T0 + 500, "partial"), [crow("2772", 41, T0 + 500)], T0 + HOUR);
+    assert.deepEqual(s.allLadders(110), before.all);
+    assert.deepEqual(s.latest(110, ["2772", "2589", "4417"]), before.latest);
+    // Newer than commodities but older than main: only the commodity key takes it.
+    s.saveCheapestCapture(capture("mid", T0 + 20 * MIN, T0 + 30 * MIN, "partial"), [crow("2589", 6, T0 + 25 * MIN), crow("4417", 8, T0 + 25 * MIN)], T0 + HOUR);
+    assert.deepEqual(s.ladder(110, "2772"), [{ price: 50, quantity: 3 }]);
+    assert.deepEqual(s.ladder(110, "4417"), [{ price: 9, quantity: 1 }]);
+    assert.deepEqual(s.ladder(110, "2589"), [{ price: 6, quantity: 1, unknown: true }, { price: 7, quantity: 1 }]);
+    const all = s.allLadders(110);
+    assert.deepEqual(all.get("2772"), before.all.get("2772"));
+    assert.deepEqual(all.get("4417"), before.all.get("4417"));
+    const l = s.latest(110, ["2772", "2589", "4417"]);
+    assert.deepEqual(l.get("2772"), before.latest.get("2772"));
+    assert.deepEqual(l.get("4417"), before.latest.get("4417"));
+    assert.equal(l.get("2589")!.low, 6);
+  });
+});
+
+test("a newer partial capture without the key keeps the older full capture's row", () => {
+  withStore((_p, open) => {
+    const s = open();
+    s.saveSnapshot(110, "commodities", T0, snap([item("2772", 50, 55), item("2589", 7, 7)], { "2772": [[50, 3]], "2589": [[7, 1]] }));
+    s.saveCheapestCapture(capture("full", T0 + 5 * MIN, T0 + 15 * MIN), [crow("2772", 52, T0 + 10 * MIN), crow("2589", 8, T0 + 10 * MIN)], T0 + HOUR);
+    s.saveCheapestCapture(capture("part", T0 + 20 * MIN, T0 + 25 * MIN, "partial"), [crow("2589", 9, T0 + 22 * MIN)], T0 + HOUR);
+    assert.deepEqual(s.ladder(110, "2772"), [{ price: 52, quantity: 1, unknown: true }]);
+    assert.deepEqual(s.ladder(110, "2589"), [{ price: 9, quantity: 1, unknown: true }]);
+    const l = s.latest(110, ["2772", "2589"]);
+    assert.deepEqual(l.get("2772")!.cheapest, { atMs: T0 + 10 * MIN, coverage: "full", captureId: "full" });
+    assert.deepEqual(l.get("2589")!.cheapest, { atMs: T0 + 22 * MIN, coverage: "partial", captureId: "part" });
+    assert.equal(l.get("2772")!.listedNow, true);
+    // A newer full capture without the key: not listed now, whatever the older capture saw.
+    s.saveCheapestCapture(capture("full2", T0 + 30 * MIN, T0 + 40 * MIN), [crow("2589", 9, T0 + 35 * MIN)], T0 + HOUR);
+    assert.equal(s.allLadders(110).has("2772"), false);
+    assert.deepEqual(s.ladder(110, "2772"), []);
+    assert.equal(s.latest(110, ["2772"]).get("2772")!.listedNow, false);
+    assert.ok(s.cheapestOverlay(110).unlisted.has("2772"));
+    assert.equal(s.cheapestOverlay(110).rows.has("2772"), false);
+  });
+});
+
+test("a full capture without a mappable key marks it not listed; a bonus-id key never is", () => {
+  withStore((_p, open) => {
+    const s = open();
+    s.saveSnapshot(
+      110,
+      "main",
+      T0,
+      snap([item("2772", 50, 55), item("2077:12742", 9, 9), item("4417", 3, 3), item("4417:12742", 4, 4), item("2589", 7, 7)], {
+        "2772": [[50, 3]],
+        "2077:12742": [[9, 1]],
+        "4417": [[3, 1]],
+        "4417:12742": [[4, 1]],
+        "2589": [[7, 1]],
+      }),
+    );
+    s.saveCheapestCapture(capture("full", T0 + 5 * MIN, T0 + 15 * MIN), [crow("2589", 7, T0 + 10 * MIN)], T0 + HOUR);
+    const all = s.allLadders(110);
+    assert.equal(all.has("2772"), false);
+    assert.deepEqual(all.get("2077:12742"), [{ price: 9, quantity: 1 }]);
+    // 4417 has a bonus-id version, so a capture could not have mapped it.
+    assert.deepEqual(all.get("4417"), [{ price: 3, quantity: 1 }]);
+    assert.deepEqual(all.get("2589"), [{ price: 7, quantity: 1 }]);
+    const l = s.latest(110, ["2772", "2077:12742", "4417", "2589"]);
+    assert.equal(l.get("2772")!.listedNow, false);
+    assert.equal(l.get("2772")!.low, 50);
+    assert.equal(l.get("2772")!.cheapest, undefined);
+    assert.equal(l.get("2077:12742")!.listedNow, true);
+    assert.equal(l.get("4417")!.listedNow, true);
+    assert.deepEqual(s.ladder(110, "2772"), []);
+    assert.deepEqual(s.ladder(110, "4417"), [{ price: 3, quantity: 1 }]);
+    assert.deepEqual([...s.cheapestOverlay(110, ["2772", "2077:12742", "4417"]).unlisted], ["2772"]);
+    // A partial capture never marks a key not listed.
+    s.saveSnapshot(110, "main", T0 + HOUR, snap([item("2772", 50, 55)], { "2772": [[50, 3]] }));
+    s.saveCheapestCapture(capture("part", T0 + HOUR + 5 * MIN, T0 + HOUR + 15 * MIN, "partial"), [crow("2589", 7, T0 + HOUR + 10 * MIN)], T0 + 2 * HOUR);
+    assert.equal(s.allLadders(110).has("2772"), true);
+    assert.equal(s.latest(110, ["2772"]).get("2772")!.listedNow, true);
+  });
+});
+
+test("captures don't change medians or history", () => {
+  withStore((_p, open) => {
+    const s = open();
+    for (let h = 0; h < 3; h++) s.saveSnapshot(110, "commodities", T0 + h * HOUR, snap([item("2772", 50 + h, 55 + h)], { "2772": [[50 + h, 3]] }));
+    s.saveGameScan(meta("g", T0 + 2 * HOUR + 30 * MIN), snap([item("2772", 40, 45)], { "2772": [[40, 1]] }), kindsOf({ "2772": "c" }));
+    const read = () => ({
+      medians: s.allMediansSince(110, 0),
+      median: s.medianSince(110, ["2772"], 0),
+      hourly: s.history(110, "2772", 0, "hourly"),
+      daily: s.history(110, "2772", 0, "daily"),
+      cv: s.hourlyMedianCV(110, 0),
+    });
+    const before = read();
+    s.saveCheapestCapture(capture("c", T0 + 3 * HOUR, T0 + 3 * HOUR + MIN), [crow("2772", 1, T0 + 3 * HOUR), crow("9999", 2, T0 + 3 * HOUR)], T0 + 4 * HOUR);
+    assert.deepEqual(read(), before);
+    assert.equal(s.ladder(110, "2772")[0].price, 1);
+  });
+});
+
+test("saveCheapestCapture is idempotent and prunes rows older than 48 h", () => {
+  withStore((dbPath, open) => {
+    const s = open();
+    const a: CaptureMeta = { ...capture("a", T0, T0 + MIN), fullAtMs: T0 + 30_000, fullSource: "self", items: 2, setAside: 1 };
+    assert.equal(s.hasCheapestCapture("a"), false);
+    assert.equal(s.lastCheapestCapture(110), undefined);
+    assert.equal(s.saveCheapestCapture(a, [crow("2772", 5, T0), crow("2589", 6, T0 + 30_000)], T0 + MIN), true);
+    assert.equal(s.hasCheapestCapture("a"), true);
+    assert.deepEqual(s.lastCheapestCapture(110), a);
+    assert.equal(s.lastCheapestCapture(111), undefined);
+    // Same id, other data: nothing is stored, from this store or another.
+    assert.equal(s.saveCheapestCapture({ ...a, endedMs: T0 + HOUR }, [crow("1", 1, T0)], T0 + HOUR), false);
+    assert.equal(open().saveCheapestCapture(a, [crow("2772", 5, T0)], T0 + MIN), false);
+    const count = () => Number(rows(dbPath, "SELECT COUNT(*) AS n FROM game_cheapest")[0].n);
+    assert.equal(count(), 2);
+    // Times are whole seconds; each row keeps its capture's coverage.
+    assert.deepEqual(rows(dbPath, "SELECT at_s, min_price, total_qty, coverage, house FROM game_cheapest WHERE item_key='2589'"), [
+      { at_s: (T0 + 30_000) / 1000, min_price: 6, total_qty: 10, coverage: "full", house: 110 },
+    ]);
+    // A capture on another house is never pruned by this one.
+    s.saveCheapestCapture(capture("other", T0, T0 + MIN, "full", 111), [crow("2772", 5, T0)], T0 + MIN);
+    const b = capture("b", T0 + 49 * HOUR, T0 + 49 * HOUR + MIN, "partial");
+    assert.equal(s.saveCheapestCapture(b, [crow("2772", 7, T0 + 49 * HOUR)], T0 + 49 * HOUR + MIN), true);
+    assert.equal(s.hasCheapestCapture("a"), false);
+    assert.equal(s.hasCheapestCapture("other"), true);
+    assert.deepEqual(rows(dbPath, "SELECT capture_id, item_key FROM game_cheapest ORDER BY capture_id"), [
+      { capture_id: "b", item_key: "2772" },
+      { capture_id: "other", item_key: "2772" },
+    ]);
+    assert.deepEqual(s.lastCheapestCapture(110), b);
+    // A row exactly 48 h old stays.
+    s.saveCheapestCapture(capture("c", T0 + 60 * HOUR, T0 + 60 * HOUR), [crow("2772", 8, T0 + 60 * HOUR)], T0 + 49 * HOUR + 48 * HOUR);
+    assert.equal(s.hasCheapestCapture("b"), true);
+    assert.equal(count(), 3);
+  });
+});
+
+test("a key only in a capture appears in allLadders when newer than both endpoints", () => {
+  withStore((_p, open) => {
+    const s = open();
+    s.saveSnapshot(110, "commodities", T0, snap([item("2772", 50, 55)], { "2772": [[50, 3]] }));
+    s.saveSnapshot(110, "main", T0 + HOUR, snap([item("4417", 9, 9)], { "4417": [[9, 1]] }));
+    s.saveCheapestCapture(capture("mid", T0 + 20 * MIN, T0 + 30 * MIN, "partial"), [crow("9999", 5, T0 + 25 * MIN)], T0 + 2 * HOUR);
+    s.saveCheapestCapture(capture("new", T0 + 80 * MIN, T0 + 90 * MIN, "partial"), [crow("8888", 6, T0 + 85 * MIN, 4)], T0 + 2 * HOUR);
+    const all = s.allLadders(110);
+    assert.equal(all.has("9999"), false);
+    assert.deepEqual(all.get("8888"), [{ price: 6, quantity: 1, unknown: true }]);
+    assert.deepEqual(s.ladder(110, "8888"), [{ price: 6, quantity: 1, unknown: true }]);
+    assert.deepEqual(s.ladder(110, "9999"), []);
+    const l = s.latest(110, ["8888", "9999"]);
+    assert.equal(l.has("9999"), false);
+    assert.deepEqual(l.get("8888"), {
+      itemKey: "8888",
+      itemId: 8888,
+      low: 6,
+      median: 6,
+      quantity: 4,
+      listings: 0,
+      at: T0 + 85 * MIN,
+      listedNow: true,
+      cheapest: { atMs: T0 + 85 * MIN, coverage: "partial", captureId: "new" },
+    });
+    // Tools find a capture-only item by its id.
+    assert.deepEqual(s.itemKeysForItem(110, 8888), ["8888"]);
+    assert.deepEqual(s.itemKeysForItem(110, 888), []);
+    assert.deepEqual(s.itemKeysForItem(111, 8888), []);
+  });
+});
+
+test("EXPLAIN QUERY PLAN: overlay queries use the capture indexes", () => {
+  withStore((dbPath, open) => {
+    const s = open();
+    s.saveSnapshot(110, "main", T0, snap([item("2772", 1, 1), item("4417:12742", 2, 2)]));
+    s.saveCheapestCapture(capture("c", T0 + MIN, T0 + 2 * MIN), [crow("2772", 1, T0 + MIN), crow("8888", 1, T0 + MIN)], T0 + 3 * MIN);
+    s.close();
+    const p = (name: keyof typeof STORE_SQL) => plan(dbPath, STORE_SQL[name]);
+    const newest = p("cheapestNewest");
+    assert.ok(newest.some((d) => /SEARCH game_cheapest USING INDEX game_cheapest_key \(house=\?/.test(d)), JSON.stringify(newest));
+    assert.ok(!newest.some((d) => /SCAN game_cheapest|TEMP B-TREE/.test(d)), JSON.stringify(newest));
+    const newestKeys = p("cheapestNewestKeys");
+    assert.ok(
+      newestKeys.some((d) => /SEARCH game_cheapest USING INDEX game_cheapest_key \(house=\? AND item_key=\? AND at_s>\?\)/.test(d)),
+      JSON.stringify(newestKeys),
+    );
+    const caps = p("houseCaptures");
+    assert.ok(
+      caps.some((d) => /SEARCH game_captures USING INDEX game_captures_house \(house=\?\)/.test(d)) && !caps.some((d) => /TEMP B-TREE/.test(d)),
+      JSON.stringify(caps),
+    );
+    const keysPlan = p("itemKeysForItem");
+    assert.ok(keysPlan.some((d) => /SEARCH game_cheapest USING .*INDEX game_cheapest_key \(house=\? AND item_key/.test(d)), JSON.stringify(keysPlan));
+    assert.ok(!keysPlan.some((d) => /SCAN game_cheapest/.test(d)), JSON.stringify(keysPlan));
+    const bonus = p("bonusItems");
+    assert.ok(!bonus.some((d) => /SCAN (hourly|game_hourly|daily|keys|k)\b/.test(d)), JSON.stringify(bonus));
   });
 });

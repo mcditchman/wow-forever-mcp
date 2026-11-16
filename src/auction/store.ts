@@ -3,6 +3,7 @@ import { mkdirSync, existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import type { ItemSummary, LadderStep, SnapshotSummary } from "./summarize.js";
 import type { CommodityFlag } from "./gameFormat.js";
+import { overlayLadder, type CheapestRow, type MappedRow } from "./cheapest.js";
 
 export type Endpoint = "main" | "commodities";
 
@@ -14,8 +15,15 @@ export interface PricePoint {
   quantity: number;
 }
 
-/** A key's newest hourly row (Blizzard or in-game); `listedNow` is false when its endpoint's current source no longer had it. */
-export type LatestRow = ItemSummary & { at: number; listedNow: boolean };
+/**
+ * A key's newest hourly row (Blizzard or in-game); `listedNow` is false when its endpoint's current source no longer had
+ * it. `cheapest` is set when a capture row newer than the base list supplies `low`, `quantity` and `at` (see cheapestOverlay).
+ */
+export type LatestRow = ItemSummary & {
+  at: number;
+  listedNow: boolean;
+  cheapest?: { atMs: number; coverage: "full" | "partial"; captureId: string };
+};
 
 /** Where an endpoint's current prices come from; `at` is its data time in ms. */
 export type PriceSource = { kind: "game" | "blizzard"; at: number; character?: string };
@@ -34,11 +42,13 @@ const EP_NAME: Endpoint[] = ["main", "commodities"]; // indexed by EP_CODE
  * created in place instead (GAME_DDL), so existing history survives without a bump.
  */
 export const SCHEMA_VERSION = "2";
-const OUR_TABLES = ["meta", "snapshots", "keys", "hourly", "daily", "ladder", "game_scans", "game_hourly", "game_ladder"];
+const OUR_TABLES = ["meta", "snapshots", "keys", "hourly", "daily", "ladder", "game_scans", "game_hourly", "game_ladder", "game_captures", "game_cheapest"];
 /**
  * In-game AH scans, beside the Blizzard tables; run on every open so a v2 DB gains them in place.
  * `main_keys`/`commodity_keys` count the scan's keys per endpoint: a scan observed only the endpoints it
- * has keys for (GAME_SCAN_KEY_COLUMNS adds them to a DB from before they existed).
+ * has keys for (GAME_SCAN_KEY_COLUMNS adds them to a DB from before they existed). `game_captures`/`game_cheapest` hold
+ * in-game cheapest-price captures (one row per item key per capture, `at_s` when it was seen, with its capture's coverage),
+ * kept CAPTURE_KEEP_MS; they never feed history or medians.
  */
 const GAME_DDL = `
   CREATE TABLE IF NOT EXISTS game_scans (
@@ -56,7 +66,20 @@ const GAME_DDL = `
     PRIMARY KEY (house, endpoint, item_key, price)
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS game_scans_house ON game_scans (house, at_s);
+  CREATE TABLE IF NOT EXISTS game_captures (
+    capture_id TEXT PRIMARY KEY, house INTEGER NOT NULL, started_s INTEGER NOT NULL, ended_s INTEGER NOT NULL,
+    full_at_s INTEGER, full_source TEXT, coverage TEXT NOT NULL, character TEXT NOT NULL, items INTEGER NOT NULL, set_aside INTEGER NOT NULL
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS game_cheapest (
+    capture_id TEXT NOT NULL, house INTEGER NOT NULL, item_key TEXT NOT NULL, at_s INTEGER NOT NULL,
+    min_price INTEGER NOT NULL, total_qty INTEGER NOT NULL, coverage TEXT NOT NULL,
+    PRIMARY KEY (capture_id, item_key)
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS game_cheapest_key ON game_cheapest (house, item_key, at_s);
+  CREATE INDEX IF NOT EXISTS game_captures_house ON game_captures (house, ended_s);
 `;
+/** Capture rows (and captures) are kept this long: the overlay only uses rows newer than the base list. */
+const CAPTURE_KEEP_MS = 48 * 3_600_000;
 /** game_scans' per-endpoint key-count column. */
 const KEYS_COLUMN: Record<Endpoint, "main_keys" | "commodity_keys"> = { main: "main_keys", commodities: "commodity_keys" };
 /**
@@ -78,6 +101,28 @@ export interface GameScanMeta {
   character: string;
   auctions: number;
 }
+/**
+ * One imported cheapest-price capture (one AH visit); times are ms, stored as whole seconds. `fullAtMs`/`fullSource`
+ * are set when browse results reached the full list (by our own query or another's).
+ */
+export interface CaptureMeta {
+  captureId: string;
+  house: number;
+  startedMs: number;
+  endedMs: number;
+  fullAtMs?: number;
+  fullSource?: "self" | "other";
+  coverage: "full" | "partial";
+  character: string;
+  items: number;
+  setAside: number;
+}
+
+/** What cheapestOverlay lays over the base list: per key its capture row, and the keys a full capture marks not listed now. */
+export interface CheapestOverlay {
+  rows: Map<string, CheapestRow>;
+  unlisted: Set<string>;
+}
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 /** Meta key: first UTC day whose hourly rows have never been pruned. */
 const HOURLY_KEPT_FROM = "hourly_kept_from_day";
@@ -96,6 +141,13 @@ function median(values: number[]): number {
 
 const numbers = (csv: unknown): number[] => String(csv).split(",").map(Number);
 
+/** The LatestRow fields a capture row sets: its time, listed now, and where it came from. */
+const fromCapture = (c: CheapestRow): Pick<LatestRow, "at" | "listedNow" | "cheapest"> => ({
+  at: c.atMs,
+  listedNow: true,
+  cheapest: { atMs: c.atMs, coverage: c.coverage, captureId: c.captureId },
+});
+
 interface HourlyAgg {
   low: number;
   medians: number[];
@@ -107,6 +159,9 @@ interface Row {
 }
 
 const HOUR_S = 3600;
+/** Whether key row `k` still has rows in any history table (Blizzard hourly, daily, in-game hourly). */
+const HAS_ROWS = (k: string) => `(EXISTS (SELECT 1 FROM hourly WHERE hourly.key_id=${k}.id) OR EXISTS (SELECT 1 FROM daily WHERE daily.key_id=${k}.id)
+      OR EXISTS (SELECT 1 FROM game_hourly WHERE game_hourly.key_id=${k}.id))`;
 /** The clock hour of a row's `at_s`, as a range on `hourly`'s primary key. */
 const IN_HOUR = (t: string) => `hourly.at_s>=${t}.at_s/${HOUR_S}*${HOUR_S} AND hourly.at_s<${t}.at_s/${HOUR_S}*${HOUR_S}+${HOUR_S}`;
 /**
@@ -141,10 +196,24 @@ const baselineCte = (upper: boolean) => `${gameCte(upper)}, obs AS (
 export const STORE_SQL = {
   /** Newest snapshot per (house, endpoint) with its stored listing total (bare-column MAX). */
   listingCounts: "SELECT house, endpoint, MAX(last_modified) AS m, listings FROM snapshots GROUP BY house, endpoint",
-  /** Sargable on (house, item_id); sorted in JS, because ORDER BY item_key would tempt the planner into the (house, item_key) index. */
-  itemKeysForItem: `SELECT k.item_key FROM keys k INDEXED BY keys_item WHERE k.house=?1 AND k.item_id=?2
-    AND (EXISTS (SELECT 1 FROM hourly WHERE hourly.key_id=k.id) OR EXISTS (SELECT 1 FROM daily WHERE daily.key_id=k.id)
-      OR EXISTS (SELECT 1 FROM game_hourly WHERE game_hourly.key_id=k.id))`,
+  /**
+   * Sargable on (house, item_id); sorted in JS, because ORDER BY item_key would tempt the planner into the (house, item_key)
+   * index. Also the keys of the item in game_cheapest (a capture-only item has no keys row): `<id>` and `<id>:...`, with
+   * ?3 the item id as text (a JS number binds as REAL, so a cast of ?2 would read "8888.0").
+   */
+  itemKeysForItem: `SELECT k.item_key AS item_key FROM keys k INDEXED BY keys_item WHERE k.house=?1 AND k.item_id=?2 AND ${HAS_ROWS("k")}
+    UNION SELECT item_key FROM game_cheapest WHERE house=?1 AND item_key=?3
+    UNION SELECT item_key FROM game_cheapest WHERE house=?1 AND item_key>=?3||':' AND item_key<?3||';'`,
+  /** Item ids of house ?1 with a bonus-id key that still has rows: itemKeysForItem's ":" test for every item at once. */
+  bonusItems: `SELECT DISTINCT k.item_id AS item_id FROM keys k WHERE k.house=?1 AND instr(k.item_key, ':')>0 AND ${HAS_ROWS("k")}`,
+  /** The house's (?1) captures, newest end first (a tie on the second broken by capture id). */
+  houseCaptures: "SELECT capture_id, started_s, ended_s, coverage FROM game_captures WHERE house=?1 ORDER BY ended_s DESC, capture_id DESC",
+  /** Per key of house ?1: its newest capture row seen at or after ?2 (bare-column MAX). */
+  cheapestNewest: `SELECT item_key, MAX(at_s) AS at_s, capture_id, min_price, total_qty, coverage FROM game_cheapest
+    WHERE house=?1 AND at_s>=?2 GROUP BY item_key`,
+  /** cheapestNewest for the keys in JSON array ?3 only. */
+  cheapestNewestKeys: `SELECT item_key, MAX(at_s) AS at_s, capture_id, min_price, total_qty, coverage FROM game_cheapest
+    WHERE house=?1 AND item_key IN (SELECT value FROM json_each(?3)) AND at_s>=?2 GROUP BY item_key`,
   /** CTE prefix `g` (game rows ranked per key and hour) and `gobs` (those that count) of house ?1 since ?2 (see gameCte). */
   gameObs: gameCte(false),
   /** CTE prefix `obs`: the house's (?1) baseline observations since ?2, one per key per hour (see gameCte). */
@@ -542,21 +611,29 @@ export class AuctionStore {
   /**
    * Each key's newest row across Blizzard (`hourly`) and in-game (`game_hourly`) history; on a tie
    * the Blizzard row. `listedNow` says whether it comes from the current source of the key's endpoint.
+   * The capture overlay (cheapestOverlay) is laid over it: a capture row gives `low`, `quantity`, `at` and `cheapest`
+   * (and `listedNow`; the median is kept), a key a full capture marks unlisted is not listed now, and a key known only
+   * from a capture gets a row of its own (its median is unknown, so the capture's min stands in, with no listings).
    */
   latest(house: number, itemKeys: string[]): Map<string, LatestRow> {
     const out = new Map<string, LatestRow>();
-    const current = this.currentSources(house).map((src) => (src === undefined ? undefined : Math.floor(src.at / 1000)));
+    const sources = this.currentSources(house);
+    const current = sources.map((src) => (src === undefined ? undefined : Math.floor(src.at / 1000)));
+    const overlay = this.overlay(house, itemKeys, sources);
     const keyStmt = this.st("SELECT id, ep FROM keys WHERE house=? AND item_key=?");
     const rowStmt = this.st("SELECT at_s, low, median, quantity, listings FROM hourly WHERE key_id=? ORDER BY at_s DESC LIMIT 1");
     const gameStmt = this.st(STORE_SQL.latestGameHourly);
     for (const key of itemKeys) {
+      const c = overlay.rows.get(key);
       const k = keyStmt.get(house, key) as Row | undefined;
-      if (!k) continue;
-      const b = rowStmt.get(Number(k.id)) as Row | undefined;
-      const g = gameStmt.get(Number(k.id)) as Row | undefined;
+      const b = k && (rowStmt.get(Number(k.id)) as Row | undefined);
+      const g = k && (gameStmt.get(Number(k.id)) as Row | undefined);
       const r = b && (!g || Number(b.at_s) >= Number(g.at_s)) ? b : g;
-      if (!r) continue;
-      out.set(key, {
+      if (!k || !r) {
+        if (c) out.set(key, { itemKey: key, itemId: parseInt(key, 10), low: c.minPrice, median: c.minPrice, quantity: c.totalQty, listings: 0, ...fromCapture(c) });
+        continue;
+      }
+      const row: LatestRow = {
         itemKey: key,
         itemId: parseInt(key, 10),
         low: Number(r.low),
@@ -565,9 +642,174 @@ export class AuctionStore {
         listings: Number(r.listings),
         at: Number(r.at_s) * 1000,
         listedNow: Number(r.at_s) === current[Number(k.ep)],
-      });
+      };
+      if (c) Object.assign(row, { low: c.minPrice, quantity: c.totalQty, ...fromCapture(c) });
+      else if (overlay.unlisted.has(key)) row.listedNow = false;
+      out.set(key, row);
     }
     return out;
+  }
+
+  /**
+   * Stores a cheapest-price capture in game_captures/game_cheapest (nothing else: history, medians, ladders and
+   * snapshots are untouched). Returns false (and stores nothing) for a known capture id. Rows sharing an item key
+   * (one item seen at several item levels) merge: lowest min, summed quantity, latest time. Prunes the house's capture
+   * rows and captures older than `nowMs` - 48 h in the same transaction.
+   */
+  saveCheapestCapture(meta: CaptureMeta, rows: MappedRow[], nowMs: number): boolean {
+    const s = (ms: number) => Math.floor(ms / 1000);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const ins = this.st(
+        `INSERT OR IGNORE INTO game_captures (capture_id, house, started_s, ended_s, full_at_s, full_source, coverage, character, items, set_aside)
+         VALUES (?,?,?,?,?,?,?,?,?,?)`,
+      ).run(
+        meta.captureId,
+        meta.house,
+        s(meta.startedMs),
+        s(meta.endedMs),
+        meta.fullAtMs === undefined ? null : s(meta.fullAtMs),
+        meta.fullSource ?? null,
+        meta.coverage,
+        meta.character,
+        meta.items,
+        meta.setAside,
+      );
+      if (Number(ins.changes) === 0) {
+        this.db.exec("ROLLBACK");
+        return false;
+      }
+      const row = this.st(
+        `INSERT INTO game_cheapest (capture_id, house, item_key, at_s, min_price, total_qty, coverage) VALUES (?,?,?,?,?,?,?)
+         ON CONFLICT (capture_id, item_key) DO UPDATE SET
+           min_price=MIN(min_price, excluded.min_price), total_qty=total_qty+excluded.total_qty, at_s=MAX(at_s, excluded.at_s)`,
+      );
+      for (const r of rows) row.run(meta.captureId, meta.house, r.itemKey, s(r.atMs), r.minPrice, r.totalQty, meta.coverage);
+      const cutoff = toS(nowMs - CAPTURE_KEEP_MS);
+      this.st("DELETE FROM game_cheapest WHERE house=? AND at_s<?").run(meta.house, cutoff);
+      this.st("DELETE FROM game_captures WHERE house=? AND ended_s<?").run(meta.house, cutoff);
+      this.db.exec("COMMIT");
+      this.localWrites++;
+      return true;
+    } catch (e) {
+      this.rollback();
+      throw e;
+    }
+  }
+
+  hasCheapestCapture(captureId: string): boolean {
+    return this.st("SELECT 1 AS x FROM game_captures WHERE capture_id=?").get(captureId) !== undefined;
+  }
+
+  /** The house's newest capture by end time (not import order), whatever its coverage. */
+  lastCheapestCapture(house: number): CaptureMeta | undefined {
+    const r = this.st(
+      `SELECT capture_id, started_s, ended_s, full_at_s, full_source, coverage, character, items, set_aside FROM game_captures
+       WHERE house=?1 ORDER BY ended_s DESC, capture_id DESC LIMIT 1`,
+    ).get(house) as Row | undefined;
+    if (!r) return undefined;
+    const meta: CaptureMeta = {
+      captureId: String(r.capture_id),
+      house,
+      startedMs: Number(r.started_s) * 1000,
+      endedMs: Number(r.ended_s) * 1000,
+      coverage: r.coverage === "full" ? "full" : "partial",
+      character: String(r.character),
+      items: Number(r.items),
+      setAside: Number(r.set_aside),
+    };
+    if (r.full_at_s !== null && r.full_at_s !== undefined) meta.fullAtMs = Number(r.full_at_s) * 1000;
+    if (r.full_source === "self" || r.full_source === "other") meta.fullSource = r.full_source;
+    return meta;
+  }
+
+  /**
+   * The capture rows that correct the house's current prices, for `keys` (default: every key). A key's base time is
+   * its endpoint's current source (`currentSources`, whole seconds); a key with no `keys` row (seen only in captures)
+   * uses the later of both endpoints'. `rows`: each key's newest capture row seen strictly after its base time.
+   * `unlisted`: keys the newest full capture says are not listed now: that capture ended after the key's base time,
+   * neither it nor a later capture has a row for the key, and a capture could have mapped the key (no ":" in it and
+   * no bonus-id key for its item). An unlisted key is never in `rows`, even when an older capture saw it.
+   */
+  cheapestOverlay(house: number, keys?: string[]): CheapestOverlay {
+    return this.overlay(house, keys, this.currentSources(house));
+  }
+
+  /**
+   * cheapestOverlay with the current sources already looked up. Grouped queries only (allLadders runs it over a
+   * whole house): the house's captures, each key's newest row since the oldest base time, and the keys' endpoints.
+   * "Neither the full capture nor a later one has a row" is read off the key's newest row: its capture ended before
+   * the full capture's end (one capture per AH visit, so captures don't overlap and later rows are newer).
+   */
+  private overlay(house: number, keys: string[] | undefined, sources: (PriceSource | undefined)[]): CheapestOverlay {
+    const rows = new Map<string, CheapestRow>();
+    const unlisted = new Set<string>();
+    if (keys !== undefined && keys.length === 0) return { rows, unlisted };
+    const captures = this.st(STORE_SQL.houseCaptures).all(house) as Row[];
+    const baseS = sources.map((src) => (src === undefined ? 0 : Math.floor(src.at / 1000)));
+    // Rows are seen before their capture ends: if every capture ended by the oldest base time, none applies.
+    if (captures.length === 0 || Number(captures[0].ended_s) <= Math.min(...baseS)) return { rows, unlisted };
+    const endedOf = new Map(captures.map((c) => [String(c.capture_id), Number(c.ended_s)]));
+    const full = captures.find((c) => c.coverage === "full");
+    const fullEnded = full === undefined ? undefined : Number(full.ended_s);
+    const newKeyBase = Math.max(...baseS);
+    // Rows newer than the oldest base time, and every row of the full capture or a later one.
+    const from = Math.min(Math.min(...baseS) + 1, full === undefined ? Infinity : Number(full.started_s));
+    const json = keys === undefined ? undefined : JSON.stringify(keys);
+    const eps = new Map<string, number>();
+    const epRows =
+      json === undefined
+        ? this.st("SELECT item_key, ep FROM keys WHERE house=?1").iterate(house)
+        : this.st("SELECT item_key, ep FROM keys WHERE house=?1 AND item_key IN (SELECT value FROM json_each(?2))").iterate(house, json);
+    for (const r of epRows as Iterable<Row>) eps.set(String(r.item_key), Number(r.ep));
+    const newest = new Map<string, Row>();
+    const newestRows =
+      json === undefined
+        ? this.st(STORE_SQL.cheapestNewest).iterate(house, from)
+        : this.st(STORE_SQL.cheapestNewestKeys).iterate(house, from, json);
+    for (const r of newestRows as Iterable<Row>) newest.set(String(r.item_key), r);
+    let bonus: Set<number> | undefined;
+    const bonusMemo = new Map<number, boolean>();
+    const hasBonus = (itemId: number): boolean => {
+      if (json === undefined) {
+        bonus ??= new Set((this.st(STORE_SQL.bonusItems).all(house) as Row[]).map((r) => Number(r.item_id)));
+        return bonus.has(itemId);
+      }
+      let b = bonusMemo.get(itemId);
+      if (b === undefined) bonusMemo.set(itemId, (b = this.itemKeysForItem(house, itemId).some((k) => k.includes(":"))));
+      return b;
+    };
+    for (const key of new Set([...eps.keys(), ...newest.keys()])) {
+      const ep = eps.get(key);
+      const base = ep === undefined ? newKeyBase : baseS[ep];
+      const r = newest.get(key);
+      if (
+        fullEnded !== undefined &&
+        fullEnded > base &&
+        (r === undefined || (endedOf.get(String(r.capture_id)) ?? -Infinity) < fullEnded) &&
+        !key.includes(":") &&
+        !hasBonus(parseInt(key, 10))
+      ) {
+        unlisted.add(key);
+      } else if (r !== undefined && Number(r.at_s) > base) {
+        rows.set(key, {
+          itemKey: key,
+          minPrice: Number(r.min_price),
+          totalQty: Number(r.total_qty),
+          atMs: Number(r.at_s) * 1000,
+          coverage: r.coverage === "full" ? "full" : "partial",
+          captureId: String(r.capture_id),
+        });
+      }
+    }
+    return { rows, unlisted };
+  }
+
+  /** Lays an overlay over base ladders (in place): capture rows corrected by overlayLadder (or added), unlisted keys dropped. */
+  private withOverlay(ladders: Map<string, LadderStep[]>, overlay: CheapestOverlay): Map<string, LadderStep[]> {
+    for (const key of overlay.unlisted) ladders.delete(key);
+    for (const [key, row] of overlay.rows) ladders.set(key, overlayLadder(ladders.get(key), row));
+    return ladders;
   }
 
   /**
@@ -654,12 +896,12 @@ export class AuctionStore {
     return out;
   }
 
-  /** The key's current ladder: per endpoint from its current source; `main` wins over `commodities`. */
+  /** The key's current ladder: per endpoint from its current source; `main` wins over `commodities`; with the capture overlay. */
   ladder(house: number, itemKey: string): LadderStep[] {
     return this.ladders(house, [itemKey]).get(itemKey) ?? [];
   }
 
-  /** `ladder` of each key (keys without one are left out), with the current sources looked up once. */
+  /** `ladder` of each key (keys without one are left out), with the current sources and the overlay looked up once. */
   ladders(house: number, itemKeys: string[]): Map<string, LadderStep[]> {
     const sources = this.currentSources(house);
     const stmts = ENDPOINTS.map((ep) => {
@@ -675,13 +917,17 @@ export class AuctionStore {
         break;
       }
     }
-    return out;
+    return this.withOverlay(out, this.overlay(house, itemKeys, sources));
   }
 
-  /** Every current ladder of the house, per endpoint from its current source; `main` wins over `commodities` for a key, like `ladder`. */
+  /**
+   * Every current ladder of the house, per endpoint from its current source; `main` wins over `commodities` for a key,
+   * like `ladder`. The capture overlay applies, adding keys seen only in captures.
+   */
   allLadders(house: number): Map<string, LadderStep[]> {
     const sources = this.currentSources(house);
-    return this.laddersFrom(house, (ep) => (sources[EP_CODE[ep]]?.kind === "game" ? STORE_SQL.gameLadders : BLIZZARD_LADDERS));
+    const base = this.laddersFrom(house, (ep) => (sources[EP_CODE[ep]]?.kind === "game" ? STORE_SQL.gameLadders : BLIZZARD_LADDERS));
+    return this.withOverlay(base, this.overlay(house, undefined, sources));
   }
 
   /** Every ladder of the house's newest Blizzard snapshots, whatever the current source; `main` wins on a key. */
@@ -788,7 +1034,7 @@ export class AuctionStore {
 
   /** The base key and every variant key ("<id>:<bonus_lists>") of an item that still has rows (Blizzard or in-game). */
   itemKeysForItem(house: number, itemId: number): string[] {
-    return (this.st(STORE_SQL.itemKeysForItem).all(house, itemId) as Row[]).map((r) => String(r.item_key)).sort();
+    return (this.st(STORE_SQL.itemKeysForItem).all(house, itemId, String(itemId)) as Row[]).map((r) => String(r.item_key)).sort();
   }
 
   /**
