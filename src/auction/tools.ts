@@ -7,6 +7,7 @@ import type { AuctionConfig } from "./config.js";
 import { characterFaction, characterMarket, houseArg, resolveHouses, type CharacterMarket } from "./houses.js";
 import { findDeals } from "./deals.js";
 import { registerCraftTools } from "./craftTools.js";
+import { registerSalesTools } from "./salesTools.js";
 import type { ItemNames } from "./items.js";
 import type { RecipeBook } from "./recipes.js";
 import { LAST_SKIPS, changedSaveFiles, findSaveFiles, importGameScans } from "./gameImport.js";
@@ -562,4 +563,5 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
   );
 
   registerCraftTools(tool, deps);
+  registerSalesTools(tool, deps);
 }

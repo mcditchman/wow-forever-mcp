@@ -185,6 +185,26 @@ export class RecipeBook {
     return out;
   }
 
+  /**
+   * Every known recipe of every profession and tier, with reagents and crafted item (from the cache, else Blizzard; no
+   * skill levels). It never writes the cache, so a later profession() still looks up skill levels.
+   */
+  async allKnown(character: { name: string; surname: string }): Promise<Recipe[]> {
+    const data = await this.api.get(`/profile/wow/character/${characterSlug(character.name, character.surname)}/professions`, "profile");
+    const out: Recipe[] = [];
+    const seen = new Set<number>();
+    for (const p of [...(data?.primaries ?? []), ...(data?.secondaries ?? [])]) {
+      for (const tier of p?.tiers ?? []) {
+        for (const k of (tier?.known_recipes ?? []) as { id: number; name: string }[]) {
+          if (typeof k?.id !== "number" || seen.has(k.id)) continue;
+          seen.add(k.id);
+          out.push(this.readCache(k.id) ?? (await this.blizzardRecipe(k.id, k.name)));
+        }
+      }
+    }
+    return out;
+  }
+
   async profession(
     character: { name: string; surname: string },
     profession: string,

@@ -195,7 +195,7 @@ test("every registered auction tool records its use; get_auction_houses reports 
   const { deps, store } = setup();
   const handlers = new Map<string, (a: any) => Promise<unknown>>();
   registerAuctionTools(((name: string, _d: string, _s: unknown, run: (a: any) => Promise<unknown>) => void handlers.set(name, run)) as any, { ...deps, platform: "linux" });
-  for (const name of ["get_item_prices", "get_price_history", "find_auction_deals", "get_auction_houses", "plan_profession_leveling", "find_crafting_profit"]) {
+  for (const name of ["get_item_prices", "get_price_history", "find_auction_deals", "get_auction_houses", "plan_profession_leveling", "find_crafting_profit", "get_sales_record"]) {
     assert.ok(handlers.has(name), name);
   }
   assert.equal(store.getMeta("last_tool_use"), undefined);

@@ -1218,3 +1218,23 @@ test("EXPLAIN QUERY PLAN: overlay queries use the capture indexes", () => {
     assert.ok(!bonus.some((d) => /SCAN (hourly|game_hourly|daily|keys|k)\b/.test(d)), JSON.stringify(bonus));
   });
 });
+
+test("dayMedians reads the day's daily median", () => {
+  withStore((_p, open) => {
+    const s = open();
+    const d0 = Date.UTC(2026, 1, 1);
+    s.saveSnapshot(110, "main", d0 + HOUR, snap([item("2840", 5, 100), item("2589", 1, 7)]));
+    s.saveSnapshot(110, "main", d0 + 3 * HOUR, snap([item("2840", 4, 300)]));
+    s.saveSnapshot(110, "main", d0 + DAY + HOUR, snap([item("2840", 9, 900)]));
+    s.saveSnapshot(111, "main", d0 + HOUR, snap([item("2840", 1, 50)]));
+    // Any time in the day picks that UTC day; keys with no point that day are left out.
+    assert.deepEqual([...s.dayMedians(110, ["2840", "2589", "999"], d0 + 20 * HOUR)], [["2840", 200], ["2589", 7]]);
+    assert.deepEqual([...s.dayMedians(110, ["2840", "2589"], d0 + DAY)], [["2840", 900]]);
+    assert.deepEqual([...s.dayMedians(111, ["2840"], d0)], [["2840", 50]]);
+    assert.equal(s.dayMedians(110, ["2840"], d0 + 2 * DAY).size, 0);
+    // Rolled into the daily table, the same answer.
+    s.rollupAndPrune(d0 + 3 * DAY, 1, 0);
+    assert.equal(s.history(110, "2840", 0, "hourly").length, 0);
+    assert.deepEqual([...s.dayMedians(110, ["2840"], d0)], [["2840", 200]]);
+  });
+});

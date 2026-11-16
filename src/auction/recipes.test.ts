@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FanDbHttpError } from "../fandb.js";
@@ -182,4 +182,38 @@ test("RecipeBook.profession rejects unknown professions", async () => {
     new RecipeBook(api, fanDb, dir).profession({ name: "Test", surname: "Char" }, "Alchemy"),
     /Test Char doesn't know Alchemy\. Known: Blacksmithing, Cooking/,
   );
+});
+
+test("allKnown reads every profession", async () => {
+  const { api, fanDb, calls, dir } = setup();
+  const twoTiers = {
+    async get(path: string): Promise<any> {
+      if (!path.endsWith("/professions")) return api.get(path);
+      calls.api.push(path);
+      return {
+        primaries: [
+          {
+            profession: { id: 164, name: "Blacksmithing" },
+            tiers: [
+              { tier: { id: 1 }, known_recipes: [{ id: 1868, name: "Heavy Grinding Stone" }] },
+              { tier: { id: 2 }, known_recipes: [{ id: 1600, name: "Smelt Bronze" }, { id: 1868, name: "Heavy Grinding Stone" }] },
+            ],
+          },
+          { profession: { id: 186, name: "Mining" }, tiers: [{ tier: { id: 3 } }] },
+        ],
+        secondaries: [{ profession: { id: 185, name: "Cooking" }, tiers: [{ tier: { id: 4 }, known_recipes: [{ id: 1, name: "Mystery Thing" }] }] }],
+      };
+    },
+  };
+  const book = new RecipeBook(twoTiers, fanDb, dir);
+  const all = await book.allKnown({ name: "Test", surname: "Char" });
+  assert.deepEqual(all.map((r) => r.recipeId), [1868, 1600, 1]);
+  assert.equal(all.find((r) => r.recipeId === 1600)!.craftedQty, 2);
+  assert.equal(all.find((r) => r.recipeId === 1600)!.craftedItemId, 2841);
+  assert.equal(calls.pages.length, 0); // Blizzard only: no ZugZugDB lookups
+  assert.equal(existsSync(join(dir, "recipes")), false); // never writes the cache
+  // So a later profession() still looks up skill levels.
+  const s = await book.profession({ name: "Test", surname: "Char" }, "Blacksmithing");
+  assert.deepEqual(s.recipes.find((r) => r.recipeId === 1868)!.skill, { yellow: 100, green: 112, gray: 125 });
+  assert.ok(calls.pages.length > 0);
 });

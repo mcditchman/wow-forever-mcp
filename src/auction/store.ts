@@ -920,6 +920,17 @@ export class AuctionStore {
     return [...points.values()].sort((a, b) => a.at - b.at);
   }
 
+  /** Each key's `history(..., "daily")` median for the UTC day holding `dayMs`; keys with no point that day are left out. */
+  dayMedians(house: number, itemKeys: string[], dayMs: number): Map<string, number> {
+    const day = dayStart(dayMs);
+    const out = new Map<string, number>();
+    for (const key of itemKeys) {
+      const p = this.history(house, key, day, "daily").find((x) => x.at === day);
+      if (p) out.set(key, p.median);
+    }
+    return out;
+  }
+
   /** Aggregates one key's baseline observations (at >= fromMs, one per hour) by UTC day, using the rollup formulas. */
   private aggregateHourly(keyId: number, fromMs: number): Map<number, HourlyAgg> {
     const days = new Map<number, HourlyAgg>();
