@@ -160,6 +160,20 @@ test("replaceOwned replaces a character's view only with a newer one", () => {
   });
 });
 
+test("an empty owned view keeps its time: older reads and identical re-reads change nothing", () => {
+  withStore((s) => {
+    assert.equal(s.sales.replaceOwned("acc", "Hero", 110, T0 + MIN, []), true);
+    assert.deepEqual(s.sales.owned(), [{ account: "acc", character: "Hero", house: 110, atMs: T0 + MIN, items: [] }]);
+    const stamp = s.changeStamp();
+    assert.equal(s.sales.replaceOwned("acc", "Hero", 110, T0, [owned(1)]), false);
+    assert.equal(s.sales.replaceOwned("acc", "Hero", 110, T0 + MIN, []), false);
+    assert.equal(s.changeStamp(), stamp);
+    assert.deepEqual(s.sales.owned()[0].items, []);
+    assert.equal(s.sales.replaceOwned("acc", "Hero", 110, T0 + 2 * MIN, [owned(5)]), true);
+    assert.deepEqual(s.sales.owned()[0].items.map((i) => i.auctionId), [5]);
+  });
+});
+
 test("characters and the first record", () => {
   withStore((s) => {
     assert.equal(s.sales.firstRecordMs(), undefined);
@@ -199,5 +213,22 @@ test("sales tables survive a schema rebuild", () => {
     assert.match(logged[0], /schema changed/);
     assert.equal(t.sales.mail().length, 1);
     assert.equal(t.sales.posts().length, 1);
+  });
+  withStore((s, dbPath, open) => {
+    s.sales.replaceOwned("acc", "Hero", 110, T0, []);
+    s.close();
+    const db = new DatabaseSync(dbPath);
+    db.prepare("UPDATE meta SET v = '1' WHERE k = 'schema_version'").run();
+    db.close();
+    const err = console.error;
+    console.error = () => {};
+    let t: AuctionStore;
+    try {
+      t = open();
+    } finally {
+      console.error = err;
+    }
+    assert.equal(t.sales.replaceOwned("acc", "Hero", 110, T0 - MIN, [owned(1)]), false);
+    assert.equal(t.sales.owned()[0].atMs, T0);
   });
 });

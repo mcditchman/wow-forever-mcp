@@ -25,6 +25,10 @@ export const SALES_DDL = `
     time_left_s INTEGER, status INTEGER NOT NULL,
     PRIMARY KEY (account, character, auction_id)
   ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS ah_owned_views (
+    account TEXT NOT NULL, character TEXT NOT NULL, house INTEGER NOT NULL, at_s INTEGER NOT NULL,
+    PRIMARY KEY (account, character, house)
+  ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS ah_characters (
     account TEXT NOT NULL, name TEXT NOT NULL, surname TEXT NOT NULL, at_s INTEGER NOT NULL,
     PRIMARY KEY (account, name)
@@ -222,10 +226,14 @@ export class SalesTables {
   replaceOwned(account: string, character: string, house: number, atMs: number, items: OwnedRow[]): boolean {
     const atS = secs(atMs);
     const done = this.tx(() => {
-      const cur = this.stmt("SELECT MAX(at_s) AS at_s FROM ah_owned WHERE account = ? AND character = ? AND house = ?").get(
+      const cur = this.stmt("SELECT at_s FROM ah_owned_views WHERE account = ? AND character = ? AND house = ?").get(
         account, character, house,
-      ) as Row;
-      if (cur.at_s !== null && Number(cur.at_s) >= atS) return false;
+      ) as Row | undefined;
+      if (cur !== undefined && Number(cur.at_s) >= atS) return false;
+      this.stmt(
+        `INSERT INTO ah_owned_views (account, character, house, at_s) VALUES (?, ?, ?, ?)
+         ON CONFLICT (account, character, house) DO UPDATE SET at_s = excluded.at_s`,
+      ).run(account, character, house, atS);
       this.stmt("DELETE FROM ah_owned WHERE account = ? AND character = ? AND house = ?").run(account, character, house);
       const ins = this.stmt(
         `INSERT OR REPLACE INTO ah_owned (account, character, house, at_s, auction_id, item_id, item_key, quantity, buyout, bid,
@@ -305,14 +313,18 @@ export class SalesTables {
   }
 
   owned(): { account: string; character: string; house: number; atMs: number; items: OwnedRow[] }[] {
+    const views = this.stmt("SELECT * FROM ah_owned_views ORDER BY account, character, house").all() as Row[];
+    const out = views.map((v) => ({
+      account: String(v.account),
+      character: String(v.character),
+      house: Number(v.house),
+      atMs: Number(v.at_s) * 1000,
+      items: [] as OwnedRow[],
+    }));
     const rows = this.stmt("SELECT * FROM ah_owned ORDER BY account, character, house, auction_id").all() as Row[];
-    const out: { account: string; character: string; house: number; atMs: number; items: OwnedRow[] }[] = [];
     for (const r of rows) {
-      let g = out[out.length - 1];
-      if (!g || g.account !== r.account || g.character !== r.character || g.house !== Number(r.house)) {
-        g = { account: String(r.account), character: String(r.character), house: Number(r.house), atMs: Number(r.at_s) * 1000, items: [] };
-        out.push(g);
-      }
+      const g = out.find((o) => o.account === r.account && o.character === r.character && o.house === Number(r.house));
+      if (!g) continue;
       g.items.push({
         auctionId: Number(r.auction_id),
         itemId: Number(r.item_id),
