@@ -5,14 +5,15 @@
 -- (windowPos, windowOpen); the lines come from WFM.WindowStatusLines (Core.lua, Settings.lua).
 -- Lua 5.1: no goto, no //.
 local NAME = "WoWForeverMCPWindow"
-local WIDTH, HEIGHT = 300, 214
+local WIDTH = 360
+local CHROME = 32 + 6 + 22 + 6 + 22 + 14 -- title, gap, two button rows, margin: the window is this plus the status text
 
 local function Cfg()
   return WOWFOREVERMCP_DB and WOWFOREVERMCP_DB.settings
 end
 
 local frame = CreateFrame("Frame", NAME, UIParent, "BasicFrameTemplateWithInset")
-frame:SetSize(WIDTH, HEIGHT)
+frame:SetSize(WIDTH, CHROME + 70)
 frame:SetFrameStrata("MEDIUM")
 frame:SetToplevel(true)
 frame:SetClampedToScreen(true)
@@ -84,12 +85,14 @@ end)
 
 ---------------------------------------------------------------- contents
 
-local status = frame:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+local status = frame:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
 status:SetPoint("TOPLEFT", frame, "TOPLEFT", 14, -32)
 status:SetPoint("RIGHT", frame, "RIGHT", -14, 0)
 status:SetJustifyH("LEFT")
 status:SetJustifyV("TOP")
-status:SetHeight(96) -- six lines, so the buttons below never move
+status:SetHeight(70)
+
+local BUTTON_W = 164
 
 local function Button(text, width)
   local b = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
@@ -116,7 +119,7 @@ local function Tip(button, text)
   end)
 end
 
-local cheapButton = Button("Cheapest scan", 130)
+local cheapButton = Button("Cheapest scan", BUTTON_W)
 cheapButton:SetPoint("TOPLEFT", status, "BOTTOMLEFT", 0, -6)
 cheapButton:SetScript("OnClick", function()
   WFM.CheapScan()
@@ -131,33 +134,36 @@ Tip(cheapButton, function()
   return "Reads the cheapest price of every item with a few searches."
 end)
 
-local fullButton = Button("Full scan", 130)
+local fullButton = Button("Full scan", BUTTON_W)
 fullButton:SetPoint("LEFT", cheapButton, "RIGHT", 8, 0)
 fullButton:SetScript("OnClick", function()
   WFM.FullScan()
 end)
 Tip(fullButton, function()
+  local note = "The game sometimes doesn't answer."
   if not WFM.AHOpen() then
-    return "Open the auction house to scan."
+    return "Open the auction house to scan. " .. note
   end
   local left = WFM.FullCooldownLeft()
   if left > 0 then
-    return string.format("The game allows a full scan every 15 minutes: %.0f min left.", math.ceil(left / 60))
+    return string.format("The game allows a full scan every 15 minutes: %.0f min left. %s", math.ceil(left / 60), note)
   end
-  return "Reads the whole auction house. The game sometimes doesn't answer."
+  return "Reads the whole auction house. " .. note
 end)
 
-local sendButton = Button("Send to Claude", 130)
+local sendButton = Button("Send to Claude", BUTTON_W)
 sendButton:SetPoint("TOPLEFT", cheapButton, "BOTTOMLEFT", 0, -6)
 sendButton:SetScript("OnClick", function()
   WFM.Send()
 end)
 Tip(sendButton, "Saves the scans and reloads the UI so Claude gets them.")
 
-local settingsButton = Button("Settings...", 130)
+local settingsButton = Button("Settings...", BUTTON_W)
 settingsButton:SetPoint("LEFT", sendButton, "RIGHT", 8, 0)
 settingsButton:SetScript("OnClick", function()
-  WFM.OpenOptions()
+  if WFM.OpenOptions then
+    WFM.OpenOptions()
+  end
 end)
 
 ---------------------------------------------------------------- refreshing
@@ -168,6 +174,9 @@ local function Refresh()
   end
   local ok, lines = pcall(WFM.WindowStatusLines)
   status:SetText(ok and table.concat(lines, "\n") or "no status yet")
+  local h = math.max(14, status:GetStringHeight() or 0)
+  status:SetHeight(h)
+  frame:SetHeight(CHROME + h)
   local open = WFM.AHOpen() and true or false
   local scanning = WFM.CheapScanState() ~= nil
   cheapButton:SetText(scanning and "Stop" or "Cheapest scan")
@@ -206,7 +215,11 @@ local autoHide = false
 
 frame:HookScript("OnHide", function()
   local cfg = Cfg()
-  if cfg and not autoHide then
+  -- Escape closes the AH panel and then this window in one keypress, before AUCTION_HOUSE_CLOSED
+  -- may have arrived: the AH interaction is still open but its frame is already hidden.
+  local ah = _G.AuctionHouseFrame
+  local ahClosing = WFM.AHOpen() and not (ah and ah:IsShown())
+  if cfg and not autoHide and not ahClosing then
     cfg.windowOpen = false
   end
 end)
