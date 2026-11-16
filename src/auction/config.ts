@@ -68,3 +68,39 @@ export function loadAuctionConfig(
     wowDir: env.WOW_DIR?.trim() || (DEFAULT_WOW_DIR[platform] ?? ""),
   };
 }
+
+type Character = { name: string; surname: string };
+
+/**
+ * WOW_CHARACTERS: "Name Surname, Name Surname". The default character comes first; duplicates
+ * (ignoring case) are dropped. Any entry that is not exactly two words throws.
+ */
+export function parseCharacters(raw: string | undefined, defaultCharacter?: Character): Character[] {
+  const out: Character[] = defaultCharacter ? [defaultCharacter] : [];
+  const seen = new Set(out.map((c) => `${c.name} ${c.surname}`.toLowerCase()));
+  if (raw?.trim()) {
+    for (const entry of raw.split(",")) {
+      const words = entry.trim().split(/\s+/).filter(Boolean);
+      if (words.length !== 2) throw new Error(`WOW_CHARACTERS must be "Name Surname, Name Surname", got "${raw}"`);
+      const key = words.join(" ").toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ name: words[0], surname: words[1] });
+    }
+  }
+  return out;
+}
+
+/** A character's surname: one already seen for this account and name wins; else the one configured match. */
+export function surnameFor(
+  account: string,
+  name: string,
+  configured: Character[],
+  seen: { account: string; name: string; surname: string }[],
+): string | undefined {
+  const n = name.toLowerCase();
+  const hit = seen.find((s) => s.account === account && s.name.toLowerCase() === n);
+  if (hit) return hit.surname;
+  const matches = configured.filter((c) => c.name.toLowerCase() === n);
+  return matches.length === 1 ? matches[0].surname : undefined;
+}

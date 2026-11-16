@@ -26,6 +26,8 @@ export interface AuctionDeps {
   /** Test hook: how long a recipe lookup may take before the tools answer "loading" (default 45 s). */
   guardMs?: number;
   defaultCharacter?: { name: string; surname: string };
+  /** The user's characters (WOW_CHARACTERS plus the default), default first. */
+  characters?: Who[];
   /** Which background job get_auction_houses describes (default: this OS). */
   platform?: NodeJS.Platform;
   /**

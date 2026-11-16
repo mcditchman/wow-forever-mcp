@@ -9,7 +9,7 @@ import { BlizzardApiError, BlizzardClient, characterSlug, type Region } from "./
 import * as fmt from "./format.js";
 import { FAN_DB_TYPES, FanDb } from "./fandb.js";
 import { QuestIndex } from "./questIndex.js";
-import { loadAuctionConfig, type AuctionConfig } from "./auction/config.js";
+import { loadAuctionConfig, parseCharacters, type AuctionConfig } from "./auction/config.js";
 import { spawnCollectorWorker, startCollector, WorkerCollector } from "./auction/collector.js";
 import { startWindowsCollection, withTrayStandDown } from "./auction/tray.js";
 import { ItemNames } from "./auction/items.js";
@@ -457,6 +457,7 @@ let auctionStore: import("./auction/store.js").AuctionStore | undefined;
 let registered = false;
 try {
   const cfg = loadAuctionConfig(process.env, resolve(CACHE_DIR, ".."));
+  const characters = parseCharacters(process.env.WOW_CHARACTERS, defaultCharacter);
   const { AuctionStore } = await import("./auction/store.js");
   const store = new AuctionStore(cfg.dbPath);
   registered = true;
@@ -469,6 +470,7 @@ try {
     items: new ItemNames(api, CACHE_DIR, fanDb),
     recipes: new RecipeBook(api, fanDb, CACHE_DIR),
     defaultCharacter,
+    characters,
     importGame: gameImporter({ api, store, cfg, region: REGION, defaultCharacter }),
   });
   auctionCfg = cfg;
