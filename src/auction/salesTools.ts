@@ -5,6 +5,9 @@ import { surnameFor } from "./config.js";
 import { resolveHouses } from "./houses.js";
 import type { Recipe } from "./recipes.js";
 import {
+  marketSells,
+  yoursSells,
+  type Sells,
   costSales,
   expandMail,
   ledger,
@@ -517,4 +520,45 @@ export function registerSalesTools(tool: ToolFn, deps: AuctionDeps): void {
     },
     async (a) => getMarketReport(deps, a),
   );
+}
+
+export const SELLS_NOTE = `sells: yours = your own AH record; market = ${LEFT_LABEL}`;
+export const SELLS_DESCRIPTION =
+  "Each item has sells: how fast it sells (your own record when you have 3+ listings in 30 days, else the market estimate).";
+
+/**
+ * How fast each item sells on a house, keyed by item key: the user's own record when it has 3+ listings in 30 days,
+ * else the market estimate of the last 7 days when the key's endpoint has covered hours, else null. One userRecord, one
+ * items.names and one leftEstimate per call. Any error gives null for every key: the caller still answers.
+ */
+export async function sellsFor(
+  deps: AuctionDeps,
+  house: number,
+  items: { itemId: number; itemKey: string }[],
+  nowMs: number,
+): Promise<Map<string, Sells | null>> {
+  const out = new Map<string, Sells | null>(items.map((i) => [i.itemKey, null]));
+  if (items.length === 0) return out;
+  try {
+    const { store } = deps;
+    const record = await userRecord(deps, nowMs);
+    const names = await deps.items.names([...new Set(items.map((i) => i.itemId))]);
+    const est = store.leftEstimate(house, nowMs - 7 * DAY, items.map((i) => i.itemKey));
+    const first = store.sales.firstRecordMs(house) ?? nowMs;
+    const result = new Map<string, Sells | null>();
+    for (const i of items) {
+      const yours = yoursSells(record.outcomes, { itemId: i.itemId, itemName: names.get(i.itemId) ?? "" }, house, nowMs, first);
+      if (yours) {
+        result.set(i.itemKey, yours);
+        continue;
+      }
+      const counts = est.keys.get(i.itemKey);
+      const cov = counts ? est.covered[counts.endpoint] : undefined;
+      const fig = counts && cov ? leftFigure(counts, cov.seconds, cov.days) : undefined;
+      result.set(i.itemKey, fig ? marketSells(fig) : null);
+    }
+    return result;
+  } catch {
+    return out;
+  }
 }

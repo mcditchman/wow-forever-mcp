@@ -233,3 +233,26 @@ test("find_crafting_profit estimates an off-AH reagent from its vendor price", a
   assert.equal(r.recipes[0].profit_copper, 850);
   assert.deepEqual(r.recipes[0].vendor_estimated, ["Flux"]);
 });
+
+test("find_crafting_profit keeps its order and shows sells beside profit", async () => {
+  resetProfessionGuard();
+  const book = {
+    profession: async () =>
+      state([recipe({ recipeId: 1, name: "Cheap", craftedItemId: 900 }), recipe({ recipeId: 2, name: "Rich", craftedItemId: 901 })]),
+    recipesOnly: async () => undefined,
+  };
+  const { store, deps } = setup(book);
+  snap(store, { 500: 100, 900: 1000, 901: 5000 });
+  const before: any = await findCraftingProfit(deps, { profession: "Blacksmithing", house: 113 });
+  (store as any).leftEstimate = () => ({
+    covered: { main: { seconds: 7 * 86400, days: 7 }, commodities: { seconds: 0, days: 0 } },
+    keys: new Map([["900", { endpoint: "main", earlyQty: 7, earlyCheapQty: 0, partialQty: 0, earlyListings: 1, lateListings: 1, prevQty: 0 }]]),
+  });
+  const r: any = await findCraftingProfit(deps, { profession: "Blacksmithing", house: 113 });
+  assert.deepEqual(r.recipes.map((x: any) => x.recipe), before.recipes.map((x: any) => x.recipe));
+  assert.deepEqual(r.recipes.map((x: any) => x.recipe), ["Rich", "Cheap"]);
+  assert.equal(r.recipes[1].sells.per_day, 1);
+  assert.equal(r.recipes[1].sells.source, "market");
+  assert.equal(r.recipes[0].sells, null);
+  assert.match(r.note, /sells: yours = your own AH record; market = left the AH: an estimate\. Cancels count in it, and listings bought within an hour of posting don't\.$/);
+});

@@ -19,6 +19,7 @@ import {
 } from "./tools.js";
 import { ItemNames } from "./items.js";
 
+const SELLS_NOTE = "sells: yours = your own AH record; market = left the AH: an estimate. Cancels count in it, and listings bought within an hour of posting don't.";
 const INDEX = { auctions: [{ id: 113, name: "Horde Auction House" }, { id: 110, name: "Alliance Auction House" }] };
 const IDX = "<sitemapindex><loc>https://zugzugdb.com/sitemap-item-1.xml</loc></sitemapindex>";
 const ITEMS = "<urlset><loc>https://zugzugdb.com/item/2840/copper-bar</loc></urlset>";
@@ -184,7 +185,8 @@ test("find_auction_deals skips short history and says so, then finds a deal with
   assert.equal(r2.deals.length, 1);
   assert.equal(r2.deals[0].name, "Copper Bar");
   assert.equal(r2.deals[0].discount, "-50%");
-  assert.equal(r2.note, "Blizzard provides no sales data; resale speed is unknown.");
+  assert.equal(r2.note, SELLS_NOTE);
+  assert.equal(r2.deals[0].sells, null);
   assert.ok(r2.deals[0].flip.profit_each);
   const empty: any = await findAuctionDeals(setup().deps, { house: 113 });
   assert.equal(empty.status, "no data yet");
@@ -652,4 +654,81 @@ test("get_auction_houses shows the left-the-AH status with the label", async () 
   const r = await handlersFor(deps)("get_auction_houses");
   assert.equal(r.left_ah_estimate.skipped_long_gaps, 2);
   assert.deepEqual(r.left_ah_estimate.bucket_check, { checked: 20, inconsistent: 2, by_transition: { "VERY_LONG>LONG": [8, 2] } });
+});
+
+function priced(store: AuctionStore) {
+  const at = Math.floor((Date.now() - 3_600_000) / 1000) * 1000;
+  store.saveSnapshot(113, "commodities", at, {
+    items: [{ itemKey: "2840", itemId: 2840, low: 1234, median: 1500, quantity: 40, listings: 5 }],
+    ladders: new Map(),
+  });
+}
+const fakeEstimate = (keys: Map<string, any>) => () => ({
+  covered: { main: { seconds: 0, days: 0 }, commodities: { seconds: 7 * 86400, days: 7 } },
+  keys,
+});
+const counts = { endpoint: "commodities", earlyQty: 14, earlyCheapQty: 0, partialQty: 0, earlyListings: 2, lateListings: 2, prevQty: 0 };
+
+test("get_item_prices shows market sells with the label", async () => {
+  const { deps, store } = setup();
+  priced(store);
+  (store as any).leftEstimate = fakeEstimate(new Map([["2840", counts]]));
+  const r: any = await getItemPrices(deps, { items: [2840], house: 113 });
+  assert.deepEqual(r.items[0].sells, { source: "market", per_day: 2, share: 0.5, days: 7, note: LEFT_LABEL });
+});
+
+test("get_item_prices gives every variant row its own sells, null without covered hours", async () => {
+  const { deps, store } = setup();
+  const at = Math.floor((Date.now() - 3_600_000) / 1000) * 1000;
+  store.saveSnapshot(113, "main", at, {
+    items: [
+      { itemKey: "2840", itemId: 2840, low: 100, median: 100, quantity: 1, listings: 1 },
+      { itemKey: "2840:r5", itemId: 2840, low: 200, median: 200, quantity: 1, listings: 1 },
+    ],
+    ladders: new Map(),
+  });
+  let calls = 0;
+  (store as any).leftEstimate = (...a: unknown[]) => {
+    calls++;
+    return fakeEstimate(new Map([["2840", { ...counts, endpoint: "main" }], ["2840:r5", { ...counts, endpoint: "main" }]]))(...a as []);
+  };
+  const r: any = await getItemPrices(deps, { items: [2840], house: 113 });
+  assert.equal(calls, 1);
+  assert.equal(r.items[0].variants.length, 2);
+  for (const v of r.items[0].variants) assert.equal(v.sells, null); // main has no covered hours
+});
+
+test("three of your listings switch it to yours", async () => {
+  const { deps, store } = setup();
+  priced(store);
+  (store as any).leftEstimate = fakeEstimate(new Map([["2840", counts]]));
+  const now = Date.now();
+  store.sales.saveMailRead(
+    "acc",
+    [0, 1, 2].map((i) => ({
+      account: "acc", character: "Hero", kind: "sold" as const, itemName: "Copper Bar", count: 10, money: 950,
+      sentMs: Math.floor((now - 2 * 86_400_000 - i * 3_600_000) / 1000) * 1000, house: 113, itemId: 2840, link: null, other: null,
+      bid: null, buyout: 1000, deposit: null, cut: 50, invoice: true, firstSeenMs: now,
+    })),
+  );
+  const r: any = await getItemPrices(deps, { items: [2840], house: 113 });
+  assert.equal(r.items[0].sells.source, "yours");
+  assert.equal(r.items[0].sells.per_day, 10);
+  assert.equal(r.items[0].sells.share, 1);
+});
+
+test("a failing sales lookup still answers with sells null", async () => {
+  const { deps, store } = setup();
+  priced(store);
+  (store as any).leftEstimate = () => {
+    throw new Error("boom");
+  };
+  const r: any = await getItemPrices(deps, { items: [2840], house: 113 });
+  assert.equal(r.items[0].name, "Copper Bar");
+  assert.equal(r.items[0].sells, null);
+  (store.sales as any).posts = () => {
+    throw new Error("boom");
+  };
+  const again: any = await getItemPrices(deps, { items: [2840], house: 113 });
+  assert.equal(again.items[0].sells, null);
 });

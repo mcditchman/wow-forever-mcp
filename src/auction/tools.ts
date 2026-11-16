@@ -7,7 +7,7 @@ import type { AuctionConfig } from "./config.js";
 import { characterFaction, characterMarket, houseArg, resolveHouses, type CharacterMarket } from "./houses.js";
 import { findDeals } from "./deals.js";
 import { registerCraftTools } from "./craftTools.js";
-import { registerSalesTools } from "./salesTools.js";
+import { registerSalesTools, sellsFor, SELLS_DESCRIPTION, SELLS_NOTE } from "./salesTools.js";
 import type { ItemNames } from "./items.js";
 import type { RecipeBook } from "./recipes.js";
 import { LAST_SKIPS, changedSaveFiles, findSaveFiles, importGameScans } from "./gameImport.js";
@@ -268,13 +268,21 @@ export async function getItemPrices(deps: AuctionDeps, args: ItemPricesArgs): Pr
   const now = Date.now();
   const source = pricesFrom(store, house.id, now);
   const results: unknown[] = [];
-  for (const r of await resolveItems(deps, inputs)) {
+  const resolvedItems = await resolveItems(deps, inputs);
+  const perItem = resolvedItems.map((r) => ("id" in r ? { id: r.id, keys: store.itemKeysForItem(house.id, r.id) } : undefined));
+  const sells = await sellsFor(
+    deps,
+    house.id,
+    perItem.flatMap((p) => (p ? p.keys.map((k) => ({ itemId: p.id, itemKey: k })) : [])),
+    now,
+  );
+  for (const [n, r] of resolvedItems.entries()) {
     if (!("id" in r)) {
       results.push({ input: r.input, status: "not_found" });
       continue;
     }
     const name = await items.name(r.id);
-    const keys = store.itemKeysForItem(house.id, r.id);
+    const keys = perItem[n]!.keys;
     const latest = store.latest(house.id, keys);
     if (latest.size === 0) {
       results.push({
@@ -292,6 +300,7 @@ export async function getItemPrices(deps: AuctionDeps, args: ItemPricesArgs): Pr
     const rows = [...latest.values()].map((l) => ({
       variant: variantLabel(l.itemKey),
       ...(l.listedNow ? {} : { status: "not listed now" }),
+      sells: sells.get(l.itemKey) ?? null,
       low: fmt.money(l.low),
       median: fmt.money(l.median),
       quantity: l.cheapest ? `unknown at ${fmt.money(l.low)}; ${l.quantity} listed in all` : l.quantity,
@@ -400,6 +409,7 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
   });
   const top = deals.slice(0, limit);
   const names = await items.names([...new Set(top.map((d) => d.itemId))]);
+  const sells = await sellsFor(deps, house.id, top.map((d) => ({ itemId: d.itemId, itemKey: d.itemKey })), now);
   const out: Record<string, unknown> = {
     house: houseOut,
     as_of: iso(last),
@@ -418,6 +428,7 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
       row.deeper_steps = d.deeperSteps;
       row.median_7d = fmt.money(d.median7d);
       row.discount = `-${Math.round(d.discount * 100)}%`;
+      row.sells = sells.get(d.itemKey) ?? null;
       if (d.flip) {
         row.flip = {
           resale: fmt.money(d.flip.resale),
@@ -431,7 +442,7 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
     skipped_short_history: skipped,
   };
   const notes: string[] = [];
-  if (flip) notes.push("Blizzard provides no sales data; resale speed is unknown.");
+  if (flip) notes.push(SELLS_NOTE);
   if (deals.length === 0 && ladders.size > 0 && skipped === ladders.size) {
     notes.push(`not enough history yet (need ${minHours} hours)`);
   }
@@ -471,7 +482,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
 
   tool(
     "get_item_prices",
-    "Current auction price for items from the collected price history: lowest price, median, quantity, 7-day and 30-day medians, and the current median versus the 7-day median. Items are ids or names. Variants (e.g. random-enchant suffixes) are reported separately.",
+    "Current auction price for items from the collected price history: lowest price, median, quantity, 7-day and 30-day medians, and the current median versus the 7-day median. Items are ids or names. Variants (e.g. random-enchant suffixes) are reported separately. " + SELLS_DESCRIPTION,
     {
       items: z.array(itemInput).optional().describe("Item ids or names"),
       item: itemInput.optional().describe("A single item id or name"),
@@ -494,7 +505,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
 
   tool(
     "find_auction_deals",
-    "Find items currently listed well below their 7-day median price. Each item shows its cheapest qualifying step (price, quantity at that price, how many deeper steps also qualify). With flip=true, also shows resale value after the 5% cut, profit each, supply below resale, and price stability. Items with too little history are skipped.",
+    "Find items currently listed well below their 7-day median price. Each item shows its cheapest qualifying step (price, quantity at that price, how many deeper steps also qualify). With flip=true, also shows resale value after the 5% cut, profit each, supply below resale, and price stability. Items with too little history are skipped. " + SELLS_DESCRIPTION,
     {
       threshold: z.number().min(0).max(1).optional().describe("Minimum discount vs the 7-day median (default 0.30)"),
       min_hours: z.number().int().min(0).optional().describe(`Minimum hours of price history, one per hourly snapshot (default ${DEAL_MIN_HOURS}, about a day)`),
