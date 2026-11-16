@@ -325,7 +325,7 @@ export const STORE_SQL = {
   leftKeysHourly: `SELECT k.item_key AS item_key, k.ep AS ep, SUM(h.early_qty) AS early_qty, SUM(h.early_listings) AS early_listings, SUM(h.early_cheap_qty) AS early_cheap_qty,
       SUM(h.late_qty) AS late_qty, SUM(h.late_listings) AS late_listings, SUM(h.partial_qty) AS partial_qty
     FROM keys k JOIN left_hourly h ON h.key_id=k.id AND h.at_s>=?2*${DAY_S}
-    WHERE k.house=?1 AND NOT EXISTS (SELECT 1 FROM left_days x WHERE x.house=k.house AND x.day=h.at_s/${DAY_S}) GROUP BY k.id`,
+    WHERE k.house=?1 AND NOT EXISTS (SELECT 1 FROM left_days x WHERE x.house=k.house AND x.ep IN (0,1) AND x.day=h.at_s/${DAY_S}) GROUP BY k.id`,
   leftKeysRolledOnly: `SELECT k.item_key AS item_key, k.ep AS ep, SUM(d.early_qty) AS early_qty, SUM(d.early_listings) AS early_listings, SUM(d.early_cheap_qty) AS early_cheap_qty,
       SUM(d.late_qty) AS late_qty, SUM(d.late_listings) AS late_listings, SUM(d.partial_qty) AS partial_qty
     FROM keys k JOIN left_daily d ON d.key_id=k.id AND d.day>=?2 WHERE k.house=?1 AND k.item_key IN (SELECT value FROM json_each(?3)) GROUP BY k.id`,
@@ -333,11 +333,11 @@ export const STORE_SQL = {
       SUM(h.late_qty) AS late_qty, SUM(h.late_listings) AS late_listings, SUM(h.partial_qty) AS partial_qty
     FROM keys k JOIN left_hourly h ON h.key_id=k.id AND h.at_s>=?2*${DAY_S}
     WHERE k.house=?1 AND k.item_key IN (SELECT value FROM json_each(?3))
-      AND NOT EXISTS (SELECT 1 FROM left_days x WHERE x.house=k.house AND x.day=h.at_s/${DAY_S}) GROUP BY k.id`,
+      AND NOT EXISTS (SELECT 1 FROM left_days x WHERE x.house=k.house AND x.ep IN (0,1) AND x.day=h.at_s/${DAY_S}) GROUP BY k.id`,
   /** Covered time per endpoint since day ?2: rolled days, then the intervals of days with no left_days row (of any endpoint). */
   leftCoveredRolled: "SELECT ep, SUM(covered_s) AS s, COUNT(*) AS days FROM left_days WHERE house=?1 AND day>=?2 GROUP BY ep",
   leftCoveredHourly: `SELECT i.ep AS ep, SUM(i.gap_s) AS s, COUNT(DISTINCT i.at_s/${DAY_S}) AS days FROM left_intervals i
-    WHERE i.house=?1 AND i.at_s>=?2*${DAY_S} AND NOT EXISTS (SELECT 1 FROM left_days x WHERE x.house=i.house AND x.day=i.at_s/${DAY_S}) GROUP BY i.ep`,
+    WHERE i.house=?1 AND i.at_s>=?2*${DAY_S} AND NOT EXISTS (SELECT 1 FROM left_days x WHERE x.house=i.house AND x.ep IN (0,1) AND x.day=i.at_s/${DAY_S}) GROUP BY i.ep`,
 } as const;
 
 /**

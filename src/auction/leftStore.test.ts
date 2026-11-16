@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { AuctionStore } from "./store.js";
+import { AuctionStore, STORE_SQL } from "./store.js";
 import type { Comparison, LeftCounts, PrevAuction } from "./leftAh.js";
 import type { ItemSummary, SnapshotSummary } from "./summarize.js";
 
@@ -276,5 +276,22 @@ test("a schema rebuild drops left tables", () => {
     assert.equal(s2.leftPrev(110, "main"), undefined);
     assert.equal(s2.leftCheck().intervals, 0);
     for (const t of ["left_prev", "left_intervals", "left_hourly", "left_daily", "left_days"]) assert.equal(count(dbPath, t), 0, t);
+  });
+});
+
+test("the rolled-day probes seek on the full left_days primary key", () => {
+  withStore((dbPath, open) => {
+    open().close();
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    const cases: [string, unknown[]][] = [
+      [STORE_SQL.leftKeysHourly, [1, 1]],
+      [STORE_SQL.leftKeysHourlyOnly, [1, 1, "[]"]],
+      [STORE_SQL.leftCoveredHourly, [1, 1]],
+    ];
+    for (const [sql, args] of cases) {
+      const plan = (db.prepare("EXPLAIN QUERY PLAN " + sql).all(...(args as [])) as { detail: string }[]).map((r) => r.detail).join(" | ");
+      assert.ok(plan.includes("SEARCH x USING PRIMARY KEY (house=? AND ep=? AND day=?)"), plan);
+    }
+    db.close();
   });
 });
