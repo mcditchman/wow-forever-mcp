@@ -2,6 +2,8 @@
 -- reads it a few hundred auctions per frame, and saves one scan record per copy in
 -- WOWFOREVERMCP_DB.scans (fields: src/auction/gameFormat.ts GameScanRecord). The pure parts
 -- (variant keys, aggregation, encoding) are in Encode.lua.
+-- It also records AH browse results into one cheapest-price capture per AH visit (WOWFOREVERMCP_DB.cheapest)
+-- and runs our own cheapest scan: a blank browse query paged to the end (pure parts in Cheapest.lua).
 -- Lua 5.1: no goto, no //, numbers printed with %.0f.
 local ADDON = ...
 
@@ -14,6 +16,8 @@ local NOTE_EVERY = 15    -- seconds between "still loading" lines (chat setting 
 -- How long to wait for item info: WFM.LoadWait (Settings.lua).
 local SAME_COPY = 120    -- another REPLICATE_ITEM_LIST_UPDATE this soon is the same copy again
 local DB_VERSION = 2
+local CHEAP_ON_OPEN = 1.5 -- seconds after AUCTION_HOUSE_SHOW, so the AH UI's own first query goes first
+local PAGE_NOTE = 10      -- a page line every this many pages of our cheapest scan (chat setting All)
 
 -- SPIKE: settle in game. The neutral (Blackwater) auction houses: Booty Bay (Stranglethorn Vale),
 -- Gadgetzan (Tanaris), Everlook (Winterspring). Map ids from C_Map.GetBestMapForUnit("player");
@@ -28,7 +32,7 @@ local REGION_BY_NUMBER = { [1] = "us", [2] = "kr", [3] = "eu", [4] = "tw", [5] =
 
 local db              -- WOWFOREVERMCP_DB, once ADDON_LOADED
 local ahOpen = false
-local ask             -- { token, manual } while waiting for the game's answer
+local ask             -- { token } while waiting for the game's answer
 local askToken = 0
 local read            -- the read in progress
 local sendAnyway = false
@@ -55,10 +59,16 @@ local session = {
 local capture             -- the open capture, or nil
 local lastCapture         -- the newest capture record saved this session
 local newestQuery         -- { blank, own, at } of the newest SendBrowseQuery the hook saw
-local ownMark             -- { blank } set by WFM.MarkOwnQuery just before our own query goes out
+local ownMark             -- true from WFM.MarkOwnQuery until our own query has gone out
 local queryCount = 0      -- SendBrowseQuery calls the hook saw
 local updatedAtCount = 0  -- queryCount at the last UPDATED event
 local resultsFor = { blank = false, own = false } -- the query the current results answer
+local resultsKnown = false   -- an UPDATED was seen, so resultsFor is set
+local otherBlankSeen = false -- someone else sent a blank query during this AH visit
+
+-- Our own cheapest scan while it runs: { step = WFM.ScanStep state, items, startedAt = time(), answered }.
+local cheap
+local CheapAnswer -- (rowCount, isFirst), defined with the scan below
 
 ---------------------------------------------------------------- helpers
 
@@ -314,6 +324,9 @@ local function OnBrowseQuery(query)
   session.hookCalls = session.hookCalls + 1
   if blank then
     session.hookBlank = session.hookBlank + 1
+    if not own then
+      otherBlankSeen = true
+    end
   end
   if own then
     session.hookOwn = session.hookOwn + 1
@@ -362,21 +375,31 @@ local function AddRow(row)
   capture:Add(key, price, qty, time())
 end
 
+-- Searches are recorded when the setting says so; our own scan's results always are. Whose results
+-- they are comes from the query they answer, or before the first UPDATED from the newest query.
 local function ShouldRecord()
-  return db.settings.recordSearches or (newestQuery ~= nil and newestQuery.own)
+  if db.settings.recordSearches then
+    return true
+  end
+  if resultsKnown then
+    return resultsFor.own
+  end
+  return newestQuery ~= nil and newestQuery.own
+end
+
+-- True when the browse results reached the last page.
+local function HasFull()
+  local api = C_AuctionHouse
+  if not (api and api.HasFullBrowseResults) then
+    return false
+  end
+  local ok, full = pcall(api.HasFullBrowseResults)
+  return ok and Plain(full) == true
 end
 
 -- The results reached the last page: the capture is full for the query they answer.
 local function CheckFull()
-  if not capture then
-    return
-  end
-  local api = C_AuctionHouse
-  if not (api and api.HasFullBrowseResults) then
-    return
-  end
-  local ok, full = pcall(api.HasFullBrowseResults)
-  if not (ok and Plain(full) == true) then
+  if not (capture and HasFull()) then
     return
   end
   capture:MarkFull(time(), resultsFor.own and "self" or "other", resultsFor.blank)
@@ -406,19 +429,25 @@ local function OnBrowseUpdated()
   if queryCount ~= updatedAtCount and newestQuery then
     resultsFor = { blank = newestQuery.blank, own = newestQuery.own }
   else
-    resultsFor = { blank = false, own = newestQuery ~= nil and newestQuery.own or false }
+    resultsFor = { blank = false, own = false }
   end
+  resultsKnown = true
   updatedAtCount = queryCount
-  if not ShouldRecord() then
+  local ours = cheap ~= nil and resultsFor.own -- the first page of our scan's results
+  if not (ours or ShouldRecord()) then
     return
   end
+  local rows
   local api = C_AuctionHouse
-  if not (api and api.GetBrowseResults) then
-    return
+  if api and api.GetBrowseResults then
+    local ok, got = pcall(api.GetBrowseResults)
+    rows = ok and got or nil
   end
-  local ok, rows = pcall(api.GetBrowseResults)
-  if ok then
+  if rows and ShouldRecord() then
     ReadRows(rows)
+  end
+  if ours then
+    CheapAnswer(type(rows) == "table" and #rows or 0, true)
   end
 end
 
@@ -426,6 +455,10 @@ local function OnBrowseAdded(rows)
   session.added = session.added + 1
   if ShouldRecord() then
     ReadRows(rows)
+  end
+  -- A later page of our scan's results (never before our own query's UPDATED).
+  if cheap and cheap.answered and resultsFor.own then
+    CheapAnswer(type(rows) == "table" and #rows or 0, false)
   end
 end
 
@@ -441,8 +474,131 @@ function WFM.UnsentCount()
   local caps = db and db.cheapest or {}
   return math.min(session.unsent, #scans) + math.min(session.unsentCaptures, #caps)
 end
-function WFM.MarkOwnQuery(isBlank)
-  ownMark = { blank = isBlank and true or false }
+-- Tags the next SendBrowseQuery as ours. The sender clears the mark after the send (see SendOwn):
+-- the hook doesn't run when the send throws, and the user's next query mustn't count as ours.
+function WFM.MarkOwnQuery()
+  ownMark = true
+end
+
+---------------------------------------------------------------- our own cheapest scan
+
+local cheapClock = CreateFrame("Frame")
+local cheapElapsed = 0
+
+-- Sends our blank whole-AH query. Returns true, or false and the error.
+local function SendOwn()
+  local api = C_AuctionHouse
+  if not (api and type(api.SendBrowseQuery) == "function") then
+    return false, "this game has no C_AuctionHouse.SendBrowseQuery"
+  end
+  WFM.MarkOwnQuery(true)
+  local ok, err = pcall(api.SendBrowseQuery, { searchString = "", sorts = {}, filters = {}, itemClassFilters = {} })
+  ownMark = nil
+  return ok, err
+end
+
+local function RequestMore()
+  local api = C_AuctionHouse
+  if not (api and type(api.RequestMoreBrowseResults) == "function") then
+    return false, "this game has no C_AuctionHouse.RequestMoreBrowseResults"
+  end
+  return pcall(api.RequestMoreBrowseResults)
+end
+
+-- Ends our scan; `msg` (if any) goes to chat as a result line. The rows read stay in the capture.
+local function EndCheap(msg)
+  cheap = nil
+  cheapClock:SetScript("OnUpdate", nil)
+  if msg then
+    Say(msg)
+  end
+  Changed()
+end
+
+-- Does what WFM.ScanStep said.
+local function CheapAct(action)
+  if action == "send-more" then
+    local ok, err = RequestMore()
+    if not ok then
+      EndCheap("cheapest scan stopped: asking for the next page failed: " .. tostring(err))
+      return
+    end
+    local pages = cheap.step.pages
+    if pages % PAGE_NOTE == 0 then
+      Say(string.format("cheapest scan: page %.0f, %s items so far", pages, Num(cheap.items)), "progress")
+    end
+    Changed()
+  elseif action == "finish" then
+    EndCheap(string.format("cheapest prices for %s items in %.0f s. Send to Claude to update",
+      Num(cheap.items), math.max(0, time() - cheap.startedAt)))
+  elseif action == "stop-search" then
+    EndCheap("cheapest scan stopped by a search; press Cheapest scan to run it again")
+  elseif action == "stop-timeout" then
+    EndCheap("the game didn't answer; try again")
+  end
+end
+
+-- A page of our results arrived (its rows are already in the capture).
+CheapAnswer = function(rowCount, isFirst)
+  if isFirst then
+    cheap.answered = true
+  end
+  cheap.items = cheap.items + rowCount
+  CheapAct(WFM.ScanStep(cheap.step, { name = "answer", full = HasFull() }, time()))
+end
+
+local function CheapTick(_, elapsed)
+  cheapElapsed = cheapElapsed + (elapsed or 0)
+  if cheapElapsed < 1 or not cheap then
+    return
+  end
+  cheapElapsed = 0
+  CheapAct(WFM.ScanStep(cheap.step, "tick", time()))
+end
+
+-- Every SendBrowseQuery the hook sees: one that isn't ours stops our scan at once.
+function WFM.OnBrowseQuerySeen(own)
+  if cheap and not own then
+    CheapAct(WFM.ScanStep(cheap.step, "other-query", time()))
+  end
+end
+
+local function StartCheap()
+  if cheap then
+    return
+  end
+  if not ahOpen then
+    Say("open the auction house first", "reply")
+    return
+  end
+  if session.hookError then
+    -- Without the hook, our query's answers can't be told from anyone else's.
+    Say("can't run the cheapest scan: " .. session.hookError, "reply")
+    return
+  end
+  local step = WFM.NewScanState()
+  WFM.ScanStep(step, "start", time()) -- "send-first"
+  cheap = { step = step, items = 0, startedAt = time(), answered = false }
+  local mapID, zone, subzone = Location()
+  Say(string.format("cheapest scan of the %s AH\226\128\166", AHFaction(mapID, zone, subzone))) -- "…"
+  -- The hook sees this query as ours, so it can't stop the scan here.
+  local ok, err = SendOwn()
+  if not ok then
+    EndCheap("cheapest scan couldn't start: " .. tostring(err))
+    return
+  end
+  cheapElapsed = 0
+  cheapClock:SetScript("OnUpdate", CheapTick)
+  Changed()
+end
+
+-- Starts our cheapest scan, or stops it while it runs.
+local function CheapScan()
+  if cheap then
+    EndCheap("cheapest scan stopped; the prices read so far are kept")
+  else
+    StartCheap()
+  end
 end
 
 ---------------------------------------------------------------- reading the copy
@@ -700,25 +856,20 @@ local function CooldownLeft()
   return math.max(0, db.lastCopy + COOLDOWN - time())
 end
 
-local function AutoLeft()
-  return math.max(CooldownLeft(), (db.lastAsk or 0) + COOLDOWN - time(), 0)
-end
-
-local function AskForCopy(manual)
+local function AskForCopy()
   local api = C_AuctionHouse
   if not (api and api.ReplicateItems) then
-    Say("this game has no C_AuctionHouse.ReplicateItems; can't scan", manual and "reply" or "result")
+    Say("this game has no C_AuctionHouse.ReplicateItems; can't scan", "reply")
     return
   end
   local ok, err = pcall(api.ReplicateItems)
   if not ok then
-    Say("asking for a scan failed: " .. tostring(err), manual and "reply" or "result")
+    Say("asking for a scan failed: " .. tostring(err), "reply")
     return
   end
-  db.lastAsk = time()
   askToken = askToken + 1
   local token = askToken
-  ask = { token = token, manual = manual }
+  ask = { token = token }
   session.lastAsk = "waiting"
   Later(ASK_WAIT, function()
     if not (ask and ask.token == token) then
@@ -726,12 +877,10 @@ local function AskForCopy(manual)
     end
     ask = nil
     session.lastAsk = "no answer"
-    if manual then
-      -- Without a copy seen, the wait is unknown: say the game's limit.
-      local left = CooldownLeft()
-      local minutes = left > 0 and math.ceil(left / 60) or COOLDOWN / 60
-      Say(string.format("the game said not now; next full scan allowed in %.0f min", minutes), "reply")
-    end
+    -- Without a copy seen, the wait is unknown: say the game's limit.
+    local left = CooldownLeft()
+    local minutes = left > 0 and math.ceil(left / 60) or COOLDOWN / 60
+    Say(string.format("the game said not now; next full scan allowed in %.0f min", minutes), "reply")
   end)
 end
 
@@ -751,7 +900,6 @@ local function OnCopy()
   end
   db.lastCopy = now
   if not ours then
-    db.lastAsk = math.max(db.lastAsk or 0, now) -- another addon asked: its 15 minutes count for us too
     if not db.settings.passive then
       session.lastAsk = "another addon's copy (ignored)"
       return
@@ -763,22 +911,31 @@ local function OnCopy()
   end
 end
 
+local showToken = 0
+
+-- The full scan only runs on request (/wf scan or its button); our cheapest scan may start on open.
 local function OnShow()
   ahOpen = true
+  otherBlankSeen = false
+  showToken = showToken + 1
+  local token = showToken
   Changed()
-  if not db.settings.autoScan or read or ask or AutoLeft() > 0 then
+  if not db.settings.cheapOnOpen then
     return
   end
-  -- A moment after opening, so the auction house's own first queries go first.
-  Later(1, function()
-    if ahOpen and db.settings.autoScan and not read and not ask and AutoLeft() == 0 then
-      AskForCopy(false)
+  Later(CHEAP_ON_OPEN, function()
+    -- Not when another addon is already reading the whole AH: our query would wipe its results.
+    if token == showToken and ahOpen and db.settings.cheapOnOpen and not cheap and not otherBlankSeen then
+      StartCheap()
     end
   end)
 end
 
 local function OnClosed()
   ahOpen = false
+  if cheap then
+    EndCheap("cheapest scan stopped: the auction house closed; the prices read so far are kept")
+  end
   CloseCapture()
   if read then
     Finish(false) -- tells the panel
@@ -827,8 +984,8 @@ local function StatusLines()
   else
     Add("no scan yet: open the auction house, or /wf scan there")
   end
-  Add(string.format("unsent scans %.0f (kept %.0f of %.0f) · next full scan allowed in %s · auto scan in %s · last ask: %s",
-    math.min(session.unsent, #scans), #scans, db.settings.keep, MinSec(CooldownLeft()), MinSec(AutoLeft()), session.lastAsk))
+  Add(string.format("unsent scans %.0f (kept %.0f of %.0f) · next full scan allowed in %s · last ask: %s",
+    math.min(session.unsent, #scans), #scans, db.settings.keep, MinSec(CooldownLeft()), session.lastAsk))
   if read then
     local waiting = Waiting(read)
     Add(string.format("reading now: %s/%s%s", Num(read.next), Num(read.total),
@@ -878,7 +1035,8 @@ local function Status()
   end
 end
 
-local function ManualScan()
+-- The full scan: asks the game for its copy (once per 15 minutes, shared with other addons).
+local function FullScan()
   if read then
     Say(string.format("already reading a scan (%s/%s)", Num(read.next), Num(read.total)), "reply")
   elseif not ahOpen then
@@ -886,7 +1044,7 @@ local function ManualScan()
   elseif ask then
     Say("already asked; waiting for the game", "reply")
   else
-    AskForCopy(true)
+    AskForCopy()
   end
 end
 
@@ -938,7 +1096,19 @@ function WFM.PanelStatusLines()
     reading = read and { next = read.next, total = read.total, waiting = Waiting(read) } or nil,
   })
 end
-WFM.ScanNow = ManualScan
+WFM.FullScan = FullScan
+WFM.ScanNow = FullScan -- the options page's "Scan now" button, until it gets its own buttons
+WFM.FullCooldownLeft = function()
+  return db and CooldownLeft() or 0
+end
+WFM.CheapScan = CheapScan
+-- nil, or { pages, items, startedAt } while our cheapest scan runs.
+function WFM.CheapScanState()
+  if not cheap then
+    return nil
+  end
+  return { pages = cheap.step.pages, items = cheap.items, startedAt = cheap.startedAt }
+end
 WFM.Send = Send
 function WFM.AHOpen()
   return ahOpen
@@ -954,7 +1124,9 @@ SlashCmdList["WOWFOREVERMCP"] = function(msg)
   if cmd == "" then
     Status()
   elseif cmd == "scan" then
-    ManualScan()
+    FullScan()
+  elseif cmd == "cheap" then
+    CheapScan()
   elseif cmd == "send" then
     Send()
   elseif cmd == "debug" then
@@ -966,7 +1138,7 @@ SlashCmdList["WOWFOREVERMCP"] = function(msg)
       Say("the options panel isn't available", "reply")
     end
   else
-    Say("/wf (status), /wf scan (scan the auction house now), /wf send (save and reload, so Claude gets it), /wf options", "reply")
+    Say("/wf (status), /wf cheap (cheapest scan: start or stop), /wf scan (full scan), /wf send (save and reload, so Claude gets it), /wf options", "reply")
   end
 end
 

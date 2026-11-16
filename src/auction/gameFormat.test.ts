@@ -224,6 +224,47 @@ test("a later search does not downgrade a full blank read", () => {
   assert.equal(out, "full|self");
 });
 
+/** Runs ScanStep events on one new scan state; returns the actions, then the status and the page count. */
+function scanSteps(chunk: string): string {
+  return runSettings(`
+    local s = WFM.NewScanState() local out = {}
+    local function step(e, now) out[#out + 1] = WFM.ScanStep(s, e, now) end
+    ${chunk}
+    return table.concat(out, ",") .. "|" .. s.status .. "|" .. string.format("%.0f", s.pages)`);
+}
+
+test("ScanStep sends the blank query, then asks for more after each page until the results are full", () => {
+  assert.equal(scanSteps(`step("start", 0)`), "send-first|waiting|0");
+  assert.equal(scanSteps(`step("start", 0) step({ name = "answer", full = false }, 2)`), "send-first,send-more|waiting|1");
+  assert.equal(
+    scanSteps(`step("start", 0) step({ name = "answer", full = false }, 2) step({ name = "answer", full = true }, 3)`),
+    "send-first,send-more,finish|done|2",
+  );
+  // A finished scan ignores late answers; a new start begins again from page 0.
+  assert.equal(
+    scanSteps(`step("start", 0) step({ name = "answer", full = true }, 1) step({ name = "answer", full = false }, 2) step("start", 5)`),
+    "send-first,finish,none,send-first|waiting|0",
+  );
+});
+
+test("ScanStep steps aside for any other search, and only while it waits", () => {
+  assert.equal(scanSteps(`step("start", 0) step("other-query", 1)`), "send-first,stop-search|stopped|0");
+  assert.equal(scanSteps(`step("other-query", 1)`), "none|idle|0");
+  assert.equal(scanSteps(`step("start", 0) step({ name = "answer", full = true }, 1) step("other-query", 2)`), "send-first,finish,none|done|1");
+  assert.equal(scanSteps(`step("start", 0) step("other-query", 1) step({ name = "answer", full = false }, 2)`), "send-first,stop-search,none|stopped|0");
+});
+
+test("ScanStep stops 30 s after the last send without an answer", () => {
+  assert.equal(scanSteps(`step("start", 0) step("tick", 29)`), "send-first,none|waiting|0");
+  assert.equal(scanSteps(`step("start", 0) step("tick", 30)`), "send-first,stop-timeout|stopped|0");
+  // The clock restarts with each send.
+  assert.equal(
+    scanSteps(`step("start", 0) step({ name = "answer", full = false }, 20) step("tick", 49) step("tick", 50)`),
+    "send-first,send-more,none,stop-timeout|stopped|1",
+  );
+  assert.equal(scanSteps(`step("tick", 100)`), "none|idle|0");
+});
+
 test("UpgradeDB keeps a version-1 table's unsent scans and settings", () => {
   const out = runSettings(`
     local t = WFM.UpgradeDB({ version = 1, scans = { { id = "a" } }, settings = { chat = "all", autoScan = false }, lastCopy = 5 })

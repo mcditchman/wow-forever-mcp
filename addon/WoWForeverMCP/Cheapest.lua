@@ -99,3 +99,47 @@ function Capture:Record(meta)
   r.data = table.concat(parts, ";")
   return r
 end
+
+-- Our own cheapest scan: one blank browse query, then one "more" request per page until the results
+-- are full. One request is in flight at a time. state.status: "idle" | "waiting" (a request is out)
+-- | "done" | "stopped"; state.pages counts the answers, state.sentAt is when the last request went out.
+local ANSWER_WAIT = 30 -- seconds without an answer: the game dropped the request
+
+function WFM.NewScanState()
+  return { status = "idle", pages = 0 }
+end
+
+-- event: "start", "other-query" (a SendBrowseQuery that isn't ours), "tick", or
+-- { name = "answer", full = bool } (a page of our results; full when it was the last).
+-- Updates `state` and returns what to do: "send-first" | "send-more" | "finish" | "stop-search"
+-- | "stop-timeout" | "none".
+function WFM.ScanStep(state, event, now)
+  local name = type(event) == "table" and event.name or event
+  local waiting = state.status == "waiting"
+  if name == "start" then
+    if waiting then
+      return "none"
+    end
+    state.status, state.pages, state.startedAt, state.sentAt = "waiting", 0, now, now
+    return "send-first"
+  end
+  if not waiting then
+    return "none"
+  end
+  if name == "answer" then
+    state.pages = state.pages + 1
+    if type(event) == "table" and event.full then
+      state.status = "done"
+      return "finish"
+    end
+    state.sentAt = now
+    return "send-more"
+  elseif name == "other-query" then
+    state.status = "stopped"
+    return "stop-search"
+  elseif name == "tick" and now - state.sentAt >= ANSWER_WAIT then
+    state.status = "stopped"
+    return "stop-timeout"
+  end
+  return "none"
+end
