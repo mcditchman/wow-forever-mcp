@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mapCaptureKeys, overlayLadder, type CheapestRow } from "./cheapest.js";
+import { learnSuffixMap, mapCaptureKeys, overlayLadder, type CheapestRow } from "./cheapest.js";
 import type { CheapestRaw } from "./gameFormat.js";
 import type { LadderStep } from "./summarize.js";
 
@@ -69,4 +69,85 @@ test("overlay does not mutate the base list", () => {
   const copy = structuredClone(base);
   overlayLadder(base, row(130));
   assert.deepEqual(base, copy);
+});
+
+// Gear-version table.
+const steps1 = (price: number, quantity: number): LadderStep[] => [{ price, quantity }];
+
+test("learnSuffixMap learns a table from rows that match one bonus key each", () => {
+  const keys: Record<number, string[]> = {
+    10058: ["10058:12718", "10058:12719", "10058:12720"],
+    10060: ["10060:12720"], 10061: ["10061:12718"], 10062: ["10062:12719"],
+  };
+  const ladders = new Map<string, LadderStep[]>([
+    ["10058:12718", steps1(17600, 1)], ["10058:12719", steps1(17600, 3)], ["10058:12720", steps1(17600, 2)],
+    ["10060:12720", steps1(10000, 1)], ["10061:12718", steps1(300, 4)], ["10062:12719", steps1(200, 5)],
+  ]);
+  const rows = [
+    raw({ itemId: 10058, suffix: 14299, minPrice: 17600, totalQty: 2 }),
+    raw({ itemId: 10058, suffix: 14300, minPrice: 17600, totalQty: 1 }),
+    raw({ itemId: 10058, suffix: 14301, minPrice: 17600, totalQty: 3 }),
+    raw({ itemId: 10060, suffix: 14299, minPrice: 10000, totalQty: 1 }),
+    raw({ itemId: 10061, suffix: 14300, minPrice: 300, totalQty: 4 }),
+    raw({ itemId: 10062, suffix: 14301, minPrice: 200, totalQty: 5 }),
+  ];
+  // A third agreeing vote for each suffix.
+  for (const [id, suffix, b] of [[10070, 14299, 12720], [10071, 14300, 12718], [10072, 14301, 12719]]) {
+    keys[id] = [`${id}:${b}`]; ladders.set(`${id}:${b}`, steps1(9, 1)); rows.push(raw({ itemId: id, suffix, minPrice: 9, totalQty: 1 }));
+  }
+  const m = learnSuffixMap(rows, (id) => keys[id] ?? [], ladders);
+  assert.deepEqual([...m].sort(), [[14299, 12720], [14300, 12718], [14301, 12719]]);
+});
+
+function voteRows(n: number, bonusFor: (i: number) => number): { rows: CheapestRaw[]; keys: (id: number) => string[]; ladders: Map<string, LadderStep[]> } {
+  const rows: CheapestRaw[] = [];
+  const ladders = new Map<string, LadderStep[]>();
+  for (let i = 0; i < n; i++) {
+    const id = 100 + i;
+    ladders.set(`${id}:${bonusFor(i)}`, steps1(50 + i, 2));
+    rows.push(raw({ itemId: id, suffix: 7, minPrice: 50 + i, totalQty: 2 }));
+  }
+  return { rows, keys: (id) => [...ladders.keys()].filter((k) => k.startsWith(`${id}:`)), ladders };
+}
+
+test("learnSuffixMap needs 3 votes", () => {
+  const v = voteRows(2, () => 5);
+  assert.equal(learnSuffixMap(v.rows, v.keys, v.ladders).size, 0);
+  const w = voteRows(3, () => 5);
+  assert.deepEqual([...learnSuffixMap(w.rows, w.keys, w.ladders)], [[7, 5]]);
+});
+
+test("learnSuffixMap needs 90% agreement", () => {
+  const v = voteRows(10, (i) => (i < 8 ? 5 : 6));
+  assert.equal(learnSuffixMap(v.rows, v.keys, v.ladders).size, 0);
+  const w = voteRows(10, (i) => (i < 9 ? 5 : 6));
+  assert.deepEqual([...learnSuffixMap(w.rows, w.keys, w.ladders)], [[7, 5]]);
+});
+
+test("learnSuffixMap: a row matching two bonus keys casts no vote", () => {
+  const v = voteRows(3, () => 5);
+  v.ladders.set("100:6", steps1(50, 2)); // item 100 now matches two keys
+  assert.equal(learnSuffixMap(v.rows, v.keys, v.ladders).size, 0);
+});
+
+test("learnSuffixMap ignores multi-bonus keys, plain rows and pets", () => {
+  const v = voteRows(3, () => 5);
+  const multi = new Map([["100:5.9", steps1(50, 2)], ["101:5.9", steps1(51, 2)], ["102:5.9", steps1(52, 2)]]);
+  assert.equal(learnSuffixMap(v.rows, v.keys, multi).size, 0);
+  assert.equal(learnSuffixMap(v.rows.map((r) => ({ ...r, suffix: 0 })), v.keys, v.ladders).size, 0);
+  assert.equal(learnSuffixMap(v.rows.map((r) => ({ ...r, petSpecies: 3 })), v.keys, v.ladders).size, 0);
+});
+
+test("mapCaptureKeys with a table maps a suffix row to its bonus key", () => {
+  const map = new Map([[14310, 12730]]);
+  const row = raw({ itemId: 10104, suffix: 14310 });
+  const a = mapCaptureKeys([row], () => ["10104:12730", "10104:12745"], map);
+  assert.equal(a.mapped[0].itemKey, "10104:12730");
+  const b = mapCaptureKeys([raw({ itemId: 2077, suffix: 14310 })], () => ["2077:12730.12701"], map);
+  assert.equal(b.mapped.length, 0);
+  assert.deepEqual(b.setAside, { suffix: 0, bonus: 1, pets: 0 });
+  assert.equal(mapCaptureKeys([row], () => [], map).mapped[0].itemKey, "10104:12730");
+  const c = mapCaptureKeys([raw({ suffix: 999 })], () => [], map);
+  assert.equal(c.mapped.length, 0);
+  assert.deepEqual(c.setAside, { suffix: 1, bonus: 0, pets: 0 });
 });

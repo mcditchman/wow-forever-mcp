@@ -123,7 +123,7 @@ test("imports finished scans from every account folder once", () => {
     assert.equal(store.lastGameScan(114)?.character, "Zug");
 
     const again = run();
-    assert.deepEqual(again, { imported: [], skipped: [], captures: [] });
+    assert.deepEqual(again, { imported: [], skipped: [], captures: [], learned: 0 });
     assert.deepEqual(logs, []);
   });
 });
@@ -220,7 +220,7 @@ test("a truncated file is retried later without logging", () => {
   withWow(({ store, logs, write, run }) => {
     const full = savedVariables([scan({ id: "s1" })]);
     const path = write("A", full.slice(0, full.indexOf('["data"]') + 3));
-    assert.deepEqual(run(), { imported: [], skipped: [], captures: [] });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0 });
     assert.deepEqual(logs, []);
     assert.equal(store.getMeta(`game_file:${path}`), undefined);
 
@@ -233,9 +233,9 @@ test("a truncated file is retried later without logging", () => {
 test("a corrupt file is logged once and not re-read until it changes", () => {
   withWow(({ logs, write, run }) => {
     write("A", "WOWFOREVERMCP_DB = { oops }\n");
-    assert.deepEqual(run(), { imported: [], skipped: [], captures: [] });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0 });
     assert.equal(logs.length, 1);
-    assert.deepEqual(run(), { imported: [], skipped: [], captures: [] });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0 });
     assert.equal(logs.length, 1);
 
     write("A", savedVariables([scan({ id: "s1" })]));
@@ -254,7 +254,7 @@ test("an unchanged file is not read again", () => {
     writeFileSync(path, "x".repeat(Buffer.byteLength(text)));
     utimesSync(path, t, t);
     assert.equal(statSync(path).size, Buffer.byteLength(text));
-    assert.deepEqual(run(), { imported: [], skipped: [], captures: [] });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0 });
     assert.deepEqual(logs, []);
   });
 });
@@ -263,7 +263,7 @@ test("a .bak alone is ignored", () => {
   withWow(({ wowDir, logs, write, run }) => {
     write("A", savedVariables([scan()]), "WoWForeverMCP.lua.bak");
     assert.deepEqual(findSaveFiles(wowDir), []);
-    assert.deepEqual(run(), { imported: [], skipped: [], captures: [] });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0 });
     assert.deepEqual(logs, []);
   });
 });
@@ -271,7 +271,7 @@ test("a .bak alone is ignored", () => {
 test("missing WoW dir returns nothing quietly", () => {
   withWow(({ wowDir, logs, run }) => {
     assert.deepEqual(findSaveFiles(wowDir), []);
-    assert.deepEqual(run(), { imported: [], skipped: [], captures: [] });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0 });
     assert.deepEqual(logs, []);
   });
 });
@@ -293,8 +293,8 @@ test("a save file locked for a moment is retried, and logged once per file versi
       const locked = () => {
         throw Object.assign(new Error(`${code}: resource busy or locked, open 'x'`), { code });
       };
-      assert.deepEqual(run({ readFile: locked }), { imported: [], skipped: [], captures: [] }, code);
-      assert.deepEqual(run({ readFile: locked }), { imported: [], skipped: [], captures: [] }, code);
+      assert.deepEqual(run({ readFile: locked }), { imported: [], skipped: [], captures: [], learned: 0 }, code);
+      assert.deepEqual(run({ readFile: locked }), { imported: [], skipped: [], captures: [], learned: 0 }, code);
       assert.equal(logs.length, 1, code);
       assert.match(logs[0], new RegExp(`could not read .*${code}`));
       assert.equal(store.getMeta(`game_file:${path}`), undefined, code);
@@ -314,7 +314,7 @@ test("a scan that can't be saved is skipped and the file's later scans still imp
     assert.equal(store.hasGameScan("nan"), false);
     assert.notEqual(store.getMeta(`game_file:${path}`), undefined);
     assert.equal(logs.length, 1);
-    assert.deepEqual(run(), { imported: [], skipped: [], captures: [] });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0 });
   });
 });
 
@@ -339,9 +339,9 @@ test("a locked database while saving a scan is thrown, not recorded as a skip", 
 test("a save file from a newer addon format is skipped, logged once", () => {
   withWow(({ wowDir, store, logs, write, run }) => {
     const path = write("A", savedVariables([scan({ id: "s1" })], 3));
-    assert.deepEqual(run(), { imported: [], skipped: [], captures: [] });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0 });
     assert.deepEqual(logs, [`in-game scans: ${path} was written by a newer addon (format 3); update this server`]);
-    assert.deepEqual(run(), { imported: [], skipped: [], captures: [] });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [], learned: 0 });
     assert.equal(logs.length, 1);
     assert.equal(store.hasGameScan("s1"), false);
     assert.deepEqual(changedSaveFiles(store, wowDir).changed, []);
@@ -475,4 +475,61 @@ test("a locked database while reading for a capture is thrown, not recorded as a
       assert.equal(run().captures.length, 1);
     });
   }
+});
+
+/** A Blizzard `main` snapshot of the Horde house at `atMs`, with a ladder for each key. */
+function seedMain(store: AuctionStore, atMs: number, keys: Record<string, [number, number][]>): void {
+  const items = Object.entries(keys).map(([k, steps]) => ({ itemKey: k, itemId: parseInt(k, 10), low: steps[0][0], median: steps[0][0], quantity: 10, listings: 1 }));
+  const ladders = new Map(Object.entries(keys).map(([k, steps]) => [k, steps.map(([price, quantity]) => ({ price, quantity }))]));
+  store.saveSnapshot(114, "main", atMs, { items, ladders });
+}
+
+const GEAR = { "5001:12720": [[100, 2]], "5002:12720": [[200, 1]], "5003:12720": [[300, 4]], "5003:12718": [[900, 1]] } as Record<string, [number, number][]>;
+const gearRows = "5001:0:14299:0|100|2|1;5002:0:14299:0|200|1|2;5003:0:14299:0|300|4|3";
+
+test("a full capture near a Blizzard main snapshot learns the gear table and imports suffix rows", () => {
+  withWow(({ store, write, run }) => {
+    seedMain(store, END_S * 1000 - 10 * 60_000, GEAR);
+    write("A", savedVariables([], 2, [capture({ id: "g1", coverage: "full", data: gearRows })]));
+    const r = run();
+    assert.equal(r.learned, 1);
+    assert.deepEqual(JSON.parse(store.getMeta("suffix_bonus_map") ?? "{}"), { 14299: 12720 });
+    assert.equal(r.captures[0].items, 3);
+    assert.equal(r.captures[0].setAside, 0);
+    assert.equal(store.ladder(114, "5003:12720")[0].price, 300);
+  });
+});
+
+test("a capture long after the snapshot learns nothing but uses the stored table", () => {
+  withWow(({ store, write, run }) => {
+    seedMain(store, END_S * 1000 - 2 * 3_600_000, GEAR);
+    store.setMeta("suffix_bonus_map", JSON.stringify({ 14299: 12720 }));
+    write("A", savedVariables([], 2, [capture({ id: "g2", coverage: "full", data: gearRows })]));
+    const r = run();
+    assert.equal(r.learned, 0);
+    assert.equal(r.captures[0].items, 3);
+    assert.equal(store.getMeta("suffix_bonus_map"), JSON.stringify({ 14299: 12720 }));
+  });
+});
+
+test("a partial capture never learns; a corrupt stored table counts as empty", () => {
+  withWow(({ store, write, run }) => {
+    seedMain(store, END_S * 1000 - 10 * 60_000, GEAR);
+    store.setMeta("suffix_bonus_map", "{not json");
+    write("A", savedVariables([], 2, [capture({ id: "g3", coverage: "partial", data: gearRows })]));
+    const r = run();
+    assert.equal(r.learned, 0);
+    assert.equal(r.captures[0].items, 0);
+    assert.equal(r.captures[0].setAside, 3);
+    assert.equal(store.getMeta("suffix_bonus_map"), "{not json");
+  });
+});
+
+test("learned counts only new or changed entries", () => {
+  withWow(({ store, write, run }) => {
+    seedMain(store, END_S * 1000 - 10 * 60_000, GEAR);
+    store.setMeta("suffix_bonus_map", JSON.stringify({ 14299: 12720 }));
+    write("A", savedVariables([], 2, [capture({ id: "g4", coverage: "full", data: gearRows })]));
+    assert.equal(run().learned, 0);
+  });
 });

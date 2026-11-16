@@ -2,7 +2,7 @@
 // start of every auction tool call (and from the tray), so an unchanged file costs one stat.
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { mapCaptureKeys } from "./cheapest.js";
+import { learnSuffixMap, mapCaptureKeys } from "./cheapest.js";
 import {
   IncompleteFileError,
   decodeCaptureData,
@@ -29,6 +29,10 @@ const NEWEST_FORMAT = 2;
 const CAPTURE_MAX_AGE_MS = 48 * 3_600_000;
 /** A partial capture whose unseen full query covered this share of the Blizzard keys counts as full. */
 const FULL_COVERAGE = 0.8;
+/** Meta key: the learned gear-version table, a JSON object `{ "<suffix>": <bonus id> }`. */
+export const SUFFIX_BONUS_MAP = "suffix_bonus_map";
+/** A capture teaches the table only when it ended this close to the house's newest Blizzard `main` snapshot. */
+const LEARN_WINDOW_MS = 60 * 60_000;
 const AH_FACTIONS = new Set(["Alliance", "Horde", "Neutral"]);
 /** Read errors that pass (antivirus, backup or WoW itself holding the file): retried on the next call. */
 const TRANSIENT_READ_ERRORS = new Set(["EBUSY", "EPERM", "EACCES"]);
@@ -39,6 +43,8 @@ export interface GameImportResult {
   skipped: { scanId: string; reason: string }[];
   /** Cheapest-price captures stored in this call. */
   captures: { house: HouseInfo; captureId: string; atMs: number; items: number; coverage: "full" | "partial"; setAside: number; character: string }[];
+  /** Gear-version table entries (suffix -> bonus id) new or changed in this call. */
+  learned: number;
 }
 
 export interface GameImportOptions {
@@ -114,7 +120,8 @@ function isDbBusy(e: unknown): boolean {
 export function importGameScans(o: GameImportOptions): GameImportResult {
   const { store } = o;
   const nowMs = o.nowMs ?? Date.now();
-  const result: GameImportResult = { imported: [], skipped: [], captures: [] };
+  const result: GameImportResult = { imported: [], skipped: [], captures: [], learned: 0 };
+  let suffixMap: Map<number, number> | undefined; // loaded from meta on first use
 
   const skip = (scanId: string, reason: string) => {
     const key = `game_skip:${scanId}`;
@@ -182,7 +189,33 @@ export function importGameScans(o: GameImportOptions): GameImportResult {
         if (k === undefined) memo.set(itemId, (k = store.itemKeysForItem(house.id, itemId)));
         return k;
       };
-      const m = mapCaptureKeys(rows, keysForItem);
+      if (suffixMap === undefined) {
+        suffixMap = new Map();
+        try {
+          const obj: unknown = JSON.parse(store.getMeta(SUFFIX_BONUS_MAP) ?? "{}");
+          if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+            for (const [k, v] of Object.entries(obj)) {
+              if (Number.isInteger(Number(k)) && typeof v === "number" && Number.isInteger(v)) suffixMap.set(Number(k), v);
+            }
+          }
+        } catch {
+          // bad JSON: start empty
+        }
+      }
+      if (cap.coverage === "full") {
+        const main = store.lastModified(house.id, "main");
+        if (main !== undefined && Math.abs(cap.endedAt * 1000 - main) <= LEARN_WINDOW_MS) {
+          let changed = 0;
+          for (const [s, b] of learnSuffixMap(rows, keysForItem, store.blizzardLadders(house.id))) {
+            if (suffixMap.get(s) !== b) { suffixMap.set(s, b); changed++; }
+          }
+          if (changed > 0) {
+            store.setMeta(SUFFIX_BONUS_MAP, JSON.stringify(Object.fromEntries(suffixMap)));
+            result.learned += changed;
+          }
+        }
+      }
+      const m = mapCaptureKeys(rows, keysForItem, suffixMap);
       mapped = m.mapped;
       setAside = m.setAside.suffix + m.setAside.bonus + m.setAside.pets;
     } catch (e) {
