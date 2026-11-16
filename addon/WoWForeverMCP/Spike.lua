@@ -157,6 +157,7 @@ Hook("PostCommodity", OnPostCommodity)
 ---------------------------------------------------------------- events
 
 local handlers = {}
+local lastInboxCount
 
 handlers.AUCTION_HOUSE_AUCTION_CREATED = function(...)
   counters.created = counters.created + 1
@@ -186,7 +187,12 @@ end
 handlers.MAIL_INBOX_UPDATE = function()
   counters.inbox = counters.inbox + 1
   local ok, n = Try(GetInboxNumItems)
-  Out("MAIL_INBOX_UPDATE count=" .. (ok and Str(n) or "err"))
+  local text = ok and Str(n) or "err"
+  -- Only a changed count is logged; the counter above still counts every firing.
+  if text ~= lastInboxCount then
+    lastInboxCount = text
+    Out("MAIL_INBOX_UPDATE count=" .. text)
+  end
 end
 
 local frame = CreateFrame("Frame")
@@ -247,20 +253,18 @@ local SUBJECT_GLOBALS = {
   "AUCTION_REMOVED_MAIL_SUBJECT", "AUCTION_OUTBID_MAIL_SUBJECT", "AUCTION_INVOICE_MAIL_SUBJECT",
 }
 
-local function SurnameKeys(label, tbl)
-  local found = {}
+-- Adds the matching keys of one table to found, as "label.key(type)".
+local function SurnameKeys(found, label, tbl)
   local ok = pcall(function()
     for k, v in pairs(tbl) do
       if type(k) == "string" and string.find(k, "[Ss]urname") then
-        found[#found + 1] = k .. "(" .. type(v) .. ")"
+        found[#found + 1] = label .. "." .. k .. "(" .. type(v) .. ")"
       end
     end
   end)
   if not ok then
-    found[#found + 1] = "<scan error>"
+    found[#found + 1] = label .. ".<scan error>"
   end
-  table.sort(found)
-  Out("surname keys in " .. label .. ": " .. (#found > 0 and table.concat(found, ", ") or "none"))
 end
 
 local function Probe(label, fn, ...)
@@ -284,10 +288,13 @@ local function Probes()
     end
   end
   table.sort(names)
+  local found = {}
   for _, k in ipairs(names) do
-    SurnameKeys(k, _G[k])
+    SurnameKeys(found, k, _G[k])
   end
-  SurnameKeys("_G", _G)
+  SurnameKeys(found, "_G", _G)
+  table.sort(found)
+  Out("surname keys (C_* tables and _G): " .. (#found > 0 and table.concat(found, ", ") or "none"))
 end
 
 function WFM.Spike(rest)
