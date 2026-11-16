@@ -7,7 +7,6 @@ import type { Recipe } from "./recipes.js";
 import {
   costSales,
   expandMail,
-  FLIP_DAYS,
   ledger,
   matchPosts,
   type CostedSale,
@@ -336,11 +335,13 @@ export async function getSalesRecord(deps: AuctionDeps, args: SalesRecordArgs): 
   const houses: unknown[] = [];
   for (const h of houseIds) {
     const crafts = await craftCosts(deps, h, known.byItem, shownSold.filter((s) => s.house === h), vendor);
-    // Costed per house of the sale, so flips stay within one market. Earlier sales and purchases take part so the
-    // purchases a flip consumes are the same ones whatever the window or filter.
+    // Costed per house of the sale, so flips stay within one market. The house's whole record takes part, so the
+    // purchases a flip consumes are the same ones whatever the window or filter (any cut-off can shift a chain of
+    // consumption). Craft costs exist only for the shown sales; any other sale comes out "none", which is harmless
+    // because crafts never consume purchases, and it is not shown.
     const costed = costSales(
-      sold.filter((s) => s.house === h && s.sentMs >= from - FLIP_DAYS * DAY),
-      record.purchases.filter((p) => p.house === h && p.sentMs >= from - 2 * FLIP_DAYS * DAY),
+      sold.filter((s) => s.house === h),
+      record.purchases.filter((p) => p.house === h),
       (itemId, dayMs) => crafts.get(`${itemId}|${dayMs}`),
     );
     const c = costed.filter(keep).map(named);

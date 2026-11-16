@@ -277,3 +277,29 @@ test("the item filter and group_by day", async () => {
   const longer: any = await getSalesRecord(deps, { item: "2840", days: 30 });
   assert.equal(longer.houses[0].totals.sales, 3);
 });
+
+test("a flip costs the same whatever the window: the whole record takes part", async () => {
+  const { store, deps } = setup();
+  const t0 = Math.floor((Date.now() - HOUR) / 1000) * 1000;
+  const at = (d: number) => t0 + d * DAY;
+  // Purchases at days -30 (100) and -20 (200); sales at -22, -16 and -6. Over the whole record the -22 sale takes the
+  // -30 purchase, the -16 sale the -20 one, and the -6 sale finds nothing within 14 days: no known cost.
+  store.sales.saveMailRead("acc", [
+    mail({ kind: "bought", itemName: "Copper Bar", count: 10, money: 0, buyout: 100, cut: null, sentMs: at(-30) }),
+    mail({ kind: "bought", itemName: "Copper Bar", count: 10, money: 0, buyout: 200, cut: null, sentMs: at(-20) }),
+    mail({ itemId: 2840, sentMs: at(-22) }),
+    mail({ itemId: 2840, sentMs: at(-16) }),
+    mail({ itemId: 2840, sentMs: at(-6) }),
+  ]);
+  const week: any = await getSalesRecord(deps, { days: 7 });
+  const month: any = await getSalesRecord(deps, { days: 40 });
+  assert.equal(week.houses[0].totals.sales, 1);
+  assert.deepEqual(
+    week.houses[0].items.map((i: any) => [i.cost_method, i.estimated_cost]),
+    [["none", null]],
+  );
+  const none = month.houses[0].items.find((i: any) => i.cost_method === "none");
+  assert.equal(none.sold, 10);
+  assert.equal(month.houses[0].totals.cost_known_sales, 2);
+  assert.equal(month.houses[0].totals.estimated_cost, "0g 3s 0c");
+});
