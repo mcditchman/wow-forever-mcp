@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import type { ItemSummary, LadderStep, SnapshotSummary } from "./summarize.js";
 import type { CommodityFlag } from "./gameFormat.js";
 import { overlayLadder, type CheapestRow, type MappedRow } from "./cheapest.js";
+import { SALES_DDL, SalesTables } from "./salesStore.js";
 import { decodePrev, encodePrev, type Comparison, type LeftCounts, type PrevAuction, type PrevSnapshot } from "./leftAh.js";
 
 export type Endpoint = "main" | "commodities";
@@ -352,6 +353,8 @@ export class AuctionStore {
   /** house -> item key -> {id, endpoint code}; only ever extended, and dropped on a failed save. */
   private keyCache = new Map<number, Map<string, { id: number; ep: number }>>();
   private localWrites = 0;
+  /** The user's own sales record (ah_* tables; never dropped by a schema rebuild). */
+  readonly sales: SalesTables;
 
   constructor(dbPath: string) {
     this.dbPath = dbPath;
@@ -363,6 +366,9 @@ export class AuctionStore {
     this.db.exec("PRAGMA journal_mode=WAL");
     this.db.exec("PRAGMA synchronous=NORMAL");
     this.ensureSchema();
+    this.sales = new SalesTables(this.db, () => {
+      this.localWrites++;
+    });
   }
 
   private ensureSchema(): void {
@@ -378,6 +384,7 @@ export class AuctionStore {
       if (version === SCHEMA_VERSION) {
         this.db.exec(GAME_DDL);
         this.db.exec(LEFT_DDL);
+      this.db.exec(SALES_DDL);
         this.addGameScanColumns();
         this.db.exec("COMMIT");
         return;
@@ -418,6 +425,7 @@ export class AuctionStore {
       `);
       this.db.exec(GAME_DDL);
       this.db.exec(LEFT_DDL);
+      this.db.exec(SALES_DDL);
       this.db.prepare("INSERT INTO meta (k, v) VALUES ('schema_version', ?)").run(SCHEMA_VERSION);
       this.db.exec("COMMIT");
     } catch (e) {
