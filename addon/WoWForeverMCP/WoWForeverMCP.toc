@@ -10,6 +10,7 @@
 Encode.lua
 Settings.lua
 Cheapest.lua
+Sales.lua
 Core.lua
 Spike.lua
 Window.lua

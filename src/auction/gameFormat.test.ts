@@ -13,6 +13,7 @@ const { lua, lauxlib, lualib, to_luastring, to_jsstring } = fengari;
 const ENCODE_LUA = fileURLToPath(new URL("../../addon/WoWForeverMCP/Encode.lua", import.meta.url));
 const SETTINGS_LUA = fileURLToPath(new URL("../../addon/WoWForeverMCP/Settings.lua", import.meta.url));
 const CHEAPEST_LUA = fileURLToPath(new URL("../../addon/WoWForeverMCP/Cheapest.lua", import.meta.url));
+const SALES_LUA = fileURLToPath(new URL("../../addon/WoWForeverMCP/Sales.lua", import.meta.url));
 
 /** Runs a Lua chunk after loading Encode.lua; the chunk's `return` value (a string) comes back. */
 function runLua(chunk: string): string {
@@ -145,11 +146,11 @@ test("encoder prints prices above 2^31 copper as plain integers", () => {
 
 // ---- Settings.lua: pure defaults, retention and chat rules
 
-/** Runs a Lua chunk after loading Encode.lua, Settings.lua and Cheapest.lua; the chunk returns a string. */
+/** Runs a Lua chunk after loading Encode.lua, Settings.lua, Cheapest.lua and Sales.lua; the chunk returns a string. */
 function runSettings(chunk: string): string {
   const L = lauxlib.luaL_newstate();
   lualib.luaL_openlibs(L);
-  const source = readFileSync(ENCODE_LUA, "utf8") + "\n" + readFileSync(SETTINGS_LUA, "utf8") + "\n" + readFileSync(CHEAPEST_LUA, "utf8") + "\n" + chunk;
+  const source = readFileSync(ENCODE_LUA, "utf8") + "\n" + readFileSync(SETTINGS_LUA, "utf8") + "\n" + readFileSync(CHEAPEST_LUA, "utf8") + "\n" + readFileSync(SALES_LUA, "utf8") + "\n" + chunk;
   const status = lauxlib.luaL_dostring(L, to_luastring(source));
   if (status !== lua.LUA_OK) throw new Error(to_jsstring(lua.lua_tostring(L, -1)));
   return to_jsstring(lua.lua_tostring(L, -1));
@@ -319,7 +320,7 @@ test("every addon Lua file listed in the .toc compiles", () => {
     .split(/\r?\n/)
     .filter((line) => /\.lua$/.test(line.trim()))
     .map((line) => line.trim());
-  assert.deepEqual(files, ["Encode.lua", "Settings.lua", "Cheapest.lua", "Core.lua", "Spike.lua", "Window.lua", "Minimap.lua", "Options.lua"]);
+  assert.deepEqual(files, ["Encode.lua", "Settings.lua", "Cheapest.lua", "Sales.lua", "Core.lua", "Spike.lua", "Window.lua", "Minimap.lua", "Options.lua"]);
   for (const file of files) {
     const L = lauxlib.luaL_newstate();
     const status = lauxlib.luaL_loadstring(L, to_luastring(readFileSync(dir + file, "utf8")));
@@ -508,4 +509,128 @@ test("SendGuard decides what the minimap button's send does", () => {
 test("WindowAge words long ages in hours", () => {
   assert.equal(runSettings(`return WFM.WindowAge(7200)`), "2 h ago");
   assert.equal(runSettings(`return WFM.WindowAge(300)`), "5 min ago");
+});
+
+// ---- Sales.lua: mail kinds, nearest-time dedupe, retention
+
+const FORMATS = `{ sold = "Auction successful: %s", won = "Auction won: %s", expired = "Auction expired: %s", removed = "Auction cancelled: %s" }`;
+
+test("MailKind reads the game's subject formats", () => {
+  const f = (subject: string) =>
+    runSettings(`local k, n = WFM.MailKind(${JSON.stringify(subject)}, WFM.SubjectPatterns(${FORMATS})) return tostring(k) .. "|" .. tostring(n)`);
+  assert.equal(f("Auction won: Copper Ore"), "bought|Copper Ore");
+  assert.equal(f("Auction successful: Copper Ore"), "sold|Copper Ore");
+  assert.equal(f("Auction expired: Copper Ore"), "expired|Copper Ore");
+  assert.equal(f("Auction cancelled: Copper Ore"), "cancelled|Copper Ore");
+  assert.equal(f("Outbid on Copper Ore"), "nil|nil");
+  assert.equal(f("Auction won: Sword (of) the-Bear 100% [x]+*?."), "bought|Sword (of) the-Bear 100% [x]+*?.");
+  assert.equal(runSettings(`return #WFM.SubjectPatterns({ won = "Auction won: %s" })`), "1");
+});
+
+test("MailSentAt floors to the second", () => {
+  assert.equal(runSettings(`return string.format("%.0f", WFM.MailSentAt(100000, 29.99))`), "99136");
+});
+
+const MAIL = (extra = "") => `{ kind = "sold", character = "Ann", item = "Copper Ore", count = 20, money = 500, ${extra} }`;
+
+test("identical mails are one entry each, matched by nearest time across reads", () => {
+  const out = runSettings(`
+    local list, out = {}, {}
+    local function mails(n, at)
+      local r = {}
+      for i = 1, n do local m = ${MAIL()} m.sentAt = at r[i] = m end
+      return r
+    end
+    out[#out + 1] = WFM.MergeMailRead(list, mails(5, 1000), 5000)
+    out[#out + 1] = WFM.MergeMailRead(list, mails(3, 1020), 5100)
+    out[#out + 1] = WFM.MergeMailRead(list, mails(6, 1000), 5200)
+    out[#out + 1] = #list
+    local l2 = {}
+    local a, b = ${MAIL()}, ${MAIL()}
+    a.sentAt, b.sentAt = 1000, 1600
+    out[#out + 1] = WFM.MergeMailRead(l2, { a, b }, 5000)
+    local a2, b2 = ${MAIL()}, ${MAIL()}
+    a2.sentAt, b2.sentAt = 1030, 1630
+    out[#out + 1] = WFM.MergeMailRead(l2, { a2, b2 }, 5100)
+    out[#out + 1] = #l2
+    return table.concat(out, ",")`);
+  assert.equal(out, "5,0,1,6,2,0,2");
+});
+
+test("a matched entry fills its empty invoice fields, an added one gets seenAt", () => {
+  const out = runSettings(`
+    local list = {}
+    local m = ${MAIL("sentAt = 1000")}
+    WFM.MergeMailRead(list, { m }, 7)
+    local m2 = ${MAIL("sentAt = 1010, cut = 25, itemID = 2770")}
+    WFM.MergeMailRead(list, { m2 }, 8)
+    return string.format("%.0f|%.0f|%.0f|%.0f", #list, list[1].seenAt, list[1].cut, list[1].itemID)`);
+  assert.equal(out, "1|7|25|2770");
+});
+
+test("two characters' equal mails stay apart", () => {
+  const out = runSettings(`
+    local list = {}
+    local a, b = ${MAIL("sentAt = 1000")}, ${MAIL("sentAt = 1000")}
+    b.character = "Bob"
+    WFM.MergeMailRead(list, { a, b }, 5000)
+    return #list .. "|" .. WFM.MailGroup(a) .. "|" .. WFM.MailGroup(b)`);
+  assert.equal(out, "2|Ann|sold|Copper Ore|20|500|Bob|sold|Copper Ore|20|500");
+});
+
+test("AttachAuctionID picks the newest unattached post within 10 s", () => {
+  const out = runSettings(`
+    local posts = { { at = 100 }, { at = 105 } }
+    local r1 = WFM.AttachAuctionID(posts, 77, 108)
+    local r2 = WFM.AttachAuctionID(posts, 78, 109)
+    local r3 = WFM.AttachAuctionID(posts, 79, 116)
+    local r4 = WFM.AttachAuctionID(posts, 80, 130)
+    return string.format("%s|%s|%s|%s|%.0f|%.0f", tostring(r1), tostring(r2), tostring(r3), tostring(r4), posts[2].auctionID, posts[1].auctionID)`);
+  assert.equal(out, "true|true|false|false|77|78");
+  assert.equal(runSettings(`local p = { { at = 100 } } return tostring(WFM.AttachAuctionID(p, 1, 110)) .. tostring(WFM.AttachAuctionID({ { at = 100 } }, 1, 111))`), "truefalse");
+});
+
+test("TrimSales keeps unsent records and drops sent ones by age, then caps", () => {
+  const now = 10000000;
+  const run = (setup: string) =>
+    runSettings(`
+      local t = { posts = { { at = ${now} - 3 * 86400 } }, mail = { { seenAt = ${now} - 40 * 86400, sentAt = ${now} - 40 * 86400 } } }
+      ${setup}
+      WFM.TrimSales(t, ${now})
+      return #t.posts .. "|" .. #t.mail`);
+  assert.equal(run(""), "1|1");
+  assert.equal(run(`t.salesSentAt = ${now}`), "0|0");
+  assert.equal(
+    runSettings(`
+      local t = { posts = {}, mail = {}, salesSentAt = 0 }
+      for i = 1, 501 do t.posts[i] = { at = ${now} - 600 + i } end
+      for i = 1, 1001 do t.mail[i] = { seenAt = ${now}, sentAt = ${now} - i } end
+      WFM.TrimSales(t, ${now})
+      return string.format("%.0f|%.0f|%.0f|%.0f", #t.posts, t.posts[1].at - ${now}, #t.mail, t.mail[1].sentAt - ${now})`),
+    "500|-598|1000|-2",
+  );
+});
+
+test("SalesNewCount counts records since the last send", () => {
+  assert.equal(
+    runSettings(`return string.format("%.0f|%.0f", WFM.SalesNewCount({ salesSentAt = 10, posts = { { at = 10 }, { at = 11 } }, mail = { { seenAt = 12 }, { seenAt = 5 } } }), WFM.SalesNewCount({ posts = { { at = 1 } } }))`),
+    "2|1",
+  );
+});
+
+test("UpgradeDB keeps a v2 table's captures and adds the sales tables", () => {
+  const out = runSettings(`
+    local t = WFM.UpgradeDB({ version = 2, scans = {}, cheapest = { { id = "c" } }, settings = {}, lastCopy = 5 })
+    return string.format("%s|%s|%s|%s|%s|%s|%.0f", t.cheapest[1].id, type(t.posts), type(t.mail), type(t.owned), type(t.characters), tostring(t.settings.recordSales), t.lastCopy)`);
+  assert.equal(out, "c|table|table|table|table|true|5");
+  assert.equal(runSettings(`return tostring(WFM.NormalizeSettings({ recordSales = "x" }).recordSales) .. tostring(WFM.NormalizeSettings({ recordSales = false }).recordSales)`), "truefalse");
+});
+
+test("WindowLines adds the sales line only when given", () => {
+  assert.equal(
+    runSettings(`return WFM.WindowLines({ now = 1, unsent = 2, ahFaction = "Horde", salesNew = 4 })[5]`),
+    "Sales record: 4 new since last send",
+  );
+  assert.equal(runSettings(`return #WFM.WindowLines({ now = 1, unsent = 2, salesNew = 0 })`), "5");
+  assert.equal(runSettings(`return #WFM.WindowLines({ now = 1, unsent = 2 })`), "4");
 });

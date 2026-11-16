@@ -8,7 +8,7 @@ local KEEP_MIN, KEEP_MAX = 1, 5
 function WFM.DefaultSettings()
   return {
     passive = true, chat = "results", keep = 3,
-    recordSearches = true, cheapOnOpen = false, showMinimap = true, minimapAngle = 200,
+    recordSearches = true, recordSales = true, cheapOnOpen = false, showMinimap = true, minimapAngle = 200,
     windowPos = nil, windowOpen = false,
   }
 end
@@ -18,7 +18,7 @@ function WFM.NormalizeSettings(t)
   t = type(t) == "table" and t or {}
   local d = WFM.DefaultSettings()
   t.autoScan = nil -- gone: a full scan only runs on request
-  for _, name in ipairs({ "passive", "recordSearches", "cheapOnOpen", "showMinimap", "windowOpen" }) do
+  for _, name in ipairs({ "passive", "recordSearches", "recordSales", "cheapOnOpen", "showMinimap", "windowOpen" }) do
     if type(t[name]) ~= "boolean" then
       t[name] = d[name]
     end
@@ -47,6 +47,11 @@ function WFM.UpgradeDB(t)
   end
   if type(t.cheapest) ~= "table" then
     t.cheapest = {}
+  end
+  for _, name in ipairs({ "posts", "mail", "owned", "characters" }) do
+    if type(t[name]) ~= "table" then
+      t[name] = {}
+    end
   end
   t.settings = WFM.NormalizeSettings(t.settings)
   return t
@@ -207,6 +212,9 @@ function WFM.WindowLines(info)
   local left = info.cooldownLeft or 0
   lines[3] = "Full scan: " .. full .. dot .. (left > 0 and string.format("next allowed in %.0f min", math.ceil(left / 60)) or "next allowed now")
   lines[4] = string.format("Unsent: %.0f", info.unsent or 0)
+  if info.salesNew ~= nil then
+    lines[#lines + 1] = string.format("Sales record: %.0f new since last send", info.salesNew)
+  end
   if info.cheapScan then
     lines[#lines + 1] = string.format("Cheapest scan: page %.0f%s%s items", info.cheapScan.pages or 0, dot, WFM.Thousands(info.cheapScan.items or 0))
   end
