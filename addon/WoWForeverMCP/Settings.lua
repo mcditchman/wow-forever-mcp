@@ -146,6 +146,8 @@ local function WindowAge(seconds)
   return WFM.AgeText(seconds)
 end
 
+WFM.WindowAge = WindowAge
+
 -- The "Cheapest prices: ..." line shared by the WF window and the options panel.
 -- info.capture = { endedAt, items, coverage, fullSource, open = true while it is the open capture } or nil.
 local function CheapestLine(info)

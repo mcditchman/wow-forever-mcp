@@ -495,3 +495,8 @@ test("SendGuard decides what the minimap button's send does", () => {
   assert.equal(f(2, false, false), "send");
   assert.equal(f(2, false, true), "send");
 });
+
+test("WindowAge words long ages in hours", () => {
+  assert.equal(runSettings(`return WFM.WindowAge(7200)`), "2 h ago");
+  assert.equal(runSettings(`return WFM.WindowAge(300)`), "5 min ago");
+});

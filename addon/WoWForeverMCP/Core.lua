@@ -511,6 +511,7 @@ end
 -- Ends our scan; `msg` (if any) goes to chat as a result line. The rows read stay in the capture.
 local function EndCheap(msg)
   cheap = nil
+  sendAnyway = false -- a send warning only carries over within one read
   cheapClock:SetScript("OnUpdate", nil)
   if msg then
     Say(msg)
@@ -570,6 +571,7 @@ local function StartCheap()
   if cheap then
     return
   end
+  sendAnyway = false
   if not ahOpen then
     Say("open the auction house first", "reply")
     return
@@ -714,6 +716,7 @@ end
 local function Finish(ahStillOpen)
   local r = read
   read = nil
+  sendAnyway = false
   reader:SetScript("OnUpdate", nil)
   local unloaded = Unloaded(r)
   local done = r.next - unloaded
@@ -1095,8 +1098,14 @@ end
 -- The minimap button's send: does nothing when nothing is unsent, and warns once while a scan is
 -- being read (our cheapest scan or a full-scan read). /wf send (Send above) keeps reloading regardless.
 local function GuardedSend()
-  CloseCapture()
-  local verdict = WFM.SendGuard({ unsent = WFM.UnsentCount(), reading = (read or cheap) and true or false, warned = sendAnyway })
+  -- An open capture with rows counts as unsent, but isn't closed until we know we're sending
+  -- (a warning must not cut our own cheapest scan's capture in two).
+  local openRows = (capture and capture:Count() > 0) and 1 or 0
+  local verdict = WFM.SendGuard({ unsent = WFM.UnsentCount() + openRows, reading = (read or cheap) and true or false,
+    warned = sendAnyway })
+  if verdict ~= "warn" then
+    CloseCapture()
+  end
   if verdict == "nothing" then
     Say("nothing new to send", "reply")
   elseif verdict == "warn" then

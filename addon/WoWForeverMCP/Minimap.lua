@@ -89,7 +89,7 @@ local function CheapestAge()
   end
   local saved = WFM.LastCapture and WFM.LastCapture()
   if saved and saved.endedAt then
-    return WFM.AgeText(time() - saved.endedAt)
+    return WFM.WindowAge(time() - saved.endedAt)
   end
   return "none yet"
 end
