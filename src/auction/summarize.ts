@@ -26,6 +26,8 @@ export interface ItemSummary {
 export interface LadderStep {
   price: number;
   quantity: number;
+  /** Overlay step from a cheapest-price capture: real quantity unknown, cost walks count 1 unit. */
+  unknown?: true;
 }
 
 export interface SnapshotSummary {
