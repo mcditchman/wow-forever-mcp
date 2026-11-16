@@ -52,26 +52,34 @@ statusText:SetPoint("TOPLEFT", statusHead, "BOTTOMLEFT", 8, -6)
 statusText:SetPoint("RIGHT", panel, "RIGHT", -16, 0)
 statusText:SetJustifyH("LEFT")
 statusText:SetJustifyV("TOP")
-statusText:SetHeight(72) -- four lines, so the buttons below don't move while a read is shown
+statusText:SetHeight(90) -- five lines, so the buttons below don't move while a read is shown
 
-local scanButton = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
-scanButton:SetSize(120, 24)
-scanButton:SetPoint("TOPLEFT", statusText, "BOTTOMLEFT", 0, -8)
-scanButton:SetText("Scan now")
-scanButton:SetScript("OnClick", function()
-  WFM.ScanNow()
+local cheapButton = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+cheapButton:SetSize(120, 24)
+cheapButton:SetPoint("TOPLEFT", statusText, "BOTTOMLEFT", 0, -8)
+cheapButton:SetText("Cheapest scan")
+cheapButton:SetScript("OnClick", function()
+  WFM.CheapScan()
+end)
+
+local fullButton = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+fullButton:SetSize(100, 24)
+fullButton:SetPoint("LEFT", cheapButton, "RIGHT", 8, 0)
+fullButton:SetText("Full scan")
+fullButton:SetScript("OnClick", function()
+  WFM.FullScan()
 end)
 
 local sendButton = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
 sendButton:SetSize(210, 24)
-sendButton:SetPoint("LEFT", scanButton, "RIGHT", 8, 0)
+sendButton:SetPoint("LEFT", fullButton, "RIGHT", 8, 0)
 sendButton:SetText("Send to Claude (reloads UI)")
 sendButton:SetScript("OnClick", function()
   WFM.Send()
 end)
 
 local scanHint = Label(panel, "GameFontDisableSmall", "Open the auction house to scan.")
-scanHint:SetPoint("TOPLEFT", scanButton, "BOTTOMLEFT", 0, -4)
+scanHint:SetPoint("TOPLEFT", cheapButton, "BOTTOMLEFT", 0, -4)
 
 ---------------------------------------------------------------- settings
 
@@ -79,7 +87,7 @@ local settingsHead = Label(panel, "GameFontNormal", "Settings")
 settingsHead:SetPoint("TOPLEFT", scanHint, "BOTTOMLEFT", 0, -16)
 
 -- A check box with its label to the right.
-local function CheckBox(anchor, text, key)
+local function CheckBox(anchor, text, key, onChange)
   local box = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
   box:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 4, -4)
   local label = Label(panel, "GameFontHighlight", text)
@@ -89,6 +97,9 @@ local function CheckBox(anchor, text, key)
     local cfg = Cfg()
     if cfg then
       cfg[key] = self:GetChecked() and true or false
+      if onChange then
+        onChange()
+      end
     end
   end)
   widgets[#widgets + 1] = function(cfg)
@@ -134,10 +145,16 @@ local function ChoiceRow(anchor, heading, choices, key)
   return boxes[1].box
 end
 
-local autoBox = CheckBox(settingsHead, "Scan automatically when I open the auction house", "autoScan")
-local passiveBox = CheckBox(autoBox, "Also record full scans other addons start (e.g. AuctionDetonator)", "passive")
-local chatRow = ChoiceRow(passiveBox, "Chat messages:", CHAT_CHOICES, "chat")
-ChoiceRow(chatRow, "Scans to keep until sent (1-5):", KEEP_CHOICES, "keep")
+local recordBox = CheckBox(settingsHead, "Record cheapest prices from searches", "recordSearches")
+local cheapOpenBox = CheckBox(recordBox, "Run my own cheapest scan when I open the AH", "cheapOnOpen")
+local passiveBox = CheckBox(cheapOpenBox, "Also record full scans other addons start (e.g. AuctionDetonator)", "passive")
+local minimapBox = CheckBox(passiveBox, "Show minimap button", "showMinimap", function()
+  if WFM.UpdateMinimapButton then
+    WFM.UpdateMinimapButton()
+  end
+end)
+local chatRow = ChoiceRow(minimapBox, "Chat messages:", CHAT_CHOICES, "chat")
+ChoiceRow(chatRow, "Keep up to N unsent scans and captures (each):", KEEP_CHOICES, "keep")
 
 ---------------------------------------------------------------- refreshing
 
@@ -150,7 +167,8 @@ local function Refresh()
     widgets[i](cfg)
   end
   local open = WFM.AHOpen and WFM.AHOpen()
-  scanButton:SetEnabled(open and true or false)
+  cheapButton:SetEnabled(open and true or false)
+  fullButton:SetEnabled(open and true or false)
   if open then
     scanHint:Hide()
   else

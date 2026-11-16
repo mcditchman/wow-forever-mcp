@@ -319,7 +319,7 @@ test("every addon Lua file listed in the .toc compiles", () => {
     .split(/\r?\n/)
     .filter((line) => /\.lua$/.test(line.trim()))
     .map((line) => line.trim());
-  assert.deepEqual(files, ["Encode.lua", "Settings.lua", "Cheapest.lua", "Core.lua", "Window.lua", "Options.lua"]);
+  assert.deepEqual(files, ["Encode.lua", "Settings.lua", "Cheapest.lua", "Core.lua", "Window.lua", "Minimap.lua", "Options.lua"]);
   for (const file of files) {
     const L = lauxlib.luaL_newstate();
     const status = lauxlib.luaL_loadstring(L, to_luastring(readFileSync(dir + file, "utf8")));
@@ -331,11 +331,11 @@ test("PanelStatus gives the compact status lines", () => {
   const f = (chunk: string) => runSettings(`local l = ${chunk} return table.concat(l, string.char(10))`);
   assert.equal(
     f(`WFM.PanelStatus({ last = { ahFaction = "Horde", auctions = 190944, startedAt = 820 }, now = 1000, unsent = 1, cooldownLeft = 601 })`),
-    "Last scan: Horde AH \u00b7 190,944 auctions \u00b7 3 min ago\nUnsent scans: 1   (/wf send or the button below)\nNext full scan allowed in: 11 min",
+    "Last scan: Horde AH \u00b7 190,944 auctions \u00b7 3 min ago\nCheapest prices: none yet\nUnsent scans: 1   (/wf send or the button below)\nNext full scan allowed in: 11 min",
   );
   assert.equal(
     f(`WFM.PanelStatus({ now = 1000, unsent = 0, cooldownLeft = 0, reading = { next = 500, total = 1200 } })`),
-    "Last scan: none yet\nUnsent scans: 0   (/wf send or the button below)\nNext full scan allowed in: now\nReading now: 500/1,200",
+    "Last scan: none yet\nCheapest prices: none yet\nUnsent scans: 0   (/wf send or the button below)\nNext full scan allowed in: now\nReading now: 500/1,200",
   );
   assert.equal(runSettings(`return WFM.AgeText(45)`), "45 s ago");
   assert.equal(runSettings(`return WFM.Thousands(1234567) .. WFM.Thousands(12)`), "1,234,56712");
@@ -353,7 +353,7 @@ test("LoadWait keeps waiting while item info arrives, and stops when it stalls o
 
 test("PanelStatus says when the read is waiting for item info", () => {
   assert.equal(
-    runSettings(`local l = WFM.PanelStatus({ now = 1000, unsent = 0, cooldownLeft = 0, reading = { next = 221385, total = 221385, waiting = 33667 } }) return l[4]`),
+    runSettings(`local l = WFM.PanelStatus({ now = 1000, unsent = 0, cooldownLeft = 0, reading = { next = 221385, total = 221385, waiting = 33667 } }) return l[5]`),
     "Reading now: 221,385/221,385 · loading item info, 33,667 left",
   );
 });
@@ -446,4 +446,52 @@ test("WindowLines adds the running scan's line", () => {
     "5|Reading now: 221,385/221,385 \u00b7 loading item info, 33,667 left",
   );
   assert.equal(runSettings(`return #WFM.WindowLines({ now = 1, unsent = 0 })`), "4");
+});
+
+test("PanelStatus shows the cheapest prices line in the window's wording", () => {
+  const base = `now = 1000, unsent = 0, cooldownLeft = 0`;
+  const cap = `capture = { endedAt = 880, items = 1200, coverage = "partial", fullSource = "self" }`;
+  assert.equal(
+    runSettings(`return WFM.PanelStatus({ ${base}, ${cap} })[2]`),
+    "Cheapest prices: 2 min ago · 1,200 items (your scan) (partial)",
+  );
+  assert.equal(
+    runSettings(`return WFM.PanelStatus({ ${base}, capture = { open = true, items = 5 } })[2]`),
+    "Cheapest prices: now · 5 items (searches)",
+  );
+  assert.equal(
+    runSettings(`return tostring(WFM.PanelStatus({ ${base}, ${cap} })[2] == WFM.WindowLines({ ${base}, ${cap} })[2])`),
+    "true",
+  );
+});
+
+test("MinimapPosition puts the button on a circle, rounded to whole pixels", () => {
+  const f = (angle: number, radius: number) =>
+    runSettings(`local x, y = WFM.MinimapPosition(${angle}, ${radius}) return string.format("%.0f,%.0f", x, y)`);
+  assert.equal(f(0, 80), "80,0");
+  assert.equal(f(90, 80), "0,80");
+  assert.equal(f(180, 80), "-80,0");
+  assert.equal(f(270, 80), "0,-80");
+  assert.equal(f(45, 80), "57,57");
+  assert.equal(f(360, 80), "80,0");
+});
+
+test("MinimapAngle turns a cursor offset into an angle in 0-360", () => {
+  const f = (dx: number, dy: number) => runSettings(`return string.format("%.0f", WFM.MinimapAngle(${dx}, ${dy}))`);
+  assert.equal(f(10, 0), "0");
+  assert.equal(f(0, 10), "90");
+  assert.equal(f(-10, 0), "180");
+  assert.equal(f(0, -10), "270");
+});
+
+test("SendGuard decides what the minimap button's send does", () => {
+  const f = (unsent: number, reading: boolean, warned: boolean) =>
+    runSettings(`return WFM.SendGuard({ unsent = ${unsent}, reading = ${reading}, warned = ${warned} })`);
+  assert.equal(f(0, false, false), "nothing");
+  assert.equal(f(0, true, false), "warn");
+  assert.equal(f(3, true, false), "warn");
+  assert.equal(f(0, true, true), "send");
+  assert.equal(f(3, true, true), "send");
+  assert.equal(f(2, false, false), "send");
+  assert.equal(f(2, false, true), "send");
 });

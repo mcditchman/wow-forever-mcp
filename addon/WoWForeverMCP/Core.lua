@@ -1092,6 +1092,37 @@ local function Send()
   ReloadUI()
 end
 
+-- The minimap button's send: does nothing when nothing is unsent, and warns once while a scan is
+-- being read (our cheapest scan or a full-scan read). /wf send (Send above) keeps reloading regardless.
+local function GuardedSend()
+  CloseCapture()
+  local verdict = WFM.SendGuard({ unsent = WFM.UnsentCount(), reading = (read or cheap) and true or false, warned = sendAnyway })
+  if verdict == "nothing" then
+    Say("nothing new to send", "reply")
+  elseif verdict == "warn" then
+    sendAnyway = true
+    if read then
+      Say(string.format("still reading a scan (%s/%s): wait for the \"scanned\" line, or send again to reload now",
+        Num(read.next), Num(read.total)), "reply")
+    else
+      Say("our cheapest scan is still running: wait for its \"cheapest prices\" line, or send again to reload now", "reply")
+    end
+  else
+    ReloadUI()
+  end
+end
+
+-- The cheapest-prices capture for the status lines (the open capture counts while one is open), or nil.
+local function CaptureInfo()
+  local open, saved = capture, lastCapture
+  if open and open:Count() > 0 then
+    return { open = true, items = open:Count(), coverage = (open.fullAt and open.fullBlank) and "full" or "partial",
+      fullSource = open.fullSource }
+  elseif saved then
+    return { endedAt = saved.endedAt, items = saved.items, coverage = saved.coverage, fullSource = saved.fullSource }
+  end
+  return nil
+end
 -- What the options panel calls.
 WFM.StatusLines = StatusLines
 -- The compact block on the options panel (/wf prints the full StatusLines).
@@ -1099,24 +1130,19 @@ function WFM.PanelStatusLines()
   local scans = db.scans
   return WFM.PanelStatus({
     last = scans[#scans],
+    capture = CaptureInfo(),
     now = time(),
     unsent = math.min(session.unsent, #scans),
     cooldownLeft = CooldownLeft(),
     reading = read and { next = read.next, total = read.total, waiting = Waiting(read) } or nil,
   })
 end
--- The WF window's status lines (the open capture counts while one is open).
+-- The WF window's status lines.
 function WFM.WindowStatusLines()
   local scans = db.scans
   local last = scans[#scans]
-  local open, saved = capture, lastCapture
-  local cap
-  if open and open:Count() > 0 then
-    cap = { open = true, items = open:Count(), coverage = (open.fullAt and open.fullBlank) and "full" or "partial",
-      fullSource = open.fullSource }
-  elseif saved then
-    cap = { endedAt = saved.endedAt, items = saved.items, coverage = saved.coverage, fullSource = saved.fullSource }
-  end
+  local saved = lastCapture
+  local cap = CaptureInfo()
   local faction = saved and saved.ahFaction or last and last.ahFaction
   if ahOpen then
     faction = AHFaction(Location())
@@ -1133,7 +1159,6 @@ function WFM.WindowStatusLines()
   })
 end
 WFM.FullScan = FullScan
-WFM.ScanNow = FullScan -- the options page's "Scan now" button, until it gets its own buttons
 WFM.FullCooldownLeft = function()
   return db and CooldownLeft() or 0
 end
@@ -1146,6 +1171,7 @@ function WFM.CheapScanState()
   return { pages = cheap.step.pages, items = cheap.items, startedAt = cheap.startedAt }
 end
 WFM.Send = Send
+WFM.GuardedSend = GuardedSend
 function WFM.AHOpen()
   return ahOpen
 end

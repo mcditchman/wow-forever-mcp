@@ -137,8 +137,31 @@ function WFM.AgeText(seconds)
   return string.format("%.0f min ago", math.floor(seconds / 60))
 end
 
+-- Seconds -> "45 s ago", "12 min ago", or from 120 min on "3 h ago".
+local function WindowAge(seconds)
+  seconds = math.max(0, seconds)
+  if seconds >= 7200 then
+    return string.format("%.0f h ago", math.floor(seconds / 3600))
+  end
+  return WFM.AgeText(seconds)
+end
+
+-- The "Cheapest prices: ..." line shared by the WF window and the options panel.
+-- info.capture = { endedAt, items, coverage, fullSource, open = true while it is the open capture } or nil.
+local function CheapestLine(info)
+  local c = info.capture
+  if not c then
+    return "Cheapest prices: none yet"
+  end
+  local source = c.fullSource == "other" and "another addon" or c.fullSource == "self" and "your scan" or "searches"
+  local age = c.open and "now" or WindowAge((info.now or 0) - (c.endedAt or info.now or 0))
+  return string.format("Cheapest prices: %s \194\183 %s items (%s)%s", age, WFM.Thousands(c.items or 0), source,
+    c.coverage == "partial" and " (partial)" or "")
+end
+
 -- The panel's status lines. info = { last = scan record or nil, now = time(), unsent = n,
--- cooldownLeft = seconds, reading = { next, total, waiting = auctions whose item info is loading } or nil }.
+-- cooldownLeft = seconds, capture = as WindowLines (the cheapest prices line) or nil,
+-- reading = { next, total, waiting = auctions whose item info is loading } or nil }.
 function WFM.PanelStatus(info)
   local lines = {}
   local last = info.last
@@ -148,11 +171,12 @@ function WFM.PanelStatus(info)
   else
     lines[1] = "Last scan: none yet"
   end
-  lines[2] = string.format("Unsent scans: %.0f   (/wf send or the button below)", info.unsent)
+  lines[2] = CheapestLine(info)
+  lines[3] = string.format("Unsent scans: %.0f   (/wf send or the button below)", info.unsent)
   local left = info.cooldownLeft or 0
-  lines[3] = "Next full scan allowed in: " .. (left > 0 and string.format("%.0f min", math.ceil(left / 60)) or "now")
+  lines[4] = "Next full scan allowed in: " .. (left > 0 and string.format("%.0f min", math.ceil(left / 60)) or "now")
   if info.reading then
-    lines[4] = WFM.ReadingText(info.reading)
+    lines[5] = WFM.ReadingText(info.reading)
   end
   return lines
 end
@@ -166,15 +190,6 @@ function WFM.ReadingText(r)
   return text
 end
 
--- Seconds -> "45 s ago", "12 min ago", or from 120 min on "3 h ago".
-local function WindowAge(seconds)
-  seconds = math.max(0, seconds)
-  if seconds >= 7200 then
-    return string.format("%.0f h ago", math.floor(seconds / 3600))
-  end
-  return WFM.AgeText(seconds)
-end
-
 -- The WF window's status lines. info = { ahFaction, capture = { endedAt, items, coverage, fullSource,
 -- open = true while it is the open capture } or nil, now, lastFullAt, cooldownLeft, unsent,
 -- cheapScan = { pages, items } or nil, fullReading = { next, total, waiting } or nil }.
@@ -182,15 +197,7 @@ function WFM.WindowLines(info)
   local dot = " \194\183 "
   local lines = {}
   lines[1] = info.ahFaction and (tostring(info.ahFaction) .. " AH") or "AH unknown"
-  local c = info.capture
-  if c then
-    local source = c.fullSource == "other" and "another addon" or c.fullSource == "self" and "your scan" or "searches"
-    local age = c.open and "now" or WindowAge((info.now or 0) - (c.endedAt or info.now or 0))
-    lines[2] = string.format("Cheapest prices: %s%s%s items (%s)%s", age, dot, WFM.Thousands(c.items or 0), source,
-      c.coverage == "partial" and " (partial)" or "")
-  else
-    lines[2] = "Cheapest prices: none yet"
-  end
+  lines[2] = CheapestLine(info)
   local full = info.lastFullAt and WindowAge((info.now or 0) - info.lastFullAt) or "none yet"
   local left = info.cooldownLeft or 0
   lines[3] = "Full scan: " .. full .. dot .. (left > 0 and string.format("next allowed in %.0f min", math.ceil(left / 60)) or "next allowed now")
@@ -219,4 +226,32 @@ function WFM.LoadWait(w, now)
     return "stalled"
   end
   return "wait"
+end
+
+-- Where the minimap button sits: angle in degrees (0 = right, 90 = up), radius in pixels from
+-- the minimap centre. Returns x, y offsets rounded to whole pixels.
+function WFM.MinimapPosition(angle, radius)
+  local rad = math.rad(angle)
+  return math.floor(math.cos(rad) * radius + 0.5), math.floor(math.sin(rad) * radius + 0.5)
+end
+
+-- The reverse, for dragging: the cursor's offset from the minimap centre -> an angle in 0-360.
+function WFM.MinimapAngle(dx, dy)
+  local deg = math.deg((math.atan2 or math.atan)(dy, dx))
+  if deg < 0 then
+    deg = deg + 360
+  end
+  return deg
+end
+
+-- What sending from the minimap button does. info = { unsent = n, reading = true while a scan is
+-- being read, warned = the warning was already shown }. Returns "nothing", "warn" or "send".
+function WFM.SendGuard(info)
+  if info.reading and not info.warned then
+    return "warn"
+  end
+  if info.unsent <= 0 and not info.reading then
+    return "nothing"
+  end
+  return "send"
 end
