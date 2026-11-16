@@ -568,7 +568,9 @@ function doInstallAddon(root: string, wowDir: string, dry: boolean): number {
   rmSync(plan.target, { recursive: true, force: true });
   cpSync(src, plan.target, { recursive: true, force: true });
   console.log(`Installed the ${ADDON_NAME} addon in ${plan.target}`);
-  console.log(`In game: open the auction house (or /wf scan), then /wf send. Scans are saved in ${savedVariablesGlob(wowDir)}`);
+  console.log("If WoW is running, quit and restart it so the game loads the new files (/reload is not enough).");
+  console.log("In game: open the auction house. Cheapest prices are recorded when another addon scans it, or press Cheapest scan in the WF window.");
+  console.log(`Then /wf send or right-click the minimap button. Scans are saved in ${savedVariablesGlob(wowDir)}`);
   return 0;
 }
 
