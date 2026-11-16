@@ -51,8 +51,9 @@ test("tray.ps1 watches the save file and imports in-game scans", { skip: !window
 
 test("tray.ps1 logs each imported cheapest-price capture, partial and set-aside noted", { skip: !windows && "Windows only" }, () => {
   const src = readFileSync(script, "utf8");
-  for (const s of ["foreach ($c in @($s.captures))", "Imported in-game cheapest prices $Dot", "(partial)", "gear versions not matched", "$c.setAside"]) {
+  for (const s of ["foreach ($c in @($s.captures))", "Imported in-game cheapest prices $Dot", "(partial)", "gear versions not matched", "$c.gearNotMatched", "if ($null -ne $s.captures)"]) {
     assert.ok(src.includes(s), s);
   }
+  assert.ok(!src.includes("$c.setAside"), "the note counts gear versions, not pets");
   assert.ok(/^[\x00-\x7F]*$/.test(src), "the script stays ASCII");
 });

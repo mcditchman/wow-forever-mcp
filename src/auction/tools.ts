@@ -10,7 +10,7 @@ import { registerCraftTools } from "./craftTools.js";
 import type { ItemNames } from "./items.js";
 import type { RecipeBook } from "./recipes.js";
 import { LAST_SKIPS, changedSaveFiles, findSaveFiles, importGameScans } from "./gameImport.js";
-import type { AuctionStore, PriceSource } from "./store.js";
+import type { AuctionStore, CheapestOverlay, PriceSource } from "./store.js";
 import { noteToolUse } from "./schedule.js";
 import { backgroundJobStatus, nextPricesExpected } from "./tray.js";
 
@@ -101,8 +101,10 @@ export function gameImporter(o: GameImporterOptions): () => Promise<GameImportSt
  * Where the house's current prices come from, with their age in whole minutes. When one endpoint's
  * current source is an in-game scan and the other's a Blizzard snapshot, both, per endpoint; otherwise
  * the newer source. "no data yet" when there is none (the tools answer "no data yet" before asking).
+ * Prefixed with the newest capture when an overlay applied for the house (`overlay`: the house's
+ * `cheapestOverlay`, when the tool call already has it); only a full read names a scan as the source.
  */
-export function pricesFrom(store: AuctionStore, houseId: number, nowMs: number): string {
+export function pricesFrom(store: AuctionStore, houseId: number, nowMs: number, overlay?: CheapestOverlay): string {
   const label = (s: PriceSource) => {
     const n = Math.max(0, Math.floor((nowMs - s.at) / 60_000));
     return s.kind === "game" ? `in-game scan by ${s.character}, ${n} min ago` : `Blizzard snapshot, ${n} min ago`;
@@ -116,8 +118,12 @@ export function pricesFrom(store: AuctionStore, houseId: number, nowMs: number):
       ? `${label(main)} (gear and other items); ${label(commodities)} (materials and other stackables)`
       : label(newer);
   const cap = store.lastCheapestCapture(houseId);
-  if (cap && cap.endedMs > newer.at && store.cheapestOverlay(houseId).rows.size > 0) {
-    const who = cap.fullSource === "self" ? "in-game scan by" : cap.fullSource === "other" ? "another addon's AH scan seen by" : "searches by";
+  if (!cap) return base;
+  // The overlay holds only rows newer than each key's own base time, so any row (or unlisted key) means it applied.
+  const o = overlay ?? store.cheapestOverlay(houseId);
+  if (o.rows.size > 0 || o.unlisted.size > 0) {
+    const full = cap.coverage === "full";
+    const who = full && cap.fullSource === "self" ? "in-game scan by" : full && cap.fullSource === "other" ? "another addon's AH scan seen by" : "searches by";
     const n = Math.max(0, Math.floor((nowMs - cap.endedMs) / 60_000));
     return `cheapest prices from ${who} ${cap.character}, ${n} min ago; other prices from ${base}`;
   }
@@ -355,7 +361,8 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
   const limit = args.limit ?? 20;
   const flip = args.flip ?? false;
   const from = now - 7 * DAY;
-  const ladders = store.allLadders(house.id);
+  const overlay = store.cheapestOverlay(house.id); // once per call: the ladders, listed-in-all counts and prices_from
+  const ladders = store.allLadders(house.id, overlay);
   const medians = store.allMediansSince(house.id, from);
   const stability = flip ? store.hourlyMedianCV(house.id, from) : undefined;
   let skipped = 0;
@@ -369,14 +376,14 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
     maxPrice: args.max_price_copper,
     flip,
     stability,
-    listedInAll: new Map([...store.cheapestOverlay(house.id).rows].map(([k, r]) => [k, r.totalQty])),
+    listedInAll: new Map([...overlay.rows].map(([k, r]) => [k, r.totalQty])),
   });
   const top = deals.slice(0, limit);
   const names = await items.names([...new Set(top.map((d) => d.itemId))]);
   const out: Record<string, unknown> = {
     house: houseOut,
     as_of: iso(last),
-    prices_from: pricesFrom(store, house.id, now),
+    prices_from: pricesFrom(store, house.id, now, overlay),
     next_blizzard_prices: nextBlizzardPrices(store, house.id, now),
     threshold,
     deals: top.map((d) => {

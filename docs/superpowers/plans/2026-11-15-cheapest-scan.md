@@ -36,7 +36,7 @@
   - `seenOffsetS` = seconds after the capture's `startedAt`.
 - **Constants:**
   - Capture rows are kept 48 h on the Node side.
-  - The coverage fallback threshold is 80%.
+  - (No coverage fallback: the 80% blind-hook fallback was dropped after the spike showed the hook sees other callers' queries.)
   - Our scan stops after 30 s without an answer.
   - On AH open, the scan waits 1.5 s before starting.
   - The "All" chat page line prints every 10 pages.
@@ -206,7 +206,7 @@ git commit -m "Record cheapest prices from AH browse results per visit"
   5. `/wf send`.
 
   Then read the SavedVariables file and settle the spec's spike checks 1–4:
-  - **Hook sees others' calls?** Coverage stays as built, or Task 6's 80% fallback carries it.
+  - **Hook sees others' calls?** Coverage stays as built, or Task 6's 80% fallback carries it. (Settled: it does, so the fallback was dropped; see Task 6.)
   - **`itemSuffix` present?**
   - **`minPrice` per unit?** Compare a stackable non-commodity with Blizzard's ladder.
   - **Count matches AuctionDetonator's "Scan done: N items"?**
@@ -337,13 +337,14 @@ Per capture:
 3. Map the keys with `mapCaptureKeys(rows, (id) => store.itemKeysForItem(house, id))`. This needs the house first, so map the house with `mapScanToHouse(capture, itemsForOverlap, …)`, where `itemsForOverlap` holds the rows with `suffix === 0 && petSpecies === 0` as `GameItem { itemKey: String(itemId), itemId, kind: "?", steps: [{ price: minPrice, quantity: totalQty, listings: 1 }] }`.
 4. Resolve the coverage:
    - `"full"` stays full.
-   - `"partial"` with `fullAt` set and `fullBlank === false` becomes `"full"` when at least 80% of the keys in `store.blizzardLadders(house)` that have no `":"` appear among the mapped keys (the spec's blind-hook fallback). Otherwise it stays partial.
+   - `"partial"` stays partial, whatever its `fullAt`, `fullSource` and `fullBlank`. (The plan first upgraded a partial capture with `fullBlank === false` to full at 80% coverage of the Blizzard keys, the spec's blind-hook fallback. It was dropped after the spike showed the hook sees other callers' queries: it turned searches and interrupted scans into full captures.)
+   - `fullAtMs` and `fullSource` are stored only for a full capture, so a partial one reads as "searches".
 5. `saveCheapestCapture(meta, mapped, nowMs)` with `setAside` = the sum of set-aside counts. Busy-DB errors are rethrown, and other save errors become skips, as for scans.
 
 - [ ] **Step 1: Write failing tests:**
   - **`imports a capture into the house and lays it over the ladder`:** after import, `store.ladder` shows it.
   - **`a capture with only suffix gear imports with 0 rows and marks nothing unlisted`** (Review Focus 1).
-  - **`a partial capture with an unseen full query becomes full at 80% coverage, stays partial below`.**
+  - **`a capture is full only when the addon recorded a blank full read`** (a partial capture with `fullBlank: false` and full coverage stays partial; it replaced the 80% fallback test).
   - **`a version-1 file still imports its scans`** and **`a version-3 file is skipped with the newer-addon message`.**
   - **`the same capture in a rewritten file imports once`.**
 - [ ] **Step 2:** Run and see them fail.
@@ -385,7 +386,7 @@ Added after the in-game test, by the user's decision. The spec section is "Learn
   - **Importer:**
     - a full capture ending 10 min after a Blizzard `main` snapshot learns the table, saves it in meta, and imports its suffix rows under bonus keys;
     - a capture 2 h after the snapshot learns nothing but uses the table already in meta;
-    - a partial capture never learns;
+    - a partial capture never learns (since the 80% fallback was dropped, "full" means the addon recorded a blank full read, so a search or a cut-short scan never teaches the table);
     - `learned` counts the new entries.
 - [ ] **Step 2:** Run the tests and see them fail.
 - [ ] **Step 3:** Implement. Read and write the meta table once per import call. Learning happens per capture, before mapping that capture.
@@ -404,10 +405,11 @@ Added after the in-game test, by the user's decision. The spec section is "Learn
   - `store.lastCheapestCapture` (Task 5).
 - Produces:
   - **`Deal`** gains `quantityUnknown: boolean` and `listedInAll?: number`. `findDeals` gains an optional `listedInAll?: Map<string, number>` in `DealOpts`. `deeperSteps` counts known steps only.
-  - **`pricesFrom(store, houseId, nowMs)`:** when `store.lastCheapestCapture(house)` is newer than the newer endpoint source and has any overlay row, it prefixes `cheapest prices from <label>, <n> min ago; other prices from `. `<label>` depends on `fullSource`:
+  - **`pricesFrom(store, houseId, nowMs, overlay?)`:** when an overlay applied for the house (the house's `cheapestOverlay`, passed in when the tool call already has it, has any row or unlisted key; it only holds rows newer than each key's own endpoint base), it prefixes `cheapest prices from <label>, <n> min ago; other prices from ` for `store.lastCheapestCapture(house)`. (First built as "the capture is newer than the newer endpoint source", which hid a capture still newer than the other endpoint's base.) `<label>` depends on `fullSource`, for a full capture only:
     - `self` → `in-game scan by X`
     - `other` → `another addon's AH scan seen by X`
-    - none → `searches by X`
+    - none, or a partial capture → `searches by X`
+  - **One overlay per tool call:** `find_auction_deals` looks up `cheapestOverlay(house)` once and passes it to `allLadders(house, overlay)`, the listed-in-all counts and `pricesFrom`.
   - **`get_item_prices`:** a row with `cheapest` shows `quantity: "unknown at <low>; <n> listed in all"` and `as_of` = the capture row time.
   - **`find_auction_deals`:** when the best step is unknown, it shows `quantity_at_price: "unknown"` and `listed_in_all: <n>`.
   - **`get_auction_houses`:** each house gains `last_cheapest_capture: { at, character, coverage, items } | null`.

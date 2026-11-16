@@ -148,18 +148,18 @@ test("gameImportSummary: faction capitalised, age in minutes", () => {
   assert.deepEqual(s.captures, []);
 });
 
-test("gameImportSummary: captures carry faction, house, items, age, partial and set-aside count", () => {
+test("gameImportSummary: captures carry faction, house, items, age, partial and the gear versions not matched", () => {
   const house = { id: 114, name: "blackwater", faction: "horde" as const, set: 1, ruleset: null };
   const r = {
     imported: [],
     skipped: [], learned: 0,
     captures: [
-      { house, captureId: "c1", atMs: T0 - 3 * MIN, items: 1234, coverage: "partial" as const, setAside: 7, character: "Bob" },
-      { house, captureId: "c2", atMs: T0 - 1 * MIN, items: 50, coverage: "full" as const, setAside: 0, character: "Bob" },
+      { house, captureId: "c1", atMs: T0 - 3 * MIN, items: 1234, coverage: "partial" as const, setAside: 9, gearSetAside: 7, character: "Bob" },
+      { house, captureId: "c2", atMs: T0 - 1 * MIN, items: 50, coverage: "full" as const, setAside: 2, gearSetAside: 0, character: "Bob" },
     ],
   };
   assert.deepEqual(gameImportSummary(r, T0).captures, [
-    { faction: "Horde", house: 114, items: 1234, ageMin: 3, partial: true, setAside: 7 },
-    { faction: "Horde", house: 114, items: 50, ageMin: 1, partial: false, setAside: 0 },
+    { faction: "Horde", house: 114, items: 1234, ageMin: 3, partial: true, gearNotMatched: 7 },
+    { faction: "Horde", house: 114, items: 50, ageMin: 1, partial: false, gearNotMatched: 0 },
   ]);
 });

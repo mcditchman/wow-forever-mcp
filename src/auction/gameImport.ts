@@ -27,8 +27,6 @@ const SAVE_FORMATS = new Set([1, 2]);
 const NEWEST_FORMAT = 2;
 /** The store prunes captures older than this as it saves (CAPTURE_KEEP_MS there), so importing one would be undone at once. */
 const CAPTURE_MAX_AGE_MS = 48 * 3_600_000;
-/** A partial capture whose unseen full query covered this share of the Blizzard keys counts as full. */
-const FULL_COVERAGE = 0.8;
 /** Meta key: the learned gear-version table, a JSON object `{ "<suffix>": <bonus id> }`. */
 export const SUFFIX_BONUS_MAP = "suffix_bonus_map";
 /** A capture teaches the table only when it ended this close to the house's newest Blizzard `main` snapshot. */
@@ -41,8 +39,8 @@ export interface GameImportResult {
   imported: { house: HouseInfo; scanId: string; atMs: number; auctions: number; character: string }[];
   /** Skips found for the first time in this call (each is logged once). */
   skipped: { scanId: string; reason: string }[];
-  /** Cheapest-price captures stored in this call. */
-  captures: { house: HouseInfo; captureId: string; atMs: number; items: number; coverage: "full" | "partial"; setAside: number; character: string }[];
+  /** Cheapest-price captures stored in this call. `setAside`: rows not mapped (gear versions and pets); `gearSetAside`: the gear versions among them. */
+  captures: { house: HouseInfo; captureId: string; atMs: number; items: number; coverage: "full" | "partial"; setAside: number; gearSetAside: number; character: string }[];
   /** Gear-version table entries (suffix -> bonus id) new or changed in this call. */
   learned: number;
 }
@@ -69,7 +67,12 @@ export interface SaveFileStat {
 }
 
 const fileKey = (f: SaveFileStat) => `game_file:${f.path}`;
-const fileSig = (f: SaveFileStat) => `${f.mtimeMs}:${f.size}`;
+/**
+ * What `game_file:<path>` holds once the file is read. The `f2` tag (save format 2) makes a server
+ * that couldn't read captures, and so marked a format-2 file read, read every file once more;
+ * re-importing is a no-op (hasGameScan / hasCheapestCapture).
+ */
+const fileSig = (f: SaveFileStat) => `${f.mtimeMs}:${f.size}:f2`;
 
 /** Every account's save file with its stat (one stat per file); [] when any directory is missing. */
 function saveFileStats(wowDir: string): SaveFileStat[] {
@@ -168,6 +171,7 @@ export function importGameScans(o: GameImportOptions): GameImportResult {
     if (Number.isFinite(cap.endedAt) && cap.endedAt * 1000 < nowMs - CAPTURE_MAX_AGE_MS) return;
     let mapped, house: HouseInfo;
     let setAside = 0;
+    let gearSetAside = 0;
     try {
       if (!Number.isFinite(cap.endedAt)) throw new TypeError("endedAt is not a number");
       if (!Number.isFinite(cap.startedAt)) throw new TypeError("startedAt is not a number");
@@ -217,7 +221,8 @@ export function importGameScans(o: GameImportOptions): GameImportResult {
       }
       const m = mapCaptureKeys(rows, keysForItem, suffixMap);
       mapped = m.mapped;
-      setAside = m.setAside.suffix + m.setAside.bonus + m.setAside.pets;
+      gearSetAside = m.setAside.suffix + m.setAside.bonus;
+      setAside = gearSetAside + m.setAside.pets;
     } catch (e) {
       if (isDbBusy(e)) throw e; // retried on the next call; the file's signature isn't recorded
       return skip(id, `capture data unreadable (${errorText(e)}); not imported`);
@@ -233,20 +238,15 @@ export function importGameScans(o: GameImportOptions): GameImportResult {
         items: mapped.length,
         setAside,
       };
-      if (Number.isFinite(cap.fullAt)) {
+      // Full only when the addon saw a blank query's results reach the last page: a search's last
+      // page, or a sniff cut short, stays partial. Only a full read has a source and a time, so a
+      // partial capture reads as "searches".
+      if (meta.coverage === "full" && Number.isFinite(cap.fullAt)) {
         meta.fullAtMs = Number(cap.fullAt) * 1000;
         if (cap.fullSource === "self" || cap.fullSource === "other") meta.fullSource = cap.fullSource;
       }
-      // A blind hook can't tell whether the newest query was blank: trust a full list when it matches Blizzard's keys.
-      if (meta.coverage === "partial" && meta.fullAtMs !== undefined && cap.fullBlank === false) {
-        const blizzard = [...store.blizzardLadders(house.id).keys()].filter((k) => !k.includes(":"));
-        if (blizzard.length > 0) {
-          const seen = new Set(mapped.map((r) => r.itemKey));
-          if (blizzard.filter((k) => seen.has(k)).length / blizzard.length >= FULL_COVERAGE) meta.coverage = "full";
-        }
-      }
       if (!store.saveCheapestCapture(meta, mapped, nowMs)) return; // imported meanwhile by another process
-      result.captures.push({ house, captureId: id, atMs: meta.endedMs, items: meta.items, coverage: meta.coverage, setAside, character: cap.character });
+      result.captures.push({ house, captureId: id, atMs: meta.endedMs, items: meta.items, coverage: meta.coverage, setAside, gearSetAside, character: cap.character });
     } catch (e) {
       if (isDbBusy(e)) throw e; // retried on the next call; the file's signature isn't recorded
       return skip(id, `capture could not be saved (${errorText(e)}); not imported`);

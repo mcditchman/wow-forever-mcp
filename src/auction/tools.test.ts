@@ -500,18 +500,69 @@ test("pricesFrom prefixes the cheapest-price source by who saw the scan", () => 
   const { store } = setup();
   const now = Date.now();
   snap(store, now - 38 * MIN, [["2840", 900, 900]]);
-  cheapestCapture(store, now, 2, { "2840": [700, 12] }, { fullSource: "other", fullAtMs: now - 3 * MIN });
+  cheapestCapture(store, now, 2, { "2840": [700, 12] }, { coverage: "full", fullSource: "other", fullAtMs: now - 3 * MIN });
   assert.equal(
     pricesFrom(store, 113, now),
     "cheapest prices from another addon's AH scan seen by Not, 2 min ago; other prices from Blizzard snapshot, 38 min ago",
   );
 });
 
+test("pricesFrom names a partial capture's source as searches, whatever full read it once saw", () => {
+  const { store } = setup();
+  const now = Date.now();
+  snap(store, now - 38 * MIN, [["2840", 900, 900]]);
+  // A search that reached its last page (no blank full read): the addon recorded fullSource "other", fullBlank false.
+  cheapestCapture(store, now, 2, { "2840": [700, 12] }, { coverage: "partial", fullSource: "other", fullAtMs: now - 3 * MIN });
+  assert.equal(pricesFrom(store, 113, now), "cheapest prices from searches by Not, 2 min ago; other prices from Blizzard snapshot, 38 min ago");
+});
+
+test("pricesFrom prefixes a capture older than one endpoint's source when its rows still apply", () => {
+  const { store } = setup();
+  const now = Date.now();
+  store.saveSnapshot(113, "commodities", now - 50 * MIN, {
+    items: [{ itemKey: "2840", itemId: 2840, low: 900, median: 900, quantity: 9, listings: 1 }],
+    ladders: new Map([["2840", [{ price: 900, quantity: 9 }]]]),
+  });
+  store.saveSnapshot(113, "main", now - 10 * MIN, {
+    items: [{ itemKey: "4417", itemId: 4417, low: 9, median: 9, quantity: 9, listings: 1 }],
+    ladders: new Map([["4417", [{ price: 9, quantity: 9 }]]]),
+  });
+  cheapestCapture(store, now, 20, { "2840": [700, 12] });
+  assert.equal(pricesFrom(store, 113, now), "cheapest prices from searches by Not, 20 min ago; other prices from Blizzard snapshot, 10 min ago");
+});
+
+test("find_auction_deals and get_item_prices look up the whole-house overlay at most once", async () => {
+  const { deps, store } = setup();
+  const now = Date.now();
+  for (let h = 26; h >= 2; h--) {
+    store.saveSnapshot(113, "commodities", now - h * HOUR, {
+      items: [{ itemKey: "2840", itemId: 2840, low: 1000, median: 1000, quantity: 5, listings: 1 }],
+      ladders: new Map([["2840", [{ price: 1000, quantity: 5 }]]]),
+    });
+  }
+  cheapestCapture(store, now, 2, { "2840": [500, 23] });
+  const s = store as unknown as { overlay: (house: number, keys: string[] | undefined, sources: unknown) => unknown };
+  const orig = s.overlay;
+  let whole = 0;
+  s.overlay = function (this: unknown, house, keys, sources) {
+    if (keys === undefined) whole++;
+    return orig.call(this, house, keys, sources);
+  };
+  const deals: any = await findAuctionDeals(deps, { house: 113 });
+  assert.equal(deals.deals.length, 1);
+  assert.match(deals.prices_from, /^cheapest prices from searches by Not/);
+  assert.equal(whole, 1);
+  whole = 0;
+  const prices: any = await getItemPrices(deps, { items: [2840], house: 113 });
+  assert.match(prices.prices_from, /^cheapest prices from searches by Not/);
+  assert.equal(whole, 1);
+});
+
 test("pricesFrom labels a self scan and a plain search capture", () => {
   const a = setup();
   const now = Date.now();
   snap(a.store, now - 38 * MIN, [["2840", 900, 900]]);
-  cheapestCapture(a.store, now, 2, { "2840": [700, 12] }, { fullSource: "self", fullAtMs: now - 3 * MIN });
+  cheapestCapture(a.store, now, 2, { "2840": [700, 12] }, { coverage: "full", fullSource: "self", fullAtMs: now - 3 * MIN });
   assert.equal(pricesFrom(a.store, 113, now), "cheapest prices from in-game scan by Not, 2 min ago; other prices from Blizzard snapshot, 38 min ago");
   const b = setup();
   snap(b.store, now - 38 * MIN, [["2840", 900, 900]]);
@@ -531,7 +582,7 @@ test("get_item_prices shows unknown quantity and the capture's time for a cheape
   const { deps, store } = setup();
   const now = Date.now();
   snap(store, now - 38 * MIN, [["2840", 900, 900]]);
-  const ended = cheapestCapture(store, now, 2, { "2840": [700, 12] }, { fullSource: "other" });
+  const ended = cheapestCapture(store, now, 2, { "2840": [700, 12] }, { coverage: "full", fullSource: "other" });
   const r: any = await getItemPrices(deps, { items: [2840], house: 113 });
   assert.equal(r.prices_from, "cheapest prices from another addon's AH scan seen by Not, 2 min ago; other prices from Blizzard snapshot, 38 min ago");
   assert.equal(r.items[0].low, "0g 7s 0c");

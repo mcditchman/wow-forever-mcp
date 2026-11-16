@@ -263,9 +263,9 @@ For a partial capture it adds `(partial)`. It is ASCII-safe, built in `tray.ps1`
   - First, a small test build of the addon. It only records raw browse rows and logs what the `SendBrowseQuery` hook saw (caller blank or not, our own or not). The user runs it at the AH (spike checks below).
   - Meanwhile, the Node side is built: parsing, key mapping, overlay and tools. It doesn't depend on the spike.
   - The addon's window, minimap button and own scan are built after the spike.
-- **If the hook doesn't see other callers' queries:**
-  - **Coverage:** a visit is `full` when browse results reached `HasFullBrowseResults()` and the rows seen cover at least 80% of the item keys mappable to `<itemId>` in the house's newest base list. Otherwise it is `partial`. `fullSource` is then `"other"` for anything we didn't send.
-  - **Stepping aside:** our own scan stops when a browse result event arrives that doesn't answer our in-flight request.
+- **If the hook doesn't see other callers' queries** (dropped after the spike):
+  - The planned fallback was: a visit is `full` when browse results reached `HasFullBrowseResults()` and the rows seen cover at least 80% of the item keys mappable to `<itemId>` in the house's newest base list, and our own scan steps aside on a browse result event that doesn't answer our in-flight request.
+  - **Dropped.** The in-game test showed the hook sees AuctionDetonator's and the Blizzard UI's queries, so whether a query was blank is always known. The fallback would have done harm: any search reaching its last page, our own scan stopped by a search after most pages, or a sniff cut short late would pass 80% and become `full`, wrongly making up to a fifth of plain items "not listed now". A capture is `full` only when the addon recorded a blank query's results reaching the last page. A partial capture has no `fullSource`: its source is "searches".
 - **"Not listed now"** applies only to base-list keys a capture row could have mapped to: keys that are exactly `<itemId>`, for items with no bonus-id keys in the house. Suffix gear, bonus-id gear and pets are never reported as unlisted because a capture lacks them.
 - **Base time `T` is per endpoint.**
   - A key in the base list uses the time of its own endpoint's current source (`main` or `commodities`, via the existing `currentSources`).
@@ -326,7 +326,7 @@ The importer learns this table and uses it, so random-stat gear also gets cheape
 - Right-click on the window title re-docks it. The window reopens with the AH if it was open last time.
 - Save format version 2, still reading version 1 tables.
 - Our own minimap button code, no LibDBIcon.
-- Everything under "Settled after the builder check": a test build first while the Node side is built, the fallbacks if the hook is blind, "not listed now" only for mappable keys, per-endpoint base time, 48 h capture retention, per-unit prices, and deals that qualify on price alone.
+- Everything under "Settled after the builder check": a test build first while the Node side is built, the fallbacks if the hook is blind (dropped once the spike showed it isn't), "not listed now" only for mappable keys, per-endpoint base time, 48 h capture retention, per-unit prices, and deals that qualify on price alone.
 
 ## Left to the builder
 

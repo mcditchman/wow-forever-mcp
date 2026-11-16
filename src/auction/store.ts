@@ -922,12 +922,13 @@ export class AuctionStore {
 
   /**
    * Every current ladder of the house, per endpoint from its current source; `main` wins over `commodities` for a key,
-   * like `ladder`. The capture overlay applies, adding keys seen only in captures.
+   * like `ladder`. The capture overlay applies, adding keys seen only in captures: `overlay` when the caller already
+   * has the house's `cheapestOverlay(house)` (looked up once per tool call), else looked up here.
    */
-  allLadders(house: number): Map<string, LadderStep[]> {
+  allLadders(house: number, overlay?: CheapestOverlay): Map<string, LadderStep[]> {
     const sources = this.currentSources(house);
     const base = this.laddersFrom(house, (ep) => (sources[EP_CODE[ep]]?.kind === "game" ? STORE_SQL.gameLadders : BLIZZARD_LADDERS));
-    return this.withOverlay(base, this.overlay(house, undefined, sources));
+    return this.withOverlay(base, overlay ?? this.overlay(house, undefined, sources));
   }
 
   /** Every ladder of the house's newest Blizzard snapshots, whatever the current source; `main` wins on a key. */

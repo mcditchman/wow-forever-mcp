@@ -370,6 +370,7 @@ test("a capture with only suffix gear imports with 0 rows and marks nothing unli
     assert.equal(r.captures.length, 1);
     assert.equal(r.captures[0].items, 0);
     assert.equal(r.captures[0].setAside, 3);
+    assert.equal(r.captures[0].gearSetAside, 2); // the pet isn't a gear version
     assert.equal(r.captures[0].coverage, "full");
     assert.deepEqual(r.skipped, []);
     assert.equal(store.cheapestOverlay(114).unlisted.size, 0);
@@ -377,29 +378,55 @@ test("a capture with only suffix gear imports with 0 rows and marks nothing unli
   });
 });
 
-test("a partial capture with an unseen full query becomes full at 80% coverage, stays partial below", () => {
+test("a capture is full only when the addon recorded a blank full read", () => {
   const keys: Record<string, [number, number][]> = { "1": [[10, 1]], "2": [[10, 1]], "3": [[10, 1]], "4": [[10, 1]], "5": [[10, 1]] };
   const row = (id: number) => `${id}:0:0:0|20|1|10`;
-  const full = { coverage: "partial" as const, fullAt: END_S - 30, fullBlank: false };
   withWow(({ store, write, run }) => {
     seedHorde(store, keys);
-    write("A", savedVariables([], 2, [capture({ id: "hi", ...full, data: [1, 2, 3, 4].map(row).join(";") })]));
+    // A search (or a cut-short sniff) that reached its last page, covering every Blizzard key: still partial.
+    write("A", savedVariables([], 2, [capture({ id: "hi", coverage: "partial", fullAt: END_S - 30, fullSource: "other", fullBlank: false, data: [1, 2, 3, 4, 5].map(row).join(";") })]));
+    assert.equal(run().captures[0].coverage, "partial");
+    assert.equal(store.lastCheapestCapture(114)?.coverage, "partial");
+    assert.equal(store.cheapestOverlay(114).unlisted.size, 0);
+  });
+  withWow(({ store, write, run }) => {
+    seedHorde(store, keys);
+    write("A", savedVariables([], 2, [capture({ id: "full", coverage: "full", fullAt: END_S - 30, fullSource: "other", fullBlank: true, data: [1, 2, 3].map(row).join(";") })]));
     assert.equal(run().captures[0].coverage, "full");
     assert.equal(store.lastCheapestCapture(114)?.coverage, "full");
   });
+});
+
+test("a partial capture keeps no full-read source or time", () => {
   withWow(({ store, write, run }) => {
-    seedHorde(store, keys);
-    write("A", savedVariables([], 2, [capture({ id: "lo", ...full, data: [1, 2, 3].map(row).join(";") })]));
-    assert.equal(run().captures[0].coverage, "partial");
+    write("A", savedVariables([], 2, [capture({ id: "p", coverage: "partial", fullAt: END_S - 30, fullSource: "other", fullBlank: false })]));
+    run();
+    const meta = store.lastCheapestCapture(114);
+    assert.equal(meta?.coverage, "partial");
+    assert.equal(meta?.fullSource, undefined);
+    assert.equal(meta?.fullAtMs, undefined);
   });
   withWow(({ store, write, run }) => {
-    seedHorde(store, keys);
-    write("A", savedVariables([], 2, [capture({ id: "blank", coverage: "partial", fullAt: END_S - 30, fullBlank: true, data: [1, 2, 3, 4, 5].map(row).join(";") })]));
-    assert.equal(run().captures[0].coverage, "partial");
+    write("A", savedVariables([], 2, [capture({ id: "f", coverage: "full", fullAt: END_S - 30, fullSource: "self", fullBlank: true })]));
+    run();
+    const meta = store.lastCheapestCapture(114);
+    assert.equal(meta?.fullSource, "self");
+    assert.equal(meta?.fullAtMs, (END_S - 30) * 1000);
   });
-  withWow(({ write, run }) => {
-    write("A", savedVariables([], 2, [capture({ id: "noladder", ...full, data: [1, 2, 3, 4, 5].map(row).join(";") })]));
-    assert.equal(run().captures[0].coverage, "partial");
+});
+
+test("a file marked read under the old signature format is read once more", () => {
+  withWow(({ store, write, run }) => {
+    const path = write("A", savedVariables([scan({ id: "s1" })], 2, [capture()]));
+    const st = statSync(path);
+    // What the server before captures recorded on reading a format-2 file it couldn't import.
+    store.setMeta(`game_file:${path}`, `${st.mtimeMs}:${st.size}`);
+    const r = run();
+    assert.deepEqual(r.imported.map((i) => i.scanId), ["s1"]);
+    assert.equal(r.captures.length, 1);
+    const again = run();
+    assert.deepEqual(again.imported, []);
+    assert.deepEqual(again.captures, []);
   });
 });
 
