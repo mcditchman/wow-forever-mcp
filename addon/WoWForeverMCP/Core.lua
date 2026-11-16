@@ -64,7 +64,7 @@ local queryCount = 0      -- SendBrowseQuery calls the hook saw
 local updatedAtCount = 0  -- queryCount at the last UPDATED event
 local resultsFor = { blank = false, own = false } -- the query the current results answer
 local resultsKnown = false   -- an UPDATED was seen, so resultsFor is set
-local otherBlankSeen = false -- someone else sent a blank query during this AH visit
+local otherQuerySeen = false -- a query we didn't send went out during this AH visit
 
 -- Our own cheapest scan while it runs: { step = WFM.ScanStep state, items, startedAt = time(), answered }.
 local cheap
@@ -324,9 +324,9 @@ local function OnBrowseQuery(query)
   session.hookCalls = session.hookCalls + 1
   if blank then
     session.hookBlank = session.hookBlank + 1
-    if not own then
-      otherBlankSeen = true
-    end
+  end
+  if not own then
+    otherQuerySeen = true
   end
   if own then
     session.hookOwn = session.hookOwn + 1
@@ -491,7 +491,7 @@ local function SendOwn()
   if not (api and type(api.SendBrowseQuery) == "function") then
     return false, "this game has no C_AuctionHouse.SendBrowseQuery"
   end
-  WFM.MarkOwnQuery(true)
+  WFM.MarkOwnQuery()
   local ok, err = pcall(api.SendBrowseQuery, { searchString = "", sorts = {}, filters = {}, itemClassFilters = {} })
   ownMark = nil
   return ok, err
@@ -569,6 +569,10 @@ local function StartCheap()
   end
   if not ahOpen then
     Say("open the auction house first", "reply")
+    return
+  end
+  if read then
+    Say(string.format("already reading a full scan (%s/%s); try again when it's done", Num(read.next), Num(read.total)), "reply")
     return
   end
   if session.hookError then
@@ -916,7 +920,8 @@ local showToken = 0
 -- The full scan only runs on request (/wf scan or its button); our cheapest scan may start on open.
 local function OnShow()
   ahOpen = true
-  otherBlankSeen = false
+  otherQuerySeen = false
+  resultsKnown = false -- until this visit's first UPDATED, the newest query says whose results these are
   showToken = showToken + 1
   local token = showToken
   Changed()
@@ -924,8 +929,9 @@ local function OnShow()
     return
   end
   Later(CHEAP_ON_OPEN, function()
-    -- Not when another addon is already reading the whole AH: our query would wipe its results.
-    if token == showToken and ahOpen and db.settings.cheapOnOpen and not cheap and not otherBlankSeen then
+    -- Not after any query we didn't send (the user's search, another addon's sniff): our blank
+    -- query would replace its results. The AH UI sends none on open. Nor during a full-scan read.
+    if token == showToken and ahOpen and db.settings.cheapOnOpen and not cheap and not read and not otherQuerySeen then
       StartCheap()
     end
   end)
