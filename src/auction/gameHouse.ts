@@ -26,7 +26,7 @@ function overlapScore(items: GameItem[], ladders: Map<string, LadderStep[]>): nu
 const pct = (x: number) => `${Math.round(x * 100)}%`;
 
 export function mapScanToHouse(
-  scan: GameScanRecord,
+  scan: Pick<GameScanRecord, "region" | "ruleset" | "ahFaction">,
   items: GameItem[],
   houses: HouseInfo[],
   region: string,

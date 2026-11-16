@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { changedSaveFiles, findSaveFiles, importGameScans } from "./gameImport.js";
-import type { GameScanRecord } from "./gameFormat.js";
+import type { GameCaptureRecord, GameScanRecord } from "./gameFormat.js";
 import type { HouseInfo } from "./houses.js";
 import { AuctionStore } from "./store.js";
 
@@ -28,14 +28,30 @@ const luaString = (s: string) => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"
 const luaValue = (v: unknown) => (typeof v === "string" ? luaString(v) : String(v));
 
 /** A SavedVariables file laid out the way WoW writes it (see gameFormat.test.ts). */
-function savedVariables(scans: GameScanRecord[], version = 1): string {
-  const body = scans
-    .map((s, i) => {
-      const fields = Object.entries(s).map(([k, v]) => `\t\t\t["${k}"] = ${luaValue(v)},`).join("\n");
-      return `\t\t{\n${fields}\n\t\t}, -- [${i + 1}]`;
-    })
-    .join("\n");
-  return `WOWFOREVERMCP_DB = {\n\t["version"] = ${version},\n\t["scans"] = {\n${body}\n\t},\n}\n`;
+function savedVariables(scans: GameScanRecord[], version = 1, captures: GameCaptureRecord[] = []): string {
+  const table = (rows: object[]) =>
+    rows
+      .map((s, i) => {
+        const fields = Object.entries(s).map(([k, v]) => `\t\t\t["${k}"] = ${luaValue(v)},`).join("\n");
+        return `\t\t{\n${fields}\n\t\t}, -- [${i + 1}]`;
+      })
+      .join("\n");
+  const cheapest = captures.length > 0 ? `\t["cheapest"] = {\n${table(captures)}\n\t},\n` : "";
+  return `WOWFOREVERMCP_DB = {\n\t["version"] = ${version},\n\t["scans"] = {\n${table(scans)}\n\t},\n${cheapest}}\n`;
+}
+
+const capture = (over: Partial<GameCaptureRecord> = {}): GameCaptureRecord => ({
+  id: "c1", startedAt: END_S - 600, endedAt: END_S, coverage: "partial", items: 1,
+  region: "us", ruleset: "normal", character: "Zug", playerFaction: "Horde", ahFaction: "Horde",
+  zone: "Orgrimmar", subzone: "", mapID: 1454, interface: 11507, addon: "0.2.0",
+  data: "2840:0:0:0|60|7|100", ...over,
+});
+
+/** A Blizzard snapshot of the Horde house three hours before the captures, with a ladder for each key. */
+function seedHorde(store: AuctionStore, keys: Record<string, [number, number][]>): void {
+  const items = Object.entries(keys).map(([k, steps]) => ({ itemKey: k, itemId: parseInt(k, 10), low: steps[0][0], median: steps[0][0], quantity: 10, listings: 1 }));
+  const ladders = new Map(Object.entries(keys).map(([k, steps]) => [k, steps.map(([price, quantity]) => ({ price, quantity }))]));
+  store.saveSnapshot(114, "commodities", NOW - 3 * 3_600_000, { items, ladders });
 }
 
 interface Ctx {
@@ -107,7 +123,7 @@ test("imports finished scans from every account folder once", () => {
     assert.equal(store.lastGameScan(114)?.character, "Zug");
 
     const again = run();
-    assert.deepEqual(again, { imported: [], skipped: [] });
+    assert.deepEqual(again, { imported: [], skipped: [], captures: [] });
     assert.deepEqual(logs, []);
   });
 });
@@ -204,7 +220,7 @@ test("a truncated file is retried later without logging", () => {
   withWow(({ store, logs, write, run }) => {
     const full = savedVariables([scan({ id: "s1" })]);
     const path = write("A", full.slice(0, full.indexOf('["data"]') + 3));
-    assert.deepEqual(run(), { imported: [], skipped: [] });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [] });
     assert.deepEqual(logs, []);
     assert.equal(store.getMeta(`game_file:${path}`), undefined);
 
@@ -217,9 +233,9 @@ test("a truncated file is retried later without logging", () => {
 test("a corrupt file is logged once and not re-read until it changes", () => {
   withWow(({ logs, write, run }) => {
     write("A", "WOWFOREVERMCP_DB = { oops }\n");
-    assert.deepEqual(run(), { imported: [], skipped: [] });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [] });
     assert.equal(logs.length, 1);
-    assert.deepEqual(run(), { imported: [], skipped: [] });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [] });
     assert.equal(logs.length, 1);
 
     write("A", savedVariables([scan({ id: "s1" })]));
@@ -238,7 +254,7 @@ test("an unchanged file is not read again", () => {
     writeFileSync(path, "x".repeat(Buffer.byteLength(text)));
     utimesSync(path, t, t);
     assert.equal(statSync(path).size, Buffer.byteLength(text));
-    assert.deepEqual(run(), { imported: [], skipped: [] });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [] });
     assert.deepEqual(logs, []);
   });
 });
@@ -247,7 +263,7 @@ test("a .bak alone is ignored", () => {
   withWow(({ wowDir, logs, write, run }) => {
     write("A", savedVariables([scan()]), "WoWForeverMCP.lua.bak");
     assert.deepEqual(findSaveFiles(wowDir), []);
-    assert.deepEqual(run(), { imported: [], skipped: [] });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [] });
     assert.deepEqual(logs, []);
   });
 });
@@ -255,7 +271,7 @@ test("a .bak alone is ignored", () => {
 test("missing WoW dir returns nothing quietly", () => {
   withWow(({ wowDir, logs, run }) => {
     assert.deepEqual(findSaveFiles(wowDir), []);
-    assert.deepEqual(run(), { imported: [], skipped: [] });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [] });
     assert.deepEqual(logs, []);
   });
 });
@@ -277,8 +293,8 @@ test("a save file locked for a moment is retried, and logged once per file versi
       const locked = () => {
         throw Object.assign(new Error(`${code}: resource busy or locked, open 'x'`), { code });
       };
-      assert.deepEqual(run({ readFile: locked }), { imported: [], skipped: [] }, code);
-      assert.deepEqual(run({ readFile: locked }), { imported: [], skipped: [] }, code);
+      assert.deepEqual(run({ readFile: locked }), { imported: [], skipped: [], captures: [] }, code);
+      assert.deepEqual(run({ readFile: locked }), { imported: [], skipped: [], captures: [] }, code);
       assert.equal(logs.length, 1, code);
       assert.match(logs[0], new RegExp(`could not read .*${code}`));
       assert.equal(store.getMeta(`game_file:${path}`), undefined, code);
@@ -298,7 +314,7 @@ test("a scan that can't be saved is skipped and the file's later scans still imp
     assert.equal(store.hasGameScan("nan"), false);
     assert.notEqual(store.getMeta(`game_file:${path}`), undefined);
     assert.equal(logs.length, 1);
-    assert.deepEqual(run(), { imported: [], skipped: [] });
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [] });
   });
 });
 
@@ -322,12 +338,121 @@ test("a locked database while saving a scan is thrown, not recorded as a skip", 
 
 test("a save file from a newer addon format is skipped, logged once", () => {
   withWow(({ wowDir, store, logs, write, run }) => {
-    const path = write("A", savedVariables([scan({ id: "s1" })], 2));
-    assert.deepEqual(run(), { imported: [], skipped: [] });
-    assert.deepEqual(logs, [`in-game scans: ${path} was written by a newer addon (format 2); update this server`]);
-    assert.deepEqual(run(), { imported: [], skipped: [] });
+    const path = write("A", savedVariables([scan({ id: "s1" })], 3));
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [] });
+    assert.deepEqual(logs, [`in-game scans: ${path} was written by a newer addon (format 3); update this server`]);
+    assert.deepEqual(run(), { imported: [], skipped: [], captures: [] });
     assert.equal(logs.length, 1);
     assert.equal(store.hasGameScan("s1"), false);
     assert.deepEqual(changedSaveFiles(store, wowDir).changed, []);
+  });
+});
+
+test("imports a capture into the house and lays it over the ladder", () => {
+  withWow(({ store, write, run }) => {
+    seedHorde(store, { "2840": [[50, 3], [55, 10]] });
+    write("A", savedVariables([], 2, [capture()]));
+    const r = run();
+    assert.deepEqual(r.captures.map((c) => ({ id: c.captureId, house: c.house.id, items: c.items, coverage: c.coverage, setAside: c.setAside, character: c.character })), [
+      { id: "c1", house: 114, items: 1, coverage: "partial", setAside: 0, character: "Zug" },
+    ]);
+    assert.equal(r.captures[0].atMs, END_S * 1000);
+    assert.equal(store.hasCheapestCapture("c1"), true);
+    assert.equal(store.ladder(114, "2840")[0].price, 60);
+  });
+});
+
+test("a capture with only suffix gear imports with 0 rows and marks nothing unlisted", () => {
+  withWow(({ store, write, run }) => {
+    seedHorde(store, { "4417:12742": [[9, 1]] });
+    write("A", savedVariables([], 2, [capture({ id: "c2", coverage: "full", fullAt: END_S - 10, fullSource: "self", data: "4417:0:77:0|500|1|10;4417:0:78:0|600|2|20;9999:0:0:12|70|1|5" })]));
+    const r = run();
+    assert.equal(r.captures.length, 1);
+    assert.equal(r.captures[0].items, 0);
+    assert.equal(r.captures[0].setAside, 3);
+    assert.equal(r.captures[0].coverage, "full");
+    assert.deepEqual(r.skipped, []);
+    assert.equal(store.cheapestOverlay(114).unlisted.size, 0);
+    assert.equal(store.ladder(114, "4417:12742")[0].price, 9);
+  });
+});
+
+test("a partial capture with an unseen full query becomes full at 80% coverage, stays partial below", () => {
+  const keys: Record<string, [number, number][]> = { "1": [[10, 1]], "2": [[10, 1]], "3": [[10, 1]], "4": [[10, 1]], "5": [[10, 1]] };
+  const row = (id: number) => `${id}:0:0:0|20|1|10`;
+  const full = { coverage: "partial" as const, fullAt: END_S - 30, fullBlank: false };
+  withWow(({ store, write, run }) => {
+    seedHorde(store, keys);
+    write("A", savedVariables([], 2, [capture({ id: "hi", ...full, data: [1, 2, 3, 4].map(row).join(";") })]));
+    assert.equal(run().captures[0].coverage, "full");
+    assert.equal(store.lastCheapestCapture(114)?.coverage, "full");
+  });
+  withWow(({ store, write, run }) => {
+    seedHorde(store, keys);
+    write("A", savedVariables([], 2, [capture({ id: "lo", ...full, data: [1, 2, 3].map(row).join(";") })]));
+    assert.equal(run().captures[0].coverage, "partial");
+  });
+  withWow(({ store, write, run }) => {
+    seedHorde(store, keys);
+    write("A", savedVariables([], 2, [capture({ id: "blank", coverage: "partial", fullAt: END_S - 30, fullBlank: true, data: [1, 2, 3, 4, 5].map(row).join(";") })]));
+    assert.equal(run().captures[0].coverage, "partial");
+  });
+  withWow(({ write, run }) => {
+    write("A", savedVariables([], 2, [capture({ id: "noladder", ...full, data: [1, 2, 3, 4, 5].map(row).join(";") })]));
+    assert.equal(run().captures[0].coverage, "partial");
+  });
+});
+
+test("a version-1 file still imports its scans", () => {
+  withWow(({ store, write, run }) => {
+    write("A", savedVariables([scan({ id: "s1" })], 1));
+    const r = run();
+    assert.deepEqual(r.imported.map((i) => i.scanId), ["s1"]);
+    assert.deepEqual(r.captures, []);
+    assert.equal(store.hasGameScan("s1"), true);
+  });
+});
+
+test("the same capture in a rewritten file imports once", () => {
+  withWow(({ write, run }) => {
+    write("A", savedVariables([], 2, [capture()]));
+    assert.equal(run().captures.length, 1);
+    write("A", savedVariables([scan({ id: "s9" })], 2, [capture()]));
+    const r = run();
+    assert.deepEqual(r.captures, []);
+    assert.deepEqual(r.skipped, []);
+    assert.deepEqual(r.imported.map((i) => i.scanId), ["s9"]);
+  });
+});
+
+test("bad captures are skipped with a reason, old ones silently, and a busy database is thrown", () => {
+  withWow(({ store, write, run }) => {
+    write("A", savedVariables([], 2, [
+      capture({ id: "nochar", character: "" }),
+      capture({ id: "norows", data: "2840:0:0:0|0|1|5" }),
+      capture({ id: "nan", data: "2840:0:0:0|x|1|5" }),
+      capture({ id: "badfaction", ahFaction: "Pirate" as never }),
+      capture({ id: "old", endedAt: NOW / 1000 - 49 * 3600 }),
+    ]));
+    const r = run();
+    assert.deepEqual(r.captures, []);
+    assert.deepEqual(r.skipped.map((s) => s.scanId).sort(), ["badfaction", "nan", "nochar", "norows"]);
+    assert.equal(store.hasCheapestCapture("old"), false);
+    assert.equal(store.getMeta("game_skip:old"), undefined);
+  });
+  withWow(({ store, write, run }) => {
+    const path = write("A", savedVariables([], 2, [capture()]));
+    const save = store.saveCheapestCapture;
+    store.saveCheapestCapture = () => {
+      throw Object.assign(new Error("database is locked"), { code: "ERR_SQLITE_ERROR", errcode: 5 });
+    };
+    try {
+      assert.throws(() => run(), /database is locked/);
+    } finally {
+      store.saveCheapestCapture = save;
+    }
+    assert.equal(store.getMeta("game_skip:c1"), undefined);
+    assert.equal(store.getMeta(`game_file:${path}`), undefined);
+    assert.equal(run().captures.length, 1);
   });
 });

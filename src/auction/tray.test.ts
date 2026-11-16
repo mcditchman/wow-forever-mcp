@@ -139,6 +139,7 @@ test("gameImportSummary: faction capitalised, age in minutes", () => {
   const r = {
     imported: [{ house: { id: 114, name: "blackwater", faction: "horde" as const, set: 1, ruleset: null }, scanId: "s1", atMs: T0 - 2 * MIN, auctions: 190944, character: "Bob" }],
     skipped: [{ scanId: "s2", reason: "incomplete" }],
+    captures: [],
   };
   const s = gameImportSummary(r, T0);
   assert.deepEqual(s.imported, [{ faction: "Horde", house: 114, auctions: 190944, ageMin: 2 }]);

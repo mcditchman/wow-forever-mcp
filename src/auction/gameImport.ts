@@ -2,19 +2,34 @@
 // start of every auction tool call (and from the tray), so an unchanged file costs one stat.
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { IncompleteFileError, decodeScanData, parseSavedVariables, type GameScanRecord } from "./gameFormat.js";
+import { mapCaptureKeys } from "./cheapest.js";
+import {
+  IncompleteFileError,
+  decodeCaptureData,
+  decodeScanData,
+  parseSavedVariables,
+  type GameCaptureRecord,
+  type GameItem,
+  type GameScanRecord,
+} from "./gameFormat.js";
 import { mapScanToHouse } from "./gameHouse.js";
 import { gameSummary } from "./gameSummary.js";
 import type { HouseInfo } from "./houses.js";
-import type { AuctionStore } from "./store.js";
+import type { AuctionStore, CaptureMeta } from "./store.js";
 
 /** The addon's SavedVariables file name (ADDON_NAME in maintenance.ts, which this module doesn't import). */
 const SAVE_FILE = "WoWForeverMCP.lua";
 /** Meta key: the last few skipped scans, a JSON array of `{scanId, reason, atMs}`. */
 export const LAST_SKIPS = "game_last_skips";
 const KEEP_SKIPS = 5;
-/** The save format this server reads (`WOWFOREVERMCP_DB.version`, DB_VERSION in the addon's Core.lua). */
-const SAVE_FORMAT = 1;
+/** The save formats this server reads (`WOWFOREVERMCP_DB.version`, DB_VERSION in the addon's Core.lua): 2 adds cheapest-price captures. */
+const SAVE_FORMATS = new Set([1, 2]);
+const NEWEST_FORMAT = 2;
+/** The store prunes captures older than this as it saves (CAPTURE_KEEP_MS there), so importing one would be undone at once. */
+const CAPTURE_MAX_AGE_MS = 48 * 3_600_000;
+/** A partial capture whose unseen full query covered this share of the Blizzard keys counts as full. */
+const FULL_COVERAGE = 0.8;
+const AH_FACTIONS = new Set(["Alliance", "Horde", "Neutral"]);
 /** Read errors that pass (antivirus, backup or WoW itself holding the file): retried on the next call. */
 const TRANSIENT_READ_ERRORS = new Set(["EBUSY", "EPERM", "EACCES"]);
 
@@ -22,6 +37,8 @@ export interface GameImportResult {
   imported: { house: HouseInfo; scanId: string; atMs: number; auctions: number; character: string }[];
   /** Skips found for the first time in this call (each is logged once). */
   skipped: { scanId: string; reason: string }[];
+  /** Cheapest-price captures stored in this call. */
+  captures: { house: HouseInfo; captureId: string; atMs: number; items: number; coverage: "full" | "partial"; setAside: number; character: string }[];
 }
 
 export interface GameImportOptions {
@@ -97,7 +114,7 @@ function isDbBusy(e: unknown): boolean {
 export function importGameScans(o: GameImportOptions): GameImportResult {
   const { store } = o;
   const nowMs = o.nowMs ?? Date.now();
-  const result: GameImportResult = { imported: [], skipped: [] };
+  const result: GameImportResult = { imported: [], skipped: [], captures: [] };
 
   const skip = (scanId: string, reason: string) => {
     const key = `game_skip:${scanId}`;
@@ -137,6 +154,71 @@ export function importGameScans(o: GameImportOptions): GameImportResult {
     result.imported.push({ house: mapped.house, scanId, atMs: meta.atMs, auctions: meta.auctions, character: meta.character });
   };
 
+  const importCapture = (cap: GameCaptureRecord) => {
+    const id = cap.id;
+    if (store.hasCheapestCapture(id)) return;
+    // The store would save it and prune it at once, and save it again on the next call.
+    if (Number.isFinite(cap.endedAt) && cap.endedAt * 1000 < nowMs - CAPTURE_MAX_AGE_MS) return;
+    let mapped, house: HouseInfo;
+    let setAside = 0;
+    try {
+      if (!Number.isFinite(cap.endedAt)) throw new TypeError("endedAt is not a number");
+      if (!Number.isFinite(cap.startedAt)) throw new TypeError("startedAt is not a number");
+      if (typeof cap.character !== "string" || !cap.character) throw new TypeError("character is missing");
+      if (!AH_FACTIONS.has(cap.ahFaction)) throw new TypeError("ahFaction is not Alliance, Horde or Neutral");
+      const rows = decodeCaptureData(cap.data, cap.startedAt).filter(
+        (r) => Number.isFinite(r.itemId) && Number.isFinite(r.minPrice) && Number.isFinite(r.totalQty) && Number.isFinite(r.seenAt) && r.minPrice > 0,
+      );
+      if (rows.length === 0) return skip(id, "capture has no readable rows; not imported");
+      const overlap: GameItem[] = rows
+        .filter((r) => r.suffix === 0 && r.petSpecies === 0)
+        .map((r) => ({ itemKey: String(r.itemId), itemId: r.itemId, kind: "?", steps: [{ price: r.minPrice, quantity: r.totalQty, listings: 1 }] }));
+      const h = mapScanToHouse(cap, overlap, o.houses, o.region, (hid) => store.blizzardLadders(hid));
+      if ("skip" in h) return skip(id, h.skip);
+      house = h.house;
+      const memo = new Map<number, string[]>();
+      const keysForItem = (itemId: number) => {
+        let k = memo.get(itemId);
+        if (k === undefined) memo.set(itemId, (k = store.itemKeysForItem(house.id, itemId)));
+        return k;
+      };
+      const m = mapCaptureKeys(rows, keysForItem);
+      mapped = m.mapped;
+      setAside = m.setAside.suffix + m.setAside.bonus + m.setAside.pets;
+    } catch (e) {
+      return skip(id, `capture data unreadable (${errorText(e)}); not imported`);
+    }
+    try {
+      const meta: CaptureMeta = {
+        captureId: id,
+        house: house.id,
+        startedMs: cap.startedAt * 1000,
+        endedMs: cap.endedAt * 1000,
+        coverage: cap.coverage === "full" ? "full" : "partial",
+        character: cap.character,
+        items: mapped.length,
+        setAside,
+      };
+      if (Number.isFinite(cap.fullAt)) {
+        meta.fullAtMs = Number(cap.fullAt) * 1000;
+        if (cap.fullSource === "self" || cap.fullSource === "other") meta.fullSource = cap.fullSource;
+      }
+      // A blind hook can't tell whether the newest query was blank: trust a full list when it matches Blizzard's keys.
+      if (meta.coverage === "partial" && meta.fullAtMs !== undefined && cap.fullBlank === false) {
+        const blizzard = [...store.blizzardLadders(house.id).keys()].filter((k) => !k.includes(":"));
+        if (blizzard.length > 0) {
+          const seen = new Set(mapped.map((r) => r.itemKey));
+          if (blizzard.filter((k) => seen.has(k)).length / blizzard.length >= FULL_COVERAGE) meta.coverage = "full";
+        }
+      }
+      if (!store.saveCheapestCapture(meta, mapped, nowMs)) return; // imported meanwhile by another process
+      result.captures.push({ house, captureId: id, atMs: meta.endedMs, items: meta.items, coverage: meta.coverage, setAside, character: cap.character });
+    } catch (e) {
+      if (isDbBusy(e)) throw e; // retried on the next call; the file's signature isn't recorded
+      return skip(id, `capture could not be saved (${errorText(e)}); not imported`);
+    }
+  };
+
   for (const f of o.files ?? saveFileStats(o.wowDir)) {
     const key = fileKey(f);
     const sig = fileSig(f);
@@ -159,9 +241,9 @@ export function importGameScans(o: GameImportOptions): GameImportResult {
       store.setMeta(key, sig);
       continue;
     }
-    if (parsed.version !== SAVE_FORMAT) {
+    if (!SAVE_FORMATS.has(parsed.version)) {
       o.log(
-        parsed.version > SAVE_FORMAT
+        parsed.version > NEWEST_FORMAT
           ? `in-game scans: ${f.path} was written by a newer addon (format ${parsed.version}); update this server`
           : `in-game scans: ${f.path} has an unknown save format (${parsed.version}); not imported`,
       );
@@ -172,6 +254,10 @@ export function importGameScans(o: GameImportOptions): GameImportResult {
     for (const scan of scans) {
       if (typeof scan.id !== "string" || !scan.id) continue;
       importScan(scan);
+    }
+    for (const cap of parsed.cheapest) {
+      if (typeof cap.id !== "string" || !cap.id) continue;
+      importCapture(cap);
     }
     store.setMeta(key, sig);
   }
