@@ -11,6 +11,7 @@ export interface RawListing {
   bid?: number;
   unit_price?: number;
   quantity: number;
+  time_left?: string;
 }
 
 export interface ItemSummary {
