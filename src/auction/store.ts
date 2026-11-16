@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import type { ItemSummary, LadderStep, SnapshotSummary } from "./summarize.js";
 import type { CommodityFlag } from "./gameFormat.js";
 import { overlayLadder, type CheapestRow, type MappedRow } from "./cheapest.js";
+import { decodePrev, encodePrev, type Comparison, type LeftCounts, type PrevAuction, type PrevSnapshot } from "./leftAh.js";
 
 export type Endpoint = "main" | "commodities";
 
@@ -42,7 +43,7 @@ const EP_NAME: Endpoint[] = ["main", "commodities"]; // indexed by EP_CODE
  * created in place instead (GAME_DDL), so existing history survives without a bump.
  */
 export const SCHEMA_VERSION = "2";
-const OUR_TABLES = ["meta", "snapshots", "keys", "hourly", "daily", "ladder", "game_scans", "game_hourly", "game_ladder", "game_captures", "game_cheapest"];
+const OUR_TABLES = ["meta", "snapshots", "keys", "hourly", "daily", "ladder", "game_scans", "game_hourly", "game_ladder", "game_captures", "game_cheapest", "left_prev", "left_intervals", "left_hourly", "left_daily", "left_days"];
 /**
  * In-game AH scans, beside the Blizzard tables; run on every open so a v2 DB gains them in place.
  * `main_keys`/`commodity_keys` count the scan's keys per endpoint: a scan observed only the endpoints it
@@ -92,6 +93,41 @@ const GAME_SCAN_KEY_COLUMNS = ENDPOINTS.map((ep) => ({
   backfill: `UPDATE game_scans SET ${KEYS_COLUMN[ep]} = (SELECT COUNT(*) FROM keys k JOIN game_hourly gh ON gh.key_id=k.id AND gh.at_s=game_scans.at_s
     WHERE k.house=game_scans.house AND k.ep=${EP_CODE[ep]})`,
 }));
+
+/**
+ * Market-wide "left the AH" estimate, beside the Blizzard tables; run on every open like GAME_DDL, and dropped with
+ * the rest on a schema bump (they are in OUR_TABLES). `left_prev` is the last snapshot's auctions per endpoint (see
+ * encodePrev); `left_intervals` one row per compared interval; `left_hourly` its per-key counts; `left_daily` and
+ * `left_days` the same summed per UTC day (a day with a `left_days` row reads from them, not from the hourly rows).
+ */
+const LEFT_DDL = `
+  CREATE TABLE IF NOT EXISTS left_prev (
+    house INTEGER NOT NULL, endpoint TEXT NOT NULL, at_s INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (house, endpoint)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS left_intervals (
+    house INTEGER NOT NULL, ep INTEGER NOT NULL, at_s INTEGER NOT NULL, gap_s INTEGER NOT NULL, PRIMARY KEY (house, ep, at_s)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS left_hourly (
+    key_id INTEGER NOT NULL, at_s INTEGER NOT NULL, early_qty INTEGER NOT NULL, early_listings INTEGER NOT NULL,
+    early_cheap_qty INTEGER NOT NULL, late_qty INTEGER NOT NULL, late_listings INTEGER NOT NULL, partial_qty INTEGER NOT NULL,
+    prev_qty INTEGER NOT NULL, PRIMARY KEY (key_id, at_s)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS left_daily (
+    key_id INTEGER NOT NULL, day INTEGER NOT NULL, early_qty INTEGER NOT NULL, early_listings INTEGER NOT NULL,
+    early_cheap_qty INTEGER NOT NULL, late_qty INTEGER NOT NULL, late_listings INTEGER NOT NULL, partial_qty INTEGER NOT NULL,
+    PRIMARY KEY (key_id, day)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS left_days (
+    house INTEGER NOT NULL, ep INTEGER NOT NULL, day INTEGER NOT NULL, covered_s INTEGER NOT NULL, intervals INTEGER NOT NULL,
+    PRIMARY KEY (house, ep, day)
+  ) WITHOUT ROWID;
+`;
+
+/** The estimate of a window: covered time per endpoint, and the counts per item key (prevQty is not kept in the daily rollup, so it is 0 here). */
+export interface LeftEstimate {
+  covered: Record<Endpoint, { seconds: number; days: number }>;
+  keys: Map<string, LeftCounts & { endpoint: Endpoint }>;
+}
 
 /** One imported in-game scan; `atMs` is when it ended (stored as whole seconds). */
 export interface GameScanMeta {
@@ -272,6 +308,36 @@ export const STORE_SQL = {
       COALESCE((SELECT MIN(hourly.at_s) FROM hourly WHERE hourly.key_id=k.id), ${MAX_SAFE}),
       COALESCE((SELECT MIN(game_hourly.at_s) FROM game_hourly WHERE game_hourly.key_id=k.id), ${MAX_SAFE}))/${DAY_S}
     GROUP BY k.item_key`,
+  pruneLeftHourly: "DELETE FROM left_hourly WHERE key_id IN (SELECT id FROM keys WHERE house=?1) AND at_s<?2",
+  pruneLeftIntervals: "DELETE FROM left_intervals WHERE house=?1 AND at_s<?2",
+  pruneLeftDaily: "DELETE FROM left_daily WHERE key_id IN (SELECT id FROM keys WHERE house=?1) AND day<?2",
+  pruneLeftDays: "DELETE FROM left_days WHERE house=?1 AND day<?2",
+  /** Rolls closed day ?2 (rows in [?3, ?4)) of house ?1 into left_daily / left_days; replaces what is there. */
+  leftRollDaily: `INSERT OR REPLACE INTO left_daily (key_id, day, early_qty, early_listings, early_cheap_qty, late_qty, late_listings, partial_qty)
+    SELECT h.key_id, ?2, ${"SUM(h.early_qty), SUM(h.early_listings), SUM(h.early_cheap_qty), SUM(h.late_qty), SUM(h.late_listings), SUM(h.partial_qty)"}
+    FROM keys k JOIN left_hourly h ON h.key_id=k.id AND h.at_s>=?3 AND h.at_s<?4 WHERE k.house=?1 GROUP BY h.key_id`,
+  leftRollDays: `INSERT OR REPLACE INTO left_days (house, ep, day, covered_s, intervals)
+    SELECT house, ep, ?2, SUM(gap_s), COUNT(*) FROM left_intervals WHERE house=?1 AND at_s>=?3 AND at_s<?4 GROUP BY ep`,
+  /** Per key (restricted to JSON array ?3 for leftKeysRows): the window's counts since day ?2: rolled days from left_daily, then hourly rows of days with no left_days row (of any endpoint). */
+  leftKeysRolled: `SELECT k.item_key AS item_key, k.ep AS ep, SUM(d.early_qty) AS early_qty, SUM(d.early_listings) AS early_listings, SUM(d.early_cheap_qty) AS early_cheap_qty,
+      SUM(d.late_qty) AS late_qty, SUM(d.late_listings) AS late_listings, SUM(d.partial_qty) AS partial_qty
+    FROM keys k JOIN left_daily d ON d.key_id=k.id AND d.day>=?2 WHERE k.house=?1 GROUP BY k.id`,
+  leftKeysHourly: `SELECT k.item_key AS item_key, k.ep AS ep, SUM(h.early_qty) AS early_qty, SUM(h.early_listings) AS early_listings, SUM(h.early_cheap_qty) AS early_cheap_qty,
+      SUM(h.late_qty) AS late_qty, SUM(h.late_listings) AS late_listings, SUM(h.partial_qty) AS partial_qty
+    FROM keys k JOIN left_hourly h ON h.key_id=k.id AND h.at_s>=?2*${DAY_S}
+    WHERE k.house=?1 AND NOT EXISTS (SELECT 1 FROM left_days x WHERE x.house=k.house AND x.day=h.at_s/${DAY_S}) GROUP BY k.id`,
+  leftKeysRolledOnly: `SELECT k.item_key AS item_key, k.ep AS ep, SUM(d.early_qty) AS early_qty, SUM(d.early_listings) AS early_listings, SUM(d.early_cheap_qty) AS early_cheap_qty,
+      SUM(d.late_qty) AS late_qty, SUM(d.late_listings) AS late_listings, SUM(d.partial_qty) AS partial_qty
+    FROM keys k JOIN left_daily d ON d.key_id=k.id AND d.day>=?2 WHERE k.house=?1 AND k.item_key IN (SELECT value FROM json_each(?3)) GROUP BY k.id`,
+  leftKeysHourlyOnly: `SELECT k.item_key AS item_key, k.ep AS ep, SUM(h.early_qty) AS early_qty, SUM(h.early_listings) AS early_listings, SUM(h.early_cheap_qty) AS early_cheap_qty,
+      SUM(h.late_qty) AS late_qty, SUM(h.late_listings) AS late_listings, SUM(h.partial_qty) AS partial_qty
+    FROM keys k JOIN left_hourly h ON h.key_id=k.id AND h.at_s>=?2*${DAY_S}
+    WHERE k.house=?1 AND k.item_key IN (SELECT value FROM json_each(?3))
+      AND NOT EXISTS (SELECT 1 FROM left_days x WHERE x.house=k.house AND x.day=h.at_s/${DAY_S}) GROUP BY k.id`,
+  /** Covered time per endpoint since day ?2: rolled days, then the intervals of days with no left_days row (of any endpoint). */
+  leftCoveredRolled: "SELECT ep, SUM(covered_s) AS s, COUNT(*) AS days FROM left_days WHERE house=?1 AND day>=?2 GROUP BY ep",
+  leftCoveredHourly: `SELECT i.ep AS ep, SUM(i.gap_s) AS s, COUNT(DISTINCT i.at_s/${DAY_S}) AS days FROM left_intervals i
+    WHERE i.house=?1 AND i.at_s>=?2*${DAY_S} AND NOT EXISTS (SELECT 1 FROM left_days x WHERE x.house=i.house AND x.day=i.at_s/${DAY_S}) GROUP BY i.ep`,
 } as const;
 
 /**
@@ -311,6 +377,7 @@ export class AuctionStore {
         : undefined;
       if (version === SCHEMA_VERSION) {
         this.db.exec(GAME_DDL);
+        this.db.exec(LEFT_DDL);
         this.addGameScanColumns();
         this.db.exec("COMMIT");
         return;
@@ -350,6 +417,7 @@ export class AuctionStore {
         ) WITHOUT ROWID;
       `);
       this.db.exec(GAME_DDL);
+      this.db.exec(LEFT_DDL);
       this.db.prepare("INSERT INTO meta (k, v) VALUES ('schema_version', ?)").run(SCHEMA_VERSION);
       this.db.exec("COMMIT");
     } catch (e) {
@@ -1062,7 +1130,10 @@ export class AuctionStore {
       for (const house of houses) {
         this.db.exec("BEGIN IMMEDIATE");
         try {
-          for (let d = start; d < today; d++) this.rollDay(house, d, false);
+          for (let d = start; d < today; d++) {
+            this.rollDay(house, d, false);
+            this.rollLeftDay(house, d);
+          }
           this.db.exec("COMMIT");
         } catch (e) {
           this.rollback();
@@ -1079,14 +1150,24 @@ export class AuctionStore {
       const pruneH = this.st(STORE_SQL.pruneHourly);
       const pruneD = this.st(STORE_SQL.pruneDaily);
       const pruneG = this.st(STORE_SQL.pruneGameHourly);
+      const pruneLH = this.st(STORE_SQL.pruneLeftHourly);
+      const pruneLI = this.st(STORE_SQL.pruneLeftIntervals);
+      const pruneLD = this.st(STORE_SQL.pruneLeftDaily);
+      const pruneLDays = this.st(STORE_SQL.pruneLeftDays);
       for (const house of houses) {
         this.db.exec("BEGIN IMMEDIATE");
         try {
           if (hourlyDays > 0) {
             deleted += Number(pruneH.run(house, (today - hourlyDays) * DAY_S).changes);
             deleted += Number(pruneG.run(house, (today - hourlyDays) * DAY_S).changes);
+            deleted += Number(pruneLH.run(house, (today - hourlyDays) * DAY_S).changes);
+            deleted += Number(pruneLI.run(house, (today - hourlyDays) * DAY_S).changes);
           }
-          if (dailyDays > 0) deleted += Number(pruneD.run(house, today - dailyDays).changes);
+          if (dailyDays > 0) {
+            deleted += Number(pruneD.run(house, today - dailyDays).changes);
+            deleted += Number(pruneLD.run(house, today - dailyDays).changes);
+            deleted += Number(pruneLDays.run(house, today - dailyDays).changes);
+          }
           this.db.exec("COMMIT");
         } catch (e) {
           this.rollback();
@@ -1107,6 +1188,153 @@ export class AuctionStore {
       const avg = Math.round(meds.reduce((a, b) => a + b, 0) / meds.length);
       ins.run(Number(r.key_id), d, Number(r.low), median(meds), avg, Number(r.max_quantity));
     }
+  }
+
+  /** Rolls day `d` of `house`'s left-the-AH rows into left_daily / left_days (replacing that day's). Call inside a transaction. */
+  private rollLeftDay(house: number, d: number): void {
+    this.st(STORE_SQL.leftRollDaily).run(house, d, d * DAY_S, (d + 1) * DAY_S);
+    this.st(STORE_SQL.leftRollDays).run(house, d, d * DAY_S, (d + 1) * DAY_S);
+  }
+
+  /** The house's last stored snapshot of one endpoint for the left-the-AH comparison, if any. */
+  leftPrev(house: number, endpoint: Endpoint): PrevSnapshot | undefined {
+    const r = this.st("SELECT at_s, data FROM left_prev WHERE house=? AND endpoint=?").get(house, endpoint) as
+      | { at_s: number; data: Uint8Array }
+      | undefined;
+    return r === undefined ? undefined : { atS: Number(r.at_s), auctions: decodePrev(r.data) };
+  }
+
+  /**
+   * Stores one left-the-AH step in one IMMEDIATE transaction: the compared interval (a Comparison) with its per-key
+   * counts and bucket check, or a count of a long gap; "first" and "long gap" store no interval. Always replaces
+   * left_prev with `current`. Returns false, changing nothing, when the stored snapshot is not older than `atMs`.
+   * An interval in a day already rolled (and whose hourly rows are kept) re-rolls that day.
+   */
+  saveLeftInterval(house: number, endpoint: Endpoint, atMs: number, current: PrevAuction[], outcome: Comparison | "first" | "long gap"): boolean {
+    const atS = Math.floor(atMs / 1000);
+    const ep = EP_CODE[endpoint];
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const prev = this.st("SELECT at_s FROM left_prev WHERE house=? AND endpoint=?").get(house, endpoint) as Row | undefined;
+      if (prev !== undefined && Number(prev.at_s) >= atS) {
+        this.db.exec("ROLLBACK");
+        return false;
+      }
+      if (outcome === "long gap") {
+        this.setMeta("left_long_gaps", String(Number(this.getMeta("left_long_gaps") ?? 0) + 1));
+      } else if (outcome !== "first") {
+        this.st("INSERT OR REPLACE INTO left_intervals (house, ep, at_s, gap_s) VALUES (?,?,?,?)").run(house, ep, atS, outcome.gapS);
+        const keys = this.houseKeys(house);
+        const newKey = this.st(
+          "INSERT INTO keys (house, item_key, item_id, ep) VALUES (?,?,?,?) ON CONFLICT(house, item_key) DO UPDATE SET ep=ep RETURNING id",
+        );
+        const ins = this.st(
+          `INSERT OR REPLACE INTO left_hourly (key_id, at_s, early_qty, early_listings, early_cheap_qty, late_qty, late_listings, partial_qty, prev_qty)
+           VALUES (?,?,?,?,?,?,?,?,?)`,
+        );
+        for (const [key, c] of outcome.perKey) {
+          let k = keys.get(key);
+          if (!k) {
+            const r = newKey.get(house, key, parseInt(key, 10), ep) as Row;
+            k = { id: Number(r.id), ep };
+            keys.set(key, k);
+          }
+          ins.run(k.id, atS, c.earlyQty, c.earlyListings, c.earlyCheapQty, c.lateQty, c.lateListings, c.partialQty, c.prevQty);
+        }
+        const check = JSON.parse(this.getMeta("left_bucket_check") ?? "{}") as Record<string, [number, number]>;
+        for (const [name, [ok, bad]] of outcome.check) {
+          const t = (check[name] ??= [0, 0]);
+          t[0] += ok;
+          t[1] += bad;
+        }
+        this.setMeta("left_bucket_check", JSON.stringify(check));
+        const d = Math.floor(atS / DAY_S);
+        const rolledEnd = this.getMeta("rolled_end_day");
+        if (rolledEnd !== undefined && d < Number(rolledEnd) && d >= this.hourlyKeptFrom()) this.rollLeftDay(house, d);
+      }
+      this.st("INSERT OR REPLACE INTO left_prev (house, endpoint, at_s, data) VALUES (?,?,?,?)").run(house, endpoint, atS, encodePrev(current));
+      this.db.exec("COMMIT");
+      this.localWrites++;
+      return true;
+    } catch (e) {
+      this.rollback();
+      this.keyCache.delete(house);
+      throw e;
+    }
+  }
+
+  /**
+   * Left-the-AH counts of a house since the UTC day of `fromMs`, and the time they cover per endpoint. A day with a
+   * left_days row reads from the rollup (counts and covered time both), any other day from the hourly rows
+   * and intervals, so no day counts twice and a key's rate has its numerator and denominator from the same days.
+   * With `keys`, each given key that has a keys row is present (zeros when idle); otherwise only keys with rows.
+   */
+  leftEstimate(house: number, fromMs: number, keys?: string[]): LeftEstimate {
+    const day = dayNum(fromMs);
+    const covered: LeftEstimate["covered"] = { main: { seconds: 0, days: 0 }, commodities: { seconds: 0, days: 0 } };
+    for (const sql of [STORE_SQL.leftCoveredRolled, STORE_SQL.leftCoveredHourly]) {
+      for (const r of this.st(sql).iterate(house, day) as Iterable<Row>) {
+        const c = covered[EP_NAME[Number(r.ep)]];
+        c.seconds += Number(r.s);
+        c.days += Number(r.days);
+      }
+    }
+    const out = new Map<string, LeftCounts & { endpoint: Endpoint }>();
+    const slot = (key: string, ep: number) => {
+      let c = out.get(key);
+      if (!c) {
+        c = { endpoint: EP_NAME[ep], earlyQty: 0, earlyListings: 0, earlyCheapQty: 0, lateQty: 0, lateListings: 0, partialQty: 0, prevQty: 0 };
+        out.set(key, c);
+      }
+      return c;
+    };
+    const json = keys === undefined ? undefined : JSON.stringify(keys);
+    if (json !== undefined) {
+      for (const r of this.st("SELECT item_key, ep FROM keys WHERE house=?1 AND item_key IN (SELECT value FROM json_each(?2))").iterate(house, json) as Iterable<Row>) {
+        slot(String(r.item_key), Number(r.ep));
+      }
+    }
+    const sqls = json === undefined ? [STORE_SQL.leftKeysRolled, STORE_SQL.leftKeysHourly] : [STORE_SQL.leftKeysRolledOnly, STORE_SQL.leftKeysHourlyOnly];
+    for (const sql of sqls) {
+      const it = (json === undefined ? this.st(sql).iterate(house, day) : this.st(sql).iterate(house, day, json)) as Iterable<Row>;
+      for (const r of it) {
+        const c = slot(String(r.item_key), Number(r.ep));
+        c.earlyQty += Number(r.early_qty);
+        c.earlyListings += Number(r.early_listings);
+        c.earlyCheapQty += Number(r.early_cheap_qty);
+        c.lateQty += Number(r.late_qty);
+        c.lateListings += Number(r.late_listings);
+        c.partialQty += Number(r.partial_qty);
+      }
+    }
+    return { covered, keys: out };
+  }
+
+  /** What the comparison has seen so far: oldest interval (ms), interval and long-gap counts, and the bucket-rule check. */
+  leftCheck(): {
+    since: number | null;
+    intervals: number;
+    longGaps: number;
+    checked: number;
+    inconsistent: number;
+    byTransition: Record<string, [number, number]>;
+  } {
+    const r = this.st("SELECT MIN(at_s) AS m, COUNT(*) AS n FROM left_intervals").get() as Row;
+    const byTransition = JSON.parse(this.getMeta("left_bucket_check") ?? "{}") as Record<string, [number, number]>;
+    let checked = 0;
+    let inconsistent = 0;
+    for (const [ok, bad] of Object.values(byTransition)) {
+      checked += ok + bad;
+      inconsistent += bad;
+    }
+    return {
+      since: r.m === null || r.m === undefined ? null : Number(r.m) * 1000,
+      intervals: Number(r.n),
+      longGaps: Number(this.getMeta("left_long_gaps") ?? 0),
+      checked,
+      inconsistent,
+      byTransition,
+    };
   }
 
   /**
