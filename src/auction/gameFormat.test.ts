@@ -12,6 +12,7 @@ const { lua, lauxlib, lualib, to_luastring, to_jsstring } = fengari;
 
 const ENCODE_LUA = fileURLToPath(new URL("../../addon/WoWForeverMCP/Encode.lua", import.meta.url));
 const SETTINGS_LUA = fileURLToPath(new URL("../../addon/WoWForeverMCP/Settings.lua", import.meta.url));
+const CHEAPEST_LUA = fileURLToPath(new URL("../../addon/WoWForeverMCP/Cheapest.lua", import.meta.url));
 
 /** Runs a Lua chunk after loading Encode.lua; the chunk's `return` value (a string) comes back. */
 function runLua(chunk: string): string {
@@ -144,38 +145,100 @@ test("encoder prints prices above 2^31 copper as plain integers", () => {
 
 // ---- Settings.lua: pure defaults, retention and chat rules
 
-/** Runs a Lua chunk after loading Encode.lua and Settings.lua; the chunk returns a string. */
+/** Runs a Lua chunk after loading Encode.lua, Settings.lua and Cheapest.lua; the chunk returns a string. */
 function runSettings(chunk: string): string {
   const L = lauxlib.luaL_newstate();
   lualib.luaL_openlibs(L);
-  const source = readFileSync(ENCODE_LUA, "utf8") + "\n" + readFileSync(SETTINGS_LUA, "utf8") + "\n" + chunk;
+  const source = readFileSync(ENCODE_LUA, "utf8") + "\n" + readFileSync(SETTINGS_LUA, "utf8") + "\n" + readFileSync(CHEAPEST_LUA, "utf8") + "\n" + chunk;
   const status = lauxlib.luaL_dostring(L, to_luastring(source));
   if (status !== lua.LUA_OK) throw new Error(to_jsstring(lua.lua_tostring(L, -1)));
   return to_jsstring(lua.lua_tostring(L, -1));
 }
 
-const SHOW = `local function show(s) return string.format("%s|%s|%s|%.0f", tostring(s.autoScan), tostring(s.passive), s.chat, s.keep) end `;
+const SHOW = `local function show(s) return string.format("%s|%s|%s|%.0f|%s|%s|%s|%.0f|%s|%s", tostring(s.autoScan), tostring(s.passive), s.chat, s.keep, tostring(s.recordSearches), tostring(s.cheapOnOpen), tostring(s.showMinimap), s.minimapAngle, tostring(s.windowPos), tostring(s.windowOpen)) end `;
 
 test("NormalizeSettings fills in the defaults", () => {
-  const defaults = "true|true|results|3";
+  const defaults = "nil|true|results|3|true|false|true|200|nil|false";
   assert.equal(runSettings(SHOW + `return show(WFM.DefaultSettings())`), defaults);
   assert.equal(runSettings(SHOW + `return show(WFM.NormalizeSettings({}))`), defaults);
   assert.equal(runSettings(SHOW + `return show(WFM.NormalizeSettings(nil))`), defaults);
 });
 
 test("NormalizeSettings clamps keep to 1-5 and rejects an unknown chat value", () => {
-  assert.equal(runSettings(SHOW + `return show(WFM.NormalizeSettings({ keep = 9, chat = "loud" }))`), "true|true|results|5");
-  assert.equal(runSettings(SHOW + `return show(WFM.NormalizeSettings({ keep = 0 }))`), "true|true|results|1");
-  assert.equal(runSettings(SHOW + `return show(WFM.NormalizeSettings({ keep = 2.7 }))`), "true|true|results|2");
-  assert.equal(runSettings(SHOW + `return show(WFM.NormalizeSettings({ keep = "x", autoScan = "yes" }))`), "true|true|results|3");
+  assert.equal(runSettings(SHOW + `return show(WFM.NormalizeSettings({ keep = 9, chat = "loud" }))`), "nil|true|results|5|true|false|true|200|nil|false");
+  assert.equal(runSettings(SHOW + `return show(WFM.NormalizeSettings({ keep = 0 }))`), "nil|true|results|1|true|false|true|200|nil|false");
+  assert.equal(runSettings(SHOW + `return show(WFM.NormalizeSettings({ keep = 2.7 }))`), "nil|true|results|2|true|false|true|200|nil|false");
+  assert.equal(runSettings(SHOW + `return show(WFM.NormalizeSettings({ keep = "x", autoScan = "yes" }))`), "nil|true|results|3|true|false|true|200|nil|false");
 });
 
 test("NormalizeSettings keeps valid values and fixes the table in place", () => {
   assert.equal(
     runSettings(SHOW + `return show(WFM.NormalizeSettings({ autoScan = false, passive = false, chat = "none", keep = 4 }))`),
-    "false|false|none|4",
+    "nil|false|none|4|true|false|true|200|nil|false",
   );
   assert.equal(runSettings(`local t = {} local r = WFM.NormalizeSettings(t) return tostring(r == t) .. t.chat`), "trueresults");
+});
+
+test("NormalizeSettings clamps the minimap angle and drops a broken window position", () => {
+  assert.equal(runSettings(SHOW + `return show(WFM.NormalizeSettings({ minimapAngle = 900, windowPos = { point = "x" } }))`), "nil|true|results|3|true|false|true|360|nil|false");
+  assert.equal(runSettings(SHOW + `return show(WFM.NormalizeSettings({ minimapAngle = -5 }))`), "nil|true|results|3|true|false|true|0|nil|false");
+  assert.equal(runSettings(`return WFM.NormalizeSettings({ windowPos = { point = "TOPLEFT", x = 3, y = -4 } }).windowPos.point`), "TOPLEFT");
+});
+
+test("RawKey and IsBlankQuery", () => {
+  assert.equal(runSettings(`return WFM.RawKey({ itemID = 2772, itemLevel = 15, itemSuffix = 0 })`), "2772:15:0:0");
+  assert.equal(runSettings(`return tostring(WFM.RawKey({}))`), "nil");
+  assert.equal(runSettings(`return tostring(WFM.IsBlankQuery({ searchString = "", sorts = { {} }, filters = {}, itemClassFilters = {} }))`), "true");
+  assert.equal(runSettings(`return tostring(WFM.IsBlankQuery({ searchString = "ore" }))`), "false");
+  assert.equal(runSettings(`return tostring(WFM.IsBlankQuery({ searchString = "", filters = { 1 } }))`), "false");
+});
+
+test("a capture keeps the newest row per key and encodes offsets from startedAt", () => {
+  const out = runSettings(`
+    local c = WFM.NewCapture(1000)
+    c:Add("2772:15:0:0", 500, 40, 1010)
+    c:Add("2772:15:0:0", 450, 38, 1030)
+    c:Add("2589:5:0:0", 0, 9, 1031) -- ignored: no price
+    c:MarkFull(1020, "other", true)
+    local r = c:Record({ region = "us", character = "Not", ahFaction = "Horde" })
+    return r.coverage .. "|" .. r.items .. "|" .. r.fullSource .. "|" .. r.data`);
+  assert.equal(out, "full|1|other|2772:15:0:0|450|38|30");
+});
+
+test("a capture marked full by an unseen query stays partial but keeps fullAt", () => {
+  const out = runSettings(`
+    local c = WFM.NewCapture(1000) c:Add("2772:15:0:0", 500, 40, 1001) c:MarkFull(1002, "other", false)
+    local r = c:Record({}) return r.coverage .. "|" .. string.format("%.0f", r.fullAt) .. "|" .. tostring(r.fullBlank)`);
+  assert.equal(out, "partial|1002|false");
+});
+
+test("an older row never replaces a newer one, and an empty capture has no record", () => {
+  assert.equal(runSettings(`local c = WFM.NewCapture(1000) c:Add("1:0:0:0", 5, 1, 1020) c:Add("1:0:0:0", 9, 2, 1010) return c:Record({}).data`), "1:0:0:0|5|1|20");
+  assert.equal(runSettings(`return tostring(WFM.NewCapture(1):Record({}))`), "nil");
+});
+
+test("a later search does not downgrade a full blank read", () => {
+  const out = runSettings(`
+    local c = WFM.NewCapture(1000) c:Add("1:0:0:0", 5, 1, 1001) c:MarkFull(1002, "self", true) c:MarkFull(1003, "other", false)
+    local r = c:Record({}) return r.coverage .. "|" .. r.fullSource`);
+  assert.equal(out, "full|self");
+});
+
+test("UpgradeDB keeps a version-1 table's unsent scans and settings", () => {
+  const out = runSettings(`
+    local t = WFM.UpgradeDB({ version = 1, scans = { { id = "a" } }, settings = { chat = "all", autoScan = false }, lastCopy = 5 })
+    return string.format("%.0f|%s|%s|%.0f|%s|%s|%.0f", t.version, t.scans[1].id, t.settings.chat, #t.cheapest, tostring(t.settings.autoScan), tostring(t.settings.recordSearches), t.lastCopy)`);
+  assert.equal(out, "2|a|all|0|nil|true|5");
+});
+
+test("UpgradeDB starts empty from nothing or garbage", () => {
+  const f = (arg: string) => runSettings(`local t = WFM.UpgradeDB(${arg}) return string.format("%.0f|%.0f|%.0f|%s", t.version, #t.scans, #t.cheapest, t.settings.chat)`);
+  assert.equal(f("nil"), "2|0|0|results");
+  assert.equal(f(`"junk"`), "2|0|0|results");
+});
+
+test("TrimCaptures keeps the newest captures", () => {
+  assert.equal(runSettings(`local l = { {id="1"}, {id="2"}, {id="3"}, {id="4"} } WFM.TrimCaptures(l, 3) return l[1].id .. l[3].id .. #l`), "243");
 });
 
 test("TrimScans keeps one unfinished scan and counts only finished scans against the limit", () => {
@@ -215,7 +278,7 @@ test("every addon Lua file listed in the .toc compiles", () => {
     .split(/\r?\n/)
     .filter((line) => /\.lua$/.test(line.trim()))
     .map((line) => line.trim());
-  assert.deepEqual(files, ["Encode.lua", "Settings.lua", "Core.lua", "Options.lua"]);
+  assert.deepEqual(files, ["Encode.lua", "Settings.lua", "Cheapest.lua", "Core.lua", "Options.lua"]);
   for (const file of files) {
     const L = lauxlib.luaL_newstate();
     const status = lauxlib.luaL_loadstring(L, to_luastring(readFileSync(dir + file, "utf8")));

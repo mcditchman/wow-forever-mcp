@@ -6,18 +6,28 @@ local CHAT = { all = true, results = true, none = true }
 local KEEP_MIN, KEEP_MAX = 1, 5
 
 function WFM.DefaultSettings()
-  return { autoScan = true, passive = true, chat = "results", keep = 3 }
+  return {
+    passive = true, chat = "results", keep = 3,
+    recordSearches = true, cheapOnOpen = false, showMinimap = true, minimapAngle = 200,
+    windowPos = nil, windowOpen = false,
+  }
 end
 
 -- Fills missing or invalid keys of `t` (a new table when nil) with the defaults and returns it.
 function WFM.NormalizeSettings(t)
   t = type(t) == "table" and t or {}
   local d = WFM.DefaultSettings()
-  if type(t.autoScan) ~= "boolean" then
-    t.autoScan = d.autoScan
+  t.autoScan = nil -- gone: a full scan only runs on request
+  for _, name in ipairs({ "passive", "recordSearches", "cheapOnOpen", "showMinimap", "windowOpen" }) do
+    if type(t[name]) ~= "boolean" then
+      t[name] = d[name]
+    end
   end
-  if type(t.passive) ~= "boolean" then
-    t.passive = d.passive
+  local angle = type(t.minimapAngle) == "number" and t.minimapAngle == t.minimapAngle and t.minimapAngle or d.minimapAngle
+  t.minimapAngle = math.max(0, math.min(360, angle))
+  local pos = t.windowPos
+  if type(pos) ~= "table" or type(pos.point) ~= "string" or type(pos.x) ~= "number" or type(pos.y) ~= "number" then
+    t.windowPos = nil
   end
   if not CHAT[t.chat] then
     t.chat = d.chat
@@ -25,6 +35,36 @@ function WFM.NormalizeSettings(t)
   local keep = type(t.keep) == "number" and t.keep == t.keep and math.floor(t.keep) or d.keep
   t.keep = math.max(KEEP_MIN, math.min(KEEP_MAX, keep))
   return t
+end
+
+-- A SavedVariables table of any version -> a version-2 table. Version 1 keeps its unsent scans,
+-- settings and send times; anything unusable starts empty.
+function WFM.UpgradeDB(t)
+  t = type(t) == "table" and t or {}
+  t.version = 2
+  if type(t.scans) ~= "table" then
+    t.scans = {}
+  end
+  if type(t.cheapest) ~= "table" then
+    t.cheapest = {}
+  end
+  t.settings = WFM.NormalizeSettings(t.settings)
+  return t
+end
+
+-- Drops all but the newest `keep` captures (the list is oldest first), in place.
+function WFM.TrimCaptures(list, keep)
+  local drop = #list - math.max(0, keep)
+  if drop <= 0 then
+    return
+  end
+  local n = #list
+  for i = 1, n - drop do
+    list[i] = list[i + drop]
+  end
+  for i = n - drop + 1, n do
+    list[i] = nil
+  end
 end
 
 -- Drops scan records in place: at most one unfinished record stays (the newest), and only

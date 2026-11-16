@@ -9,5 +9,6 @@
 
 Encode.lua
 Settings.lua
+Cheapest.lua
 Core.lua
 Options.lua
