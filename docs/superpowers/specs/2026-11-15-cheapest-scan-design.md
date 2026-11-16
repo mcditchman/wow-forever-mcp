@@ -274,6 +274,28 @@ For a partial capture it adds `(partial)`. It is ASCII-safe, built in `tray.ps1`
 - **Price unit.** The importer is built assuming `minPrice` is per unit. If the spike shows per-stack prices for stackable non-commodities, adding a stack-size field is a follow-up. Most stackables on the AH are commodities, where the price is per unit.
 - **Deals with unknown quantity.** An overlay step qualifies on price alone, ranked by discount as today. The output has `quantity_at_price: "unknown"` and `listed_in_all: <total_qty>`, and `deeper_steps` counts only known steps.
 
+### Learned gear-version table (added 2026-11-15, after the in-game test; decided by the user)
+
+The in-game test settled the gear question:
+- **What the test showed:** a full AuctionDetonator sniff gave 19,951 browse rows for 6,317 items. 15,086 of those rows (1,452 items) have a non-zero `itemSuffix`, and every one of those items is keyed by bonus id in Blizzard's data.
+- **The ids form a fixed table, not an offset:** comparing price and quantity shows browse suffix 14310 ↔ Blizzard bonus 12730, 14299 ↔ 12720, 14300 ↔ 12718, 14301 ↔ 12719, and so on. Only 48 suffix values were in use.
+
+The importer learns this table and uses it, so random-stat gear also gets cheapest prices.
+
+- **Learning:**
+  - **When it runs:** on each `full` capture whose end is within 60 minutes of the house's newest Blizzard `main` snapshot.
+  - **Votes:** each suffix row (suffix ≠ 0, not a pet) votes `suffix → b` when exactly one of the item's keys has the form `<itemId>:<b>` with a single bonus id, and that key's Blizzard ladder has cheapest price = the row's `minPrice` and total quantity = the row's `totalQty`.
+  - **Acceptance:** a suffix's mapping is accepted with at least 3 votes, where the winning bonus id has at least 90% of that suffix's votes.
+- **Storage:**
+  - The table is one meta entry, `suffix_bonus_map`: JSON `{ "<suffix>": <bonus> }`, global since the ids are game data.
+  - Newly accepted entries are merged in. An existing entry is replaced only by a newly accepted, different mapping.
+- **Use:** applies to every capture, the learning one included, after learning.
+  - A suffix row with a known mapping `b` maps to `<itemId>:<b>`, unless the item has keys and only multi-bonus keys contain `b`. In that case it is set aside as `bonus`.
+  - Suffix rows without a known mapping stay set aside as `suffix`.
+  - Plain rows (suffix 0) for items with bonus-id keys stay set aside as before.
+- **"Not listed now"** still never applies to `<itemId>:<bonus>` keys. That is conservative, because a full capture may lack a version whose suffix has no known mapping.
+- **Import result:** gains `learned: number` (new or changed table entries in this import). It isn't shown in the tray.
+
 ### Spike checks (in game, before the addon's window, button and own scan are built)
 
 1. Browse row fields and types on Forever. Does `itemKey.itemSuffix` exist?

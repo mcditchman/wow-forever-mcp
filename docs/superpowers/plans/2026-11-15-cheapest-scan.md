@@ -351,6 +351,47 @@ Per capture:
 - [ ] **Step 4:** Run `npx tsc && node --disable-warning=ExperimentalWarning --test dist/auction/gameImport.test.js dist/auction/gameHouse.test.js`. Expected: PASS.
 - [ ] **Step 5: Commit:** `git commit -m "Import the addon's cheapest-price captures"`.
 
+### Task 6b: Learn the gear-version table (suffix → bonus id)
+
+Added after the in-game test, by the user's decision. The spec section is "Learned gear-version table".
+
+**Files:**
+- Modify: `src/auction/cheapest.ts`, `src/auction/gameImport.ts`
+- Test: `src/auction/cheapest.test.ts`, `src/auction/gameImport.test.ts`
+
+**Interfaces:**
+- Consumes:
+  - `CheapestRaw` (Task 3) and `mapCaptureKeys` (Task 4).
+  - `store.blizzardLadders`, `store.lastModified(house, "main")`, `store.getMeta`/`setMeta` and `store.itemKeysForItem`.
+- Produces:
+  - `learnSuffixMap(rows: CheapestRaw[], keysForItem: (itemId: number) => string[], ladders: Map<string, LadderStep[]>): Map<number, number>`. It returns the accepted entries only: at least 3 votes, and the winner holds at least 90% of that suffix's votes.
+  - `mapCaptureKeys(rows, keysForItem, suffixMap?: Map<number, number>)`. The third parameter is optional, so existing callers are unchanged.
+  - `GameImportResult.learned: number`.
+  - The meta key `suffix_bonus_map`: JSON object, suffix → bonus.
+
+- [ ] **Step 1: Write failing tests:**
+  - **`learnSuffixMap` with real-shaped data:**
+    - item 10058 with keys `10058:12718 (17600 x1)`, `10058:12719 (17600 x3)`, `10058:12720 (17600 x2)` and rows `50:14299=17600x2`, `50:14300=17600x1`, `50:14301=17600x3`;
+    - item 10060 with `12720 (10000 x1)` and row `14299=10000x1`, plus two more items that agree, so each suffix gets 3 votes;
+    - the result is `{14299→12720, 14300→12718, 14301→12719}`.
+  - **A suffix with 2 votes** is not accepted.
+  - **A suffix whose votes split 80/20** is not accepted.
+  - **A row whose price matches two candidate keys** casts no vote.
+  - **`mapCaptureKeys` with a map:**
+    - suffix 14310 with map `{14310→12730}` and keys `["10104:12730", "10104:12745"]` → `"10104:12730"`;
+    - with keys `["2077:12730.12701"]` only → set aside as `bonus`;
+    - with no keys → `"10104:12730"`;
+    - unmapped suffix → set aside as `suffix`.
+  - **Importer:**
+    - a full capture ending 10 min after a Blizzard `main` snapshot learns the table, saves it in meta, and imports its suffix rows under bonus keys;
+    - a capture 2 h after the snapshot learns nothing but uses the table already in meta;
+    - a partial capture never learns;
+    - `learned` counts the new entries.
+- [ ] **Step 2:** Run the tests and see them fail.
+- [ ] **Step 3:** Implement. Read and write the meta table once per import call. Learning happens per capture, before mapping that capture.
+- [ ] **Step 4:** Run `npx tsc && node --disable-warning=ExperimentalWarning --test dist/auction/cheapest.test.js dist/auction/gameImport.test.js`, then `npm test`. Expected: PASS.
+- [ ] **Step 5: Commit:** `git commit -m "Learn which gear version each search suffix is, and price random-stat gear from captures"`.
+
 ### Task 7: Tool output
 
 **Files:**
