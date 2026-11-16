@@ -11,6 +11,7 @@ Encode.lua
 Settings.lua
 Cheapest.lua
 Core.lua
+Spike.lua
 Window.lua
 Minimap.lua
 Options.lua

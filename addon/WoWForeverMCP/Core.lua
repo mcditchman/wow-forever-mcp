@@ -1221,6 +1221,12 @@ SlashCmdList["WOWFOREVERMCP"] = function(msg)
     Send()
   elseif cmd == "debug" then
     Debug()
+  elseif cmd == "spike" then
+    if WFM.Spike then
+      WFM.Spike(string.match(msg or "", "^%s*%S+%s*(.*)$") or "")
+    else
+      Say("the spike diagnostics aren't available", "reply")
+    end
   elseif cmd == "options" then
     if WFM.OpenOptions then
       WFM.OpenOptions()
@@ -1228,7 +1234,7 @@ SlashCmdList["WOWFOREVERMCP"] = function(msg)
       Say("the options panel isn't available", "reply")
     end
   else
-    Say("/wf (the window), /wf status, /wf cheap (cheapest scan: start or stop), /wf scan (full scan), /wf send (save and reload, so Claude gets it), /wf debug (what the search hook saw), /wf options", "reply")
+    Say("/wf (the window), /wf status, /wf cheap (cheapest scan: start or stop), /wf scan (full scan), /wf send (save and reload, so Claude gets it), /wf debug (what the search hook saw), /wf spike (read-only diagnostics), /wf options", "reply")
   end
 end
 

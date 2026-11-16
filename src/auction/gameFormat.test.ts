@@ -319,7 +319,7 @@ test("every addon Lua file listed in the .toc compiles", () => {
     .split(/\r?\n/)
     .filter((line) => /\.lua$/.test(line.trim()))
     .map((line) => line.trim());
-  assert.deepEqual(files, ["Encode.lua", "Settings.lua", "Cheapest.lua", "Core.lua", "Window.lua", "Minimap.lua", "Options.lua"]);
+  assert.deepEqual(files, ["Encode.lua", "Settings.lua", "Cheapest.lua", "Core.lua", "Spike.lua", "Window.lua", "Minimap.lua", "Options.lua"]);
   for (const file of files) {
     const L = lauxlib.luaL_newstate();
     const status = lauxlib.luaL_loadstring(L, to_luastring(readFileSync(dir + file, "utf8")));
