@@ -104,17 +104,22 @@ The collector uses conditional requests, so checking a house that hasn't changed
 
 ## Live prices from in game
 
-Blizzard publishes auction data about hourly. The `WoWForeverMCP` addon scans the auction house in game, so Claude can use what you see right now.
+Blizzard publishes auction data about hourly. The `WoWForeverMCP` addon records what you see in the auction house right now, so Claude can use it.
 
 1. Run `npm run install-addon`. It copies the addon into `<WOW_DIR>/_forever_/Interface/AddOns/WoWForeverMCP`. `WOW_DIR` is your World of Warcraft folder (the one holding `_forever_`). Set it in `.env` if it isn't `C:\Program Files (x86)\World of Warcraft` (Windows) or `/Applications/World of Warcraft` (macOS). A brand-new addon needs a full game restart to be picked up. Later updates (running `npm run install-addon` again) only need `/reload`.
-2. In game, open the auction house. A full scan starts by itself, at most once every 15 minutes (the game's limit). Or type `/wf scan`.
-3. Type `/wf send` to write the scan to disk. It reloads the UI, which **closes the auction house window**.
+2. In game, open the auction house. The WF window docks beside it. `/wf` shows or hides it, and the minimap button opens it with a left-click.
+3. Cheapest prices are recorded by themselves from auction searches, yours and other addons' (for example AuctionDetonator's sniff). To run one yourself, press **Cheapest scan** (or type `/wf cheap`).
+4. Press **Send to Claude** (or right-click the minimap button, or type `/wf send`). It reloads the UI, which **closes the auction house window**. It does nothing if there is nothing new to send.
 
-Other commands: `/wf` prints status, and `/wf options` opens Options → AddOns → "WoW Forever MCP". There you can turn auto-scan on or off, record other addons' scans, set chat messages (All, Results only, None) and choose how many scans to keep until sent (1 to 5).
+**Cheapest scan and full scan.** A cheapest scan records the lowest price and the total number listed for each item, and it is quick. A full scan reads every listing, so Claude also learns quantities. It runs only when you press **Full scan** (or type `/wf scan`), at most once every 15 minutes (the game's limit), and sometimes the game doesn't answer. Try again later. **Settings...** (or `/wf options`, Options → AddOns → "WoW Forever MCP") lets you turn search recording on or off, run a cheapest scan whenever you open the auction house (off by default), also record full scans other addons start, show the minimap button, set chat messages (All, Results only, None) and choose how many unsent scans and captures to keep (1 to 5).
 
-**How scans reach Claude.** On Windows the tray watches the save file and imports within seconds, logging "Imported in-game scan". Every auction tool also imports new scans when you call it, so this works without the tray, and on macOS and Linux. Scans you haven't sent with `/wf send` are written to disk at the next reload or logout and imported then; the addon keeps up to the "scans to keep" setting (3 by default). Tool output says where prices came from: "in-game scan by <character>, n min ago" or "Blizzard snapshot, n min ago". `get_auction_houses` shows `last_game_scan` for each house, plus a `game_scans` block with `wow_dir`, `save_files` and `recent_skips`.
+Commands: `/wf` (window), `/wf status`, `/wf cheap`, `/wf scan`, `/wf send`, `/wf debug` and `/wf options`.
 
-Only finished scans from rulesets with a confirmed house set are imported. Today that is Normal (see [Which houses get collected](#which-houses-get-collected)). Scans from other rulesets are skipped and listed in `recent_skips`.
+**How scans reach Claude.** On Windows the tray watches the save file and imports within seconds, logging "Imported in-game scan" or "Imported in-game cheapest prices". Every auction tool also imports new data when you call it, so this works without the tray, and on macOS and Linux. Anything you haven't sent is written to disk at the next reload or logout and imported then. Tool output says where prices came from: "in-game scan by <character>, n min ago", "Blizzard snapshot, n min ago", or, for cheapest captures, "cheapest prices from searches by <character>, n min ago; other prices from ..." (it says so when another addon's scan was the source). Prices from cheapest captures show the quantity as unknown, with how many are listed in all. Price history and the usual price still come from Blizzard's hourly data and full scans. `get_auction_houses` shows `last_game_scan` for each house, plus a `game_scans` block with `wow_dir`, `save_files` and `recent_skips`.
+
+Only finished captures from rulesets with a confirmed house set are imported. Today that is Normal (see [Which houses get collected](#which-houses-get-collected)). Others are skipped and listed in `recent_skips`.
+
+**Random-stat gear** ("of the Bear" and similar) is matched automatically. The server learns which in-game version is which Blizzard version from captures taken within an hour of a Blizzard snapshot. Until it has learned a version, that version's in-game price is skipped.
 
 ## Settings
 
