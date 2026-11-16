@@ -108,8 +108,8 @@ Blizzard publishes auction data about hourly. The `WoWForeverMCP` addon records 
 
 1. Run `npm run install-addon`. It copies the addon into `<WOW_DIR>/_forever_/Interface/AddOns/WoWForeverMCP`. `WOW_DIR` is your World of Warcraft folder (the one holding `_forever_`). Set it in `.env` if it isn't `C:\Program Files (x86)\World of Warcraft` (Windows) or `/Applications/World of Warcraft` (macOS). A brand-new addon needs a full game restart to be picked up. Later updates (running `npm run install-addon` again) only need `/reload`.
 2. In game, open the auction house. The WF window docks beside it. `/wf` shows or hides it, and the minimap button opens it with a left-click.
-3. Cheapest prices are recorded by themselves from auction searches, yours and other addons' (for example AuctionDetonator's sniff). To run one yourself, press **Cheapest scan** (or type `/wf cheap`).
-4. Press **Send to Claude** (or right-click the minimap button, or type `/wf send`). It reloads the UI, which **closes the auction house window**. It does nothing if there is nothing new to send.
+3. Cheapest prices are recorded by themselves from auction searches, yours and other addons' (for example AuctionDetonator's sniff). To run one yourself, press **Cheapest scan** (or type `/wf cheap`). Pressing it again stops a running scan.
+4. Press **Send to Claude** (or right-click the minimap button, or type `/wf send`). It reloads the UI, which **closes the auction house window**. Right-clicking the minimap button does nothing if there is nothing new to send; the window's button and `/wf send` always reload.
 
 **Cheapest scan and full scan.** A cheapest scan records the lowest price and the total number listed for each item, and it is quick. A full scan reads every listing, so Claude also learns quantities. It runs only when you press **Full scan** (or type `/wf scan`), at most once every 15 minutes (the game's limit), and sometimes the game doesn't answer. Try again later. **Settings...** (or `/wf options`, Options → AddOns → "WoW Forever MCP") lets you turn search recording on or off, run a cheapest scan whenever you open the auction house (off by default), also record full scans other addons start, show the minimap button, set chat messages (All, Results only, None) and choose how many unsent scans and captures to keep (1 to 5).
 
@@ -119,7 +119,7 @@ Commands: `/wf` (window), `/wf status`, `/wf cheap`, `/wf scan`, `/wf send`, `/w
 
 Only finished captures from rulesets with a confirmed house set are imported. Today that is Normal (see [Which houses get collected](#which-houses-get-collected)). Others are skipped and listed in `recent_skips`.
 
-**Random-stat gear** ("of the Bear" and similar) is matched automatically. The server learns which in-game version is which Blizzard version from captures taken within an hour of a Blizzard snapshot. Until it has learned a version, that version's in-game price is skipped.
+**Random-stat gear** ("of the Bear" and similar) is matched automatically. The server learns which in-game version is which Blizzard version from full captures (a complete read of the auction house: a Cheapest scan, or another addon's whole-auction-house scan such as AuctionDetonator's sniff) taken within an hour of a Blizzard snapshot. A few searches never teach it. Until it has learned a version, that version's in-game price is skipped.
 
 ## Settings
 
