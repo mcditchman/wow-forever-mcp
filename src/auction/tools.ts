@@ -231,7 +231,7 @@ export async function pickHouse(
 type ItemInput = number | string;
 type Resolved = { id: number } | { input: ItemInput };
 
-async function resolveItems(deps: AuctionDeps, inputs: ItemInput[]): Promise<Resolved[]> {
+export async function resolveItems(deps: AuctionDeps, inputs: ItemInput[]): Promise<Resolved[]> {
   const out: Resolved[] = [];
   for (const input of inputs) {
     if (typeof input === "number") out.push({ id: input });
@@ -245,7 +245,7 @@ async function resolveItems(deps: AuctionDeps, inputs: ItemInput[]): Promise<Res
 }
 
 const variantLabel = (key: string) => (key.includes(":") ? `bonus ${key.slice(key.indexOf(":") + 1)}` : "base");
-const pct = (now: number, then: number | undefined) =>
+export const pct = (now: number, then: number | undefined) =>
   then ? `${now >= then ? "+" : ""}${Math.round(((now - then) / then) * 100)}%` : undefined;
 const iso = (ms: number) => new Date(ms).toISOString();
 
@@ -439,6 +439,15 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
   return out;
 }
 
+export const houseShape = {
+  house: z
+    .union([z.string(), z.number()])
+    .optional()
+    .describe('House id, or "alliance"/"horde"/"blackwater" (default: the default character\'s faction)'),
+  name: z.string().optional().describe("Character first name, to use that character's faction house; give it together with surname"),
+  surname: z.string().optional().describe("Character surname; give it together with name"),
+};
+
 export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void {
   const { api, store, cfg, defaultCharacter } = deps;
   /** Errors that escape `importGame` (it shouldn't throw, but the tool must answer anyway), once each. */
@@ -458,14 +467,6 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
       }
       return run(a);
     })) as ToolFn;
-  const houseShape = {
-    house: z
-      .union([z.string(), z.number()])
-      .optional()
-      .describe('House id, or "alliance"/"horde"/"blackwater" (default: the default character\'s faction)'),
-    name: z.string().optional().describe("Character first name, to use that character's faction house; give it together with surname"),
-    surname: z.string().optional().describe("Character surname; give it together with name"),
-  };
   const itemInput = z.union([z.number().int(), z.string()]);
 
   tool(

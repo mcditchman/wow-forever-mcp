@@ -7,7 +7,10 @@ import { AuctionStore } from "./store.js";
 import type { AuctionDeps } from "./tools.js";
 import type { Recipe } from "./recipes.js";
 import type { MailRow, OwnedRow, PostRow } from "./salesStore.js";
-import { getSalesRecord, resetSalesGuard } from "./salesTools.js";
+import { getMarketReport, getSalesRecord, resetSalesGuard } from "./salesTools.js";
+import { LEFT_LABEL } from "./leftAh.js";
+import type { Comparison, LeftCounts } from "./leftAh.js";
+import * as fmt from "../format.js";
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
@@ -302,4 +305,76 @@ test("a flip costs the same whatever the window: the whole record takes part", a
   assert.equal(none.sold, 10);
   assert.equal(month.houses[0].totals.cost_known_sales, 2);
   assert.equal(month.houses[0].totals.estimated_cost, "0g 3s 0c");
+});
+
+/** One hourly snapshot per entry: [at, itemId, median, quantity]. */
+function series(store: AuctionStore, house: number, rows: [number, number, number, number][]) {
+  for (const [at, id, m, q] of rows) {
+    store.saveSnapshot(house, "main", at, {
+      items: [{ itemKey: String(id), itemId: id, low: m - 10, median: m, quantity: q, listings: 1 }],
+      ladders: new Map(),
+    });
+  }
+}
+
+const leftCmp = (gapS: number, perKey: Record<string, Partial<LeftCounts>>): Comparison => ({
+  gapS,
+  perKey: new Map(
+    Object.entries(perKey).map(([k, c]) => [k, { earlyQty: 0, earlyListings: 0, earlyCheapQty: 0, lateQty: 0, lateListings: 0, partialQty: 0, prevQty: 0, ...c }]),
+  ),
+  check: new Map(),
+});
+
+test("a report of two items", async () => {
+  const { store, deps } = setup();
+  const t0 = Math.floor((Date.now() - 3 * HOUR) / 1000) * 1000;
+  const d0 = Math.floor(t0 / DAY) * DAY - 3 * DAY;
+  // 2840: three days at 100, 150, 120 (quantity 10, 30, 20); 3000: one day only.
+  series(store, 110, [
+    [d0 + HOUR, 2840, 100, 10],
+    [d0 + DAY + HOUR, 2840, 150, 30],
+  ]);
+  store.saveSnapshot(110, "main", d0 + 2 * DAY + HOUR, {
+    items: [
+      { itemKey: "2840", itemId: 2840, low: 110, median: 120, quantity: 20, listings: 1 },
+      { itemKey: "3000", itemId: 3000, low: 490, median: 500, quantity: 5, listings: 1 },
+    ],
+    ladders: new Map(),
+  });
+  store.saveLeftInterval(110, "main", d0 + 2 * DAY + HOUR, [], "first");
+  store.saveLeftInterval(110, "main", d0 + 2 * DAY + 2 * HOUR, [], leftCmp(3600, { "2840": { earlyQty: 10, earlyListings: 2, earlyCheapQty: 4, partialQty: 2, lateListings: 2 } }));
+  const r: any = await getMarketReport(deps, { items: [2840, 3000, 777777, "nothing here"], days: 30, house: 110 });
+  assert.equal(r.left_label, LEFT_LABEL);
+  const a = r.items[0];
+  assert.deepEqual(
+    [a.name, a.id, a.low_now, a.median_now, a.median_start, a.change, a.daily_median_min, a.daily_median_max, a.avg_daily_quantity],
+    ["Item 2840", 2840, fmt.money(110), fmt.money(120), fmt.money(100), "+20%", fmt.money(100), fmt.money(150), 20],
+  );
+  assert.equal(a.left_per_day, 288);
+  assert.equal(a.cheap_left_per_day, 96);
+  assert.equal(a.left_share, 0.5);
+  assert.equal(a.left_days, 1);
+  const b = r.items[1];
+  assert.equal(b.change, "+0%");
+  assert.equal(b.left_per_day, 0); // covered, nothing left
+  assert.deepEqual(r.items[2], { name: "Item 777777", id: 777777, status: "no data yet for this item" });
+  assert.deepEqual(r.items[3], { input: "nothing here", status: "not_found" });
+  assert.deepEqual(r.totals, { items: 4, with_data: 2, rising: 1, falling: 0, median_change: "+10%", left_per_day_sum: 288 });
+});
+
+test("26 items is an error", async () => {
+  const { deps } = setup();
+  const r: any = await getMarketReport(deps, { items: Array.from({ length: 26 }, (_, i) => i + 1), house: 110 });
+  assert.deepEqual(r, { error: "Up to 25 items per report; use search_items to pick them." });
+});
+
+test("an item with no left intervals has left_per_day null", async () => {
+  const { store, deps } = setup();
+  series(store, 110, [[Date.now() - 2 * HOUR, 2840, 100, 10]]);
+  const r: any = await getMarketReport(deps, { items: [2840], house: 110 });
+  assert.equal(r.items[0].left_per_day, null);
+  assert.equal(r.items[0].cheap_left_per_day, null);
+  assert.equal(r.items[0].left_share, null);
+  assert.equal(r.items[0].left_days, null);
+  assert.equal(r.totals.left_per_day_sum, 0);
 });

@@ -17,7 +17,8 @@ import {
   type Purchase,
 } from "./sales.js";
 import type { PostRow } from "./salesStore.js";
-import type { AuctionDeps, Who } from "./tools.js";
+import { LEFT_LABEL, leftFigure } from "./leftAh.js";
+import { houseShape, pct, pickHouse, resolveItems, type AuctionDeps, type HouseArgs, type Who } from "./tools.js";
 
 const DAY = 86_400_000;
 const GUARD_MS = 45_000;
@@ -389,6 +390,110 @@ export async function getSalesRecord(deps: AuctionDeps, args: SalesRecordArgs): 
   return { days, characters: [...characters].sort(), houses, open_listings: openListings, notes };
 }
 
+export interface MarketReportArgs extends HouseArgs {
+  items: (number | string)[];
+  days?: number;
+}
+
+export const MAX_REPORT_ITEMS = 25;
+
+const median = (xs: number[]): number => {
+  const s = [...xs].sort((a, b) => a - b);
+  const m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+};
+
+/** Per item (its base key, else its first key): prices now and at the window start, daily min and max, quantity, left figures. */
+export async function getMarketReport(deps: AuctionDeps, args: MarketReportArgs): Promise<unknown> {
+  if (args.items.length > MAX_REPORT_ITEMS) return { error: "Up to 25 items per report; use search_items to pick them." };
+  const house = await pickHouse(deps, args);
+  if ("error" in house) return house;
+  const { store, items } = deps;
+  const days = args.days ?? 30;
+  const from = Date.now() - days * DAY;
+  const resolved = await resolveItems(deps, args.items);
+
+  type Picked = { id: number; name: string; key: string | undefined };
+  const picked: (Picked | { input: number | string })[] = [];
+  for (let i = 0; i < resolved.length; i++) {
+    const r = resolved[i];
+    if (!("id" in r)) {
+      picked.push({ input: r.input });
+      continue;
+    }
+    const keys = store.itemKeysForItem(house.id, r.id);
+    picked.push({ id: r.id, name: await items.name(r.id), key: keys.includes(String(r.id)) ? String(r.id) : keys[0] });
+  }
+  const keys = picked.flatMap((p) => ("key" in p && p.key !== undefined ? [p.key] : []));
+  const est = store.leftEstimate(house.id, from, keys);
+
+  const rows: unknown[] = [];
+  const changes: number[] = [];
+  let withData = 0;
+  let rising = 0;
+  let falling = 0;
+  let leftSum = 0;
+  for (const p of picked) {
+    if (!("id" in p)) {
+      rows.push({ input: p.input, status: "not_found" });
+      continue;
+    }
+    const base = { name: p.name, id: p.id };
+    if (p.key === undefined) {
+      rows.push({ ...base, status: "no data yet for this item" });
+      continue;
+    }
+    const now = store.latest(house.id, [p.key]).get(p.key);
+    const pts = store.history(house.id, p.key, from, "daily");
+    if (!now || pts.length === 0) {
+      rows.push({ ...base, status: now ? "no data in this range" : "no data yet for this item" });
+      continue;
+    }
+    withData++;
+    const start = pts[0].median;
+    const medians = pts.map((x) => x.median);
+    if (start > 0) {
+      const c = (now.median - start) / start;
+      changes.push(c);
+      if (now.median > start) rising++;
+      else if (now.median < start) falling++;
+    }
+    const counts = est.keys.get(p.key);
+    const cov = counts ? est.covered[counts.endpoint] : undefined;
+    const fig = counts && cov ? leftFigure(counts, cov.seconds, cov.days) : undefined;
+    if (fig) leftSum += fig.per_day;
+    rows.push({
+      ...base,
+      low_now: fmt.money(now.low),
+      median_now: fmt.money(now.median),
+      median_start: fmt.money(start),
+      change: pct(now.median, start) ?? null,
+      daily_median_min: fmt.money(Math.min(...medians)),
+      daily_median_max: fmt.money(Math.max(...medians)),
+      avg_daily_quantity: Math.round((pts.reduce((a, x) => a + x.quantity, 0) / pts.length) * 10) / 10,
+      left_per_day: fig?.per_day ?? null,
+      cheap_left_per_day: fig?.cheap_per_day ?? null,
+      left_share: fig?.share ?? null,
+      left_days: fig?.days ?? null,
+    });
+  }
+  const mc = changes.length ? median(changes) : undefined;
+  return {
+    house: { id: house.id, name: house.name },
+    days,
+    items: rows,
+    totals: {
+      items: args.items.length,
+      with_data: withData,
+      rising,
+      falling,
+      median_change: mc === undefined ? null : `${mc >= 0 ? "+" : ""}${Math.round(mc * 100)}%`,
+      left_per_day_sum: Math.round(leftSum * 10) / 10,
+    },
+    left_label: LEFT_LABEL,
+  };
+}
+
 export function registerSalesTools(tool: ToolFn, deps: AuctionDeps): void {
   tool(
     "get_sales_record",
@@ -400,5 +505,16 @@ export function registerSalesTools(tool: ToolFn, deps: AuctionDeps): void {
       group_by: z.enum(["item", "day", "character"]).optional().describe("Group the totals by item, day or character (default item)"),
     },
     async (a) => getSalesRecord(deps, a),
+  );
+
+  tool(
+    "get_market_report",
+    "Report on up to 25 items over a window (default 30 days): low and median now, median at the start and its change, min and max of the daily medians, average daily quantity listed, and how fast each leaves the AH (an estimate: cancels count in it, and listings bought within an hour of posting don't). Find groups like ores with search_items first.",
+    {
+      items: z.array(z.union([z.number().int(), z.string()])).min(1).describe("Item ids or names (up to 25)"),
+      days: z.number().int().min(1).optional().describe("Days back (default 30)"),
+      ...houseShape,
+    },
+    async (a) => getMarketReport(deps, a),
   );
 }
