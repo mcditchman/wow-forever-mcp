@@ -563,3 +563,24 @@ test("get_auction_houses reports each house's last cheapest capture", async () =
   assert.deepEqual(house(113).last_cheapest_capture, { at: new Date(ended).toISOString(), character: "Not", coverage: "full", items: 2 });
   assert.equal(house(110).last_cheapest_capture, null);
 });
+
+test("pricesFrom puts the cheapest prefix before the mixed-source label", () => {
+  const { store } = setup();
+  const now = Date.now();
+  store.saveSnapshot(113, "commodities", now - 10 * MIN, { items: [], ladders: new Map() });
+  gameScan(store, "g1", now - 20 * MIN, { "4417": 5 }, "Zug", { "4417": "i" });
+  snap(store, now - 50 * MIN, [["4417", 9, 9]]);
+  cheapestCapture(store, now, 2, { "2840": [700, 12] });
+  assert.equal(
+    pricesFrom(store, 113, now),
+    "cheapest prices from searches by Not, 2 min ago; other prices from in-game scan by Zug, 20 min ago (gear and other items); Blizzard snapshot, 10 min ago (materials and other stackables)",
+  );
+});
+
+test("pricesFrom has no prefix when a newer capture's rows apply to no key", () => {
+  const { store } = setup();
+  const now = Date.now();
+  snap(store, now - 38 * MIN, [["2840", 900, 900]]);
+  cheapestCapture(store, now, 2, {});
+  assert.equal(pricesFrom(store, 113, now), "Blizzard snapshot, 38 min ago");
+});

@@ -109,12 +109,12 @@ export function pricesFrom(store: AuctionStore, houseId: number, nowMs: number):
   };
   const main = store.currentSource(houseId, "main");
   const commodities = store.currentSource(houseId, "commodities");
-  if (main && commodities && main.kind !== commodities.kind) {
-    return `${label(main)} (gear and other items); ${label(commodities)} (materials and other stackables)`;
-  }
   const newer = main && commodities ? (commodities.at > main.at ? commodities : main) : (main ?? commodities);
   if (!newer) return "no data yet";
-  const base = label(newer);
+  const base =
+    main && commodities && main.kind !== commodities.kind
+      ? `${label(main)} (gear and other items); ${label(commodities)} (materials and other stackables)`
+      : label(newer);
   const cap = store.lastCheapestCapture(houseId);
   if (cap && cap.endedMs > newer.at && store.cheapestOverlay(houseId).rows.size > 0) {
     const who = cap.fullSource === "self" ? "in-game scan by" : cap.fullSource === "other" ? "another addon's AH scan seen by" : "searches by";
