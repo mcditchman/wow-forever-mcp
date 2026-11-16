@@ -113,7 +113,15 @@ export function pricesFrom(store: AuctionStore, houseId: number, nowMs: number):
     return `${label(main)} (gear and other items); ${label(commodities)} (materials and other stackables)`;
   }
   const newer = main && commodities ? (commodities.at > main.at ? commodities : main) : (main ?? commodities);
-  return newer ? label(newer) : "no data yet";
+  if (!newer) return "no data yet";
+  const base = label(newer);
+  const cap = store.lastCheapestCapture(houseId);
+  if (cap && cap.endedMs > newer.at && store.cheapestOverlay(houseId).rows.size > 0) {
+    const who = cap.fullSource === "self" ? "in-game scan by" : cap.fullSource === "other" ? "another addon's AH scan seen by" : "searches by";
+    const n = Math.max(0, Math.floor((nowMs - cap.endedMs) / 60_000));
+    return `cheapest prices from ${who} ${cap.character}, ${n} min ago; other prices from ${base}`;
+  }
+  return base;
 }
 
 /**
@@ -260,7 +268,7 @@ export async function getItemPrices(deps: AuctionDeps, args: ItemPricesArgs): Pr
       ...(l.listedNow ? {} : { status: "not listed now" }),
       low: fmt.money(l.low),
       median: fmt.money(l.median),
-      quantity: l.quantity,
+      quantity: l.cheapest ? `unknown at ${fmt.money(l.low)}; ${l.quantity} listed in all` : l.quantity,
       median_7d: m7.has(l.itemKey) ? fmt.money(m7.get(l.itemKey)!.median) : null,
       median_30d: m30.has(l.itemKey) ? fmt.money(m30.get(l.itemKey)!.median) : null,
       vs_7d: (l.listedNow ? pct(l.median, m7.get(l.itemKey)?.median) : undefined) ?? null,
@@ -361,6 +369,7 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
     maxPrice: args.max_price_copper,
     flip,
     stability,
+    listedInAll: new Map([...store.cheapestOverlay(house.id).rows].map(([k, r]) => [k, r.totalQty])),
   });
   const top = deals.slice(0, limit);
   const names = await items.names([...new Set(top.map((d) => d.itemId))]);
@@ -377,7 +386,8 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
       };
       if (d.itemKey.includes(":")) row.variant = variantLabel(d.itemKey);
       row.price = fmt.money(d.price);
-      row.quantity_at_price = d.quantityAtPrice;
+      row.quantity_at_price = d.quantityUnknown ? "unknown" : d.quantityAtPrice;
+      if (d.listedInAll !== undefined) row.listed_in_all = d.listedInAll;
       row.deeper_steps = d.deeperSteps;
       row.median_7d = fmt.money(d.median7d);
       row.discount = `-${Math.round(d.discount * 100)}%`;
@@ -489,6 +499,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
           const last = store.lastSnapshot(h.id);
           const first = store.firstSnapshot(h.id);
           const game = store.lastGameScan(h.id);
+          const cap = store.lastCheapestCapture(h.id);
           return {
             id: h.id,
             name: h.name,
@@ -500,6 +511,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
             last_snapshot: last === undefined ? null : new Date(last).toISOString(),
             history_days: first === undefined ? null : Math.floor((now - first) / DAY),
             last_game_scan: game ? { at: iso(game.atMs), character: game.character, auctions: game.auctions } : null,
+            last_cheapest_capture: cap ? { at: iso(cap.endedMs), character: cap.character, coverage: cap.coverage, items: cap.items } : null,
           };
         }),
         collected_houses: resolved.ids,

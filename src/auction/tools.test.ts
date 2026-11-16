@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as fmt from "../format.js";
 import { clearHouseCache } from "./houses.js";
-import { AuctionStore } from "./store.js";
+import { AuctionStore, type CaptureMeta } from "./store.js";
 import {
   characterArg,
   findAuctionDeals,
@@ -481,4 +481,85 @@ test("gameImporter never throws and logs each distinct error once", async () => 
   assert.equal(logs.length, 2);
   assert.match(logs[0], /index unavailable/);
   assert.match(logs[1], /database is locked/);
+});
+
+// ---- Cheapest-price captures ----
+
+/** A capture of house 113 ended `agoMin` minutes before `now`, with one row per `lows` entry [low, totalQty]. */
+function cheapestCapture(store: AuctionStore, now: number, agoMin: number, lows: Record<string, [number, number]>, over: Partial<CaptureMeta> = {}) {
+  const endedMs = Math.floor((now - agoMin * MIN) / 1000) * 1000;
+  store.saveCheapestCapture(
+    { captureId: "c1", house: 113, startedMs: endedMs - MIN, endedMs, coverage: "partial", character: "Not", items: Object.keys(lows).length, setAside: 0, ...over },
+    Object.entries(lows).map(([itemKey, [minPrice, totalQty]]) => ({ itemKey, minPrice, totalQty, atMs: endedMs - 1000 })),
+    now,
+  );
+  return endedMs;
+}
+
+test("pricesFrom prefixes the cheapest-price source by who saw the scan", () => {
+  const { store } = setup();
+  const now = Date.now();
+  snap(store, now - 38 * MIN, [["2840", 900, 900]]);
+  cheapestCapture(store, now, 2, { "2840": [700, 12] }, { fullSource: "other", fullAtMs: now - 3 * MIN });
+  assert.equal(
+    pricesFrom(store, 113, now),
+    "cheapest prices from another addon's AH scan seen by Not, 2 min ago; other prices from Blizzard snapshot, 38 min ago",
+  );
+});
+
+test("pricesFrom labels a self scan and a plain search capture", () => {
+  const a = setup();
+  const now = Date.now();
+  snap(a.store, now - 38 * MIN, [["2840", 900, 900]]);
+  cheapestCapture(a.store, now, 2, { "2840": [700, 12] }, { fullSource: "self", fullAtMs: now - 3 * MIN });
+  assert.equal(pricesFrom(a.store, 113, now), "cheapest prices from in-game scan by Not, 2 min ago; other prices from Blizzard snapshot, 38 min ago");
+  const b = setup();
+  snap(b.store, now - 38 * MIN, [["2840", 900, 900]]);
+  cheapestCapture(b.store, now, 2, { "2840": [700, 12] });
+  assert.equal(pricesFrom(b.store, 113, now), "cheapest prices from searches by Not, 2 min ago; other prices from Blizzard snapshot, 38 min ago");
+});
+
+test("pricesFrom ignores a capture older than the endpoint sources or with no overlay row", () => {
+  const { store } = setup();
+  const now = Date.now();
+  snap(store, now - 38 * MIN, [["2840", 900, 900]]);
+  cheapestCapture(store, now, 60, { "2840": [700, 12] });
+  assert.equal(pricesFrom(store, 113, now), "Blizzard snapshot, 38 min ago");
+});
+
+test("get_item_prices shows unknown quantity and the capture's time for a cheapest row", async () => {
+  const { deps, store } = setup();
+  const now = Date.now();
+  snap(store, now - 38 * MIN, [["2840", 900, 900]]);
+  const ended = cheapestCapture(store, now, 2, { "2840": [700, 12] }, { fullSource: "other" });
+  const r: any = await getItemPrices(deps, { items: [2840], house: 113 });
+  assert.equal(r.prices_from, "cheapest prices from another addon's AH scan seen by Not, 2 min ago; other prices from Blizzard snapshot, 38 min ago");
+  assert.equal(r.items[0].low, "0g 7s 0c");
+  assert.equal(r.items[0].quantity, "unknown at 0g 7s 0c; 12 listed in all");
+  assert.equal(r.items[0].as_of, new Date(ended - 1000).toISOString());
+});
+
+test("find_auction_deals shows unknown quantity and the listed-in-all count", async () => {
+  const { deps, store } = setup();
+  const now = Date.now();
+  const mk = (low: number) => ({
+    items: [{ itemKey: "2840", itemId: 2840, low, median: low, quantity: 5, listings: 1 }],
+    ladders: new Map([["2840", [{ price: low, quantity: 5 }]]]),
+  });
+  for (let h = 26; h >= 2; h--) store.saveSnapshot(113, "commodities", now - h * HOUR, mk(1000));
+  cheapestCapture(store, now, 2, { "2840": [500, 23] });
+  const r: any = await findAuctionDeals(deps, { house: 113 });
+  assert.equal(r.deals.length, 1);
+  assert.equal(r.deals[0].quantity_at_price, "unknown");
+  assert.equal(r.deals[0].listed_in_all, 23);
+});
+
+test("get_auction_houses reports each house's last cheapest capture", async () => {
+  const { deps, store } = setup();
+  const now = Date.now();
+  const ended = cheapestCapture(store, now, 5, { "2840": [700, 12], "2589": [5, 1] }, { coverage: "full" });
+  const r = await handlersFor(deps)("get_auction_houses");
+  const house = (id: number) => r.houses.find((h: any) => h.id === id);
+  assert.deepEqual(house(113).last_cheapest_capture, { at: new Date(ended).toISOString(), character: "Not", coverage: "full", items: 2 });
+  assert.equal(house(110).last_cheapest_capture, null);
 });

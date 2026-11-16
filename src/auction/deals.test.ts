@@ -59,3 +59,32 @@ test("short history is skipped; maxPrice filters per unit; sorted by discount x 
   assert.deepEqual(d.map((x) => x.itemKey), ["3", "2", "1"]);
   assert.deepEqual(findDeals(ladders, med, { ...opts, maxPrice: 50 }).map((x) => x.itemKey), ["3", "1"]);
 });
+
+const U = (price: number) => ({ price, quantity: 1, unknown: true as const });
+
+test("an unknown best step is a deal with unknown quantity and the listed-in-all count", () => {
+  const d = findDeals(
+    new Map([["1", [U(50), { price: 60, quantity: 2 }, { price: 70, quantity: 4 }]]]),
+    new Map([["1", { median: 100, hours: 120 }]]),
+    { ...opts, listedInAll: new Map([["1", 17]]) },
+  );
+  assert.equal(d[0].price, 50);
+  assert.equal(d[0].quantityUnknown, true);
+  assert.equal(d[0].listedInAll, 17);
+  assert.equal(d[0].deeperSteps, 2);
+});
+
+test("a known best step has quantityUnknown false and no listedInAll", () => {
+  const d = findDeals(new Map([["1", L([50, 3])]]), new Map([["1", { median: 100, hours: 120 }]]), { ...opts, listedInAll: new Map([["1", 9]]) });
+  assert.equal(d[0].quantityUnknown, false);
+  assert.equal(d[0].listedInAll, undefined);
+});
+
+test("flip supply below resale leaves unknown steps out", () => {
+  const d = findDeals(
+    new Map([["1", [U(50), { price: 60, quantity: 2 }, { price: 90, quantity: 3 }]]]),
+    new Map([["1", { median: 100, hours: 120 }]]),
+    { ...opts, flip: true },
+  );
+  assert.equal(d[0].flip?.supplyBelowResale, 5);
+});

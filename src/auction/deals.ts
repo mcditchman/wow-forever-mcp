@@ -6,6 +6,10 @@ export interface Deal {
   itemId: number;
   price: number;
   quantityAtPrice: number;
+  /** The best step comes from a cheapest-price capture: its real quantity is unknown (quantityAtPrice is a placeholder 1). */
+  quantityUnknown: boolean;
+  /** Units listed across the whole item, when the best step's quantity is unknown and the count is known. */
+  listedInAll?: number;
   /** Further ladder steps (dearer than `price`) that also qualify. */
   deeperSteps: number;
   median7d: number;
@@ -22,6 +26,8 @@ export interface DealOpts {
   flip?: boolean;
   /** Coefficient of variation of 7-day hourly medians, per item key. */
   stability?: Map<string, number>;
+  /** Total units listed per item key (from the cheapest-price capture), shown when the best step's quantity is unknown. */
+  listedInAll?: Map<string, number>;
 }
 
 /** Ladder steps priced at or below median x (1 - threshold); each item yields its cheapest such step. */
@@ -47,15 +53,18 @@ export function findDeals(
       itemId: parseInt(itemKey, 10),
       price: best.price,
       quantityAtPrice: best.quantity,
-      deeperSteps: qualifying.length - 1,
+      quantityUnknown: best.unknown === true,
+      deeperSteps: qualifying.filter((s) => !s.unknown).length - (best.unknown ? 0 : 1),
       median7d: m.median,
       discount: (m.median - best.price) / m.median,
     };
+    const listed = best.unknown ? opts.listedInAll?.get(itemKey) : undefined;
+    if (listed !== undefined) deal.listedInAll = listed;
     if (opts.flip) {
       deal.flip = {
         resale: m.median,
         profitEach: m.median * (1 - AH_CUT) - best.price,
-        supplyBelowResale: steps.filter((s) => s.price < m.median).reduce((a, s) => a + s.quantity, 0),
+        supplyBelowResale: steps.filter((s) => !s.unknown && s.price < m.median).reduce((a, s) => a + s.quantity, 0),
         stability: opts.stability?.get(itemKey),
       };
     }

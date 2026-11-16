@@ -133,6 +133,22 @@ test("plan_profession_leveling prices reagents from a newer in-game scan's ladde
   assert.equal(r.as_of, new Date(at).toISOString());
 });
 
+test("plan_profession_leveling prices a reagent from a cheapest-capture overlay step", async () => {
+  resetProfessionGuard();
+  const book = { profession: async () => state([recipe()], 10, 75), recipesOnly: async () => undefined };
+  const { deps, store } = setup(book);
+  snap(store, { 500: 100, 900: 1000 }, { 500: [{ price: 100, quantity: 100 }] });
+  const at = Math.floor((Date.now() - 30_000) / 1000) * 1000;
+  store.saveCheapestCapture(
+    { captureId: "c1", house: 113, startedMs: at - 10_000, endedMs: at, coverage: "partial", character: "Not", items: 1, setAside: 0 },
+    [{ itemKey: "500", minPrice: 40, totalQty: 60, atMs: at }],
+    Date.now(),
+  );
+  const r: any = await planProfessionLeveling(deps, { profession: "Blacksmithing", target: 12, house: 113 });
+  // Two crafts: the overlay step (40, one unit) then Blizzard's 100.
+  assert.equal(r.total, "0g 1s 40c");
+});
+
 test("plan_profession_leveling with no house data says so", async () => {
   resetProfessionGuard();
   const { deps } = setup({ profession: async () => state([]), recipesOnly: async () => undefined });
