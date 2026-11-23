@@ -135,6 +135,58 @@ test("Lua VariantKey agrees with the server's variantKey for the same bonus ids"
   assert.equal(runLua(`return WFM.VariantKey(2077, nil)`), variantKey({ id: 2077 }));
 });
 
+test("BonusPart, LinkName and SuffixOf pull a suffix name out of a version's link", () => {
+  assert.equal(runLua(`return WFM.BonusPart("2077:12701.12742")`), "12701.12742");
+  assert.equal(runLua(`return tostring(WFM.BonusPart("2077"))`), "nil");
+  assert.equal(runLua(`return WFM.LinkName("|cff1eff00|Hitem:9897::::::::::::1:12718|h[Jazeraint Chestguard of the Defender]|h|r")`), "Jazeraint Chestguard of the Defender");
+  assert.equal(runLua(`return tostring(WFM.LinkName("item:9897"))`), "nil");
+  assert.equal(runLua(`return WFM.SuffixOf("Jazeraint Chestguard of the Defender", "Jazeraint Chestguard")`), "of the Defender");
+  assert.equal(runLua(`return WFM.SuffixOf("Jazeraint Chestguard", "Jazeraint Chestguard")`), "");
+  assert.equal(runLua(`return tostring(WFM.SuffixOf("Jazeraint Chestguardian", "Jazeraint Chestguard"))`), "nil");
+});
+
+test("StatDiff keeps only what the version adds, under readable names", () => {
+  const out = runLua(`
+    local d = WFM.StatDiff(
+      { ITEM_MOD_STAMINA_SHORT = 12, RESISTANCE0_NAME = 300, ITEM_MOD_DEFENSE_SKILL_RATING_SHORT = 5 },
+      { RESISTANCE0_NAME = 300 },
+      function(k) return ({ ITEM_MOD_STAMINA_SHORT = "Stamina", ITEM_MOD_DEFENSE_SKILL_RATING_SHORT = "Defense" })[k] or k end)
+    local keys = {}
+    for k, v in pairs(d) do keys[#keys + 1] = k .. "=" .. v end
+    table.sort(keys)
+    return table.concat(keys, ",")
+  `);
+  assert.equal(out, "Defense=5,Stamina=12");
+  assert.equal(runLua(`return tostring(next(WFM.StatDiff(nil, nil)))`), "nil");
+});
+
+test("BonusItemString builds an item string VariantKey reads back", () => {
+  assert.equal(runLua(`return WFM.BonusItemString(9897, { 12718 })`), "item:9897::::::::::::1:12718");
+  assert.equal(runLua(`return WFM.VariantKey(9897, WFM.BonusItemString(9897, { 12742, 12701 }))`), "9897:12701.12742");
+  assert.equal(runLua(`return WFM.VariantKey(9897, WFM.BonusItemString(9897, {}))`), "9897");
+});
+
+test("NoteSuffix saves new names, fills a missing name, and never overwrites a name", () => {
+  const out = runLua(`
+    local t, r = {}, {}
+    r[#r + 1] = tostring(WFM.NoteSuffix(t, "12701", { name = "", stats = {} }))                    -- nothing to save
+    r[#r + 1] = tostring(WFM.NoteSuffix(t, "12702", { name = "", item = 1, stats = { Stamina = 1 } })) -- stats only
+    r[#r + 1] = tostring(WFM.NoteSuffix(t, "12702", { name = "of the Bear", item = 2, stats = {} }))  -- fills the name
+    r[#r + 1] = tostring(WFM.NoteSuffix(t, "12702", { name = "of the Eagle", item = 3, stats = {} })) -- kept
+    r[#r + 1] = t["12702"].name .. "/" .. t["12702"].item
+    r[#r + 1] = tostring(t["12701"])
+    return table.concat(r, " ")
+  `);
+  assert.equal(out, "false true true false of the Bear/2 nil");
+});
+
+test("ParseRange reads from-to within a limit", () => {
+  assert.equal(runLua(`local a, b = WFM.ParseRange("12700-12800", 2000) return a .. "," .. b`), "12700,12800");
+  assert.equal(runLua(`return tostring(WFM.ParseRange("12800-12700", 2000))`), "nil");
+  assert.equal(runLua(`return tostring(WFM.ParseRange("1-5000", 2000))`), "nil");
+  assert.equal(runLua(`return tostring(WFM.ParseRange("abc", 2000))`), "nil");
+});
+
 test("encoder prints prices above 2^31 copper as plain integers", () => {
   const encoded = runLua(`
     local agg = WFM.NewAggregator()
@@ -623,6 +675,10 @@ test("UpgradeDB keeps a v2 table's captures and adds the sales tables", () => {
     local t = WFM.UpgradeDB({ version = 2, scans = {}, cheapest = { { id = "c" } }, settings = {}, lastCopy = 5 })
     return string.format("%s|%s|%s|%s|%s|%s|%.0f", t.cheapest[1].id, type(t.posts), type(t.mail), type(t.owned), type(t.characters), tostring(t.settings.recordSales), t.lastCopy)`);
   assert.equal(out, "c|table|table|table|table|true|5");
+  assert.equal(
+    runSettings(`local t = WFM.UpgradeDB({ version = 2, suffixes = { ["12718"] = { name = "of the Defender" } } }) return t.suffixes["12718"].name .. "|" .. type(WFM.UpgradeDB({}).suffixes)`),
+    "of the Defender|table",
+  );
   assert.equal(runSettings(`return tostring(WFM.NormalizeSettings({ recordSales = "x" }).recordSales) .. tostring(WFM.NormalizeSettings({ recordSales = false }).recordSales)`), "truefalse");
 });
 

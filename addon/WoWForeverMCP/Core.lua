@@ -664,6 +664,195 @@ local function NoteSample(link, key)
   end
 end
 
+---------------------------------------------------------------- suffix names
+
+local suffixTried = {} -- bonus sets already looked at this session (scan side)
+local suffixError     -- the first error cataloging a suffix, for /wf status
+
+-- name, link of an item id or item string once the client has it (GetItemInfo's 1st and 2nd values).
+local function ItemNameLink(item)
+  local fn = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+  local ok, name, link = Try(fn, item)
+  if not ok then
+    return nil
+  end
+  return Plain(name), Plain(link)
+end
+
+local function ItemStats(link)
+  local fn = (C_Item and C_Item.GetItemStats) or GetItemStats
+  local ok, stats = Try(fn, link)
+  return ok and type(stats) == "table" and stats or nil
+end
+
+-- A stat key's readable name: ITEM_MOD_STAMINA_SHORT -> "Stamina" (the game's own text).
+local function StatName(k)
+  local text = type(k) == "string" and _G[k]
+  return type(text) == "string" and text or tostring(k)
+end
+
+-- Saves what bonus set `bonus` adds to item `itemID`, read from `link` (a version's hyperlink).
+-- Returns "saved", "known" (nothing new), or nil when the base item isn't loaded yet.
+local function CatalogSuffix(itemID, bonus, link)
+  local baseName, baseLink = ItemNameLink(itemID)
+  if not baseName then
+    return nil
+  end
+  local suffix = WFM.SuffixOf(WFM.LinkName(link), baseName)
+  local stats = WFM.StatDiff(ItemStats(link), baseLink and ItemStats(baseLink), StatName)
+  local saved = WFM.NoteSuffix(db.suffixes, bonus, { name = suffix or "", item = itemID, stats = stats })
+  return saved and "saved" or "known"
+end
+
+-- During a full scan: the first auction of each bonus set not yet named teaches its name.
+local function NoteSuffixOf(itemID, key, link)
+  local bonus = WFM.BonusPart(key)
+  if not bonus or suffixTried[bonus] or type(link) ~= "string" then
+    return
+  end
+  local known = db.suffixes[bonus]
+  if known and (known.name or "") ~= "" then
+    suffixTried[bonus] = true
+    return
+  end
+  local ok, result = pcall(CatalogSuffix, itemID, bonus, link)
+  if not ok then
+    suffixError = suffixError or tostring(result)
+    suffixTried[bonus] = true
+  elseif result then
+    suffixTried[bonus] = true -- nil: the base item isn't loaded; the next auction tries again
+  end
+end
+
+local function SuffixCount()
+  local n, named = 0, 0
+  for _, e in pairs(db.suffixes) do
+    n = n + 1
+    if (e.name or "") ~= "" then
+      named = named + 1
+    end
+  end
+  return n, named
+end
+
+-- /wf suffixes: loads one item with each bonus id in a range and saves what each one adds.
+local DUMP_ITEM = 9897            -- Jazeraint Chestguard: takes random suffixes
+local DUMP_FROM, DUMP_TO = 12700, 12800
+local DUMP_MAX = 2000             -- ids per dump
+local DUMP_CHUNK = 25             -- ids per tick
+local DUMP_TICK = 0.05            -- seconds between ticks
+local DUMP_TRIES = 5              -- passes over ids the client hadn't loaded yet
+local DUMP_BASE_WAIT = 20         -- half-seconds to wait for the base item
+local dump                        -- { item, ids, cursor, again, tries, seen, named, saved }
+
+local DumpTick
+
+local function EndDump(msg)
+  dump = nil
+  Say(msg, "reply")
+  Changed()
+end
+
+-- One id of the dump: true when done with it (saved, known or not a version), false to retry.
+local function DumpOne(d, b)
+  local name, link = ItemNameLink(WFM.BonusItemString(d.item, { b }))
+  if not name or not link then
+    return false
+  end
+  d.seen = d.seen + 1
+  local ok, result = pcall(CatalogSuffix, d.item, tostring(b), link)
+  if not ok then
+    suffixError = suffixError or tostring(result)
+    return true
+  end
+  if result == nil then
+    return false
+  end
+  local e = db.suffixes[tostring(b)]
+  if e and (e.name or "") ~= "" then
+    d.named = d.named + 1
+  end
+  if result == "saved" then
+    d.saved = d.saved + 1
+  end
+  return true
+end
+
+DumpTick = function()
+  local d = dump
+  if not d then
+    return
+  end
+  local stop = math.min(#d.ids, d.cursor + DUMP_CHUNK - 1)
+  for i = d.cursor, stop do
+    local b = d.ids[i]
+    if not DumpOne(d, b) then
+      d.again[#d.again + 1] = b
+    end
+  end
+  d.cursor = stop + 1
+  if d.cursor <= #d.ids then
+    Later(DUMP_TICK, DumpTick)
+    return
+  end
+  if #d.again > 0 and d.tries < DUMP_TRIES then
+    d.tries = d.tries + 1
+    d.ids, d.again, d.cursor = d.again, {}, 1
+    Later(1, DumpTick)
+    return
+  end
+  local _, named = SuffixCount()
+  EndDump(string.format("suffixes: %s ids read, %s with a suffix name, %s new or filled in (%s named in all)%s. /wf send to update Claude",
+    Num(d.seen), Num(d.named), Num(d.saved), Num(named),
+    #d.again > 0 and string.format("; %s never loaded", Num(#d.again)) or ""))
+end
+
+-- "/wf suffixes [from-to] [item id]"; again while running stops it.
+local function DumpSuffixes(args)
+  if dump then
+    EndDump("suffix dump stopped; what it read so far is kept")
+    return
+  end
+  local from, to, item = DUMP_FROM, DUMP_TO, DUMP_ITEM
+  for word in string.gmatch(args or "", "%S+") do
+    local a, b = WFM.ParseRange(word, DUMP_MAX)
+    if a then
+      from, to = a, b
+    elseif string.match(word, "^%d+$") then
+      item = tonumber(word)
+    else
+      Say(string.format("/wf suffixes [from-to] [item id]: from-to is a bonus id range of at most %s ids (default %.0f-%.0f), the item one that takes random suffixes (default %.0f)",
+        Num(DUMP_MAX), DUMP_FROM, DUMP_TO, DUMP_ITEM), "reply")
+      return
+    end
+  end
+  local ids = {}
+  for b = from, to do
+    ids[#ids + 1] = b
+  end
+  dump = { item = item, ids = ids, cursor = 1, again = {}, tries = 0, seen = 0, named = 0, saved = 0 }
+  local d = dump
+  Say(string.format("reading suffixes %.0f-%.0f on item %.0f\226\128\166", from, to, item), "reply") -- "…"
+  if C_Item then
+    Try(C_Item.RequestLoadItemDataByID, item)
+  end
+  local waited = 0
+  local function WaitBase()
+    if dump ~= d then
+      return
+    end
+    if ItemNameLink(item) then
+      DumpTick()
+    elseif waited >= DUMP_BASE_WAIT then
+      EndDump(string.format("suffix dump: item %.0f never loaded; is it a real item id?", item))
+    else
+      waited = waited + 1
+      Later(0.5, WaitBase)
+    end
+  end
+  WaitBase()
+end
+
 -- Reads auction `index` (0-based). False when its item isn't loaded yet.
 local function ReadAuction(r, index)
   local api = r.api
@@ -692,6 +881,7 @@ local function ReadAuction(r, index)
   local link = api.GetReplicateItemLink and Plain(api.GetReplicateItemLink(index))
   local key = WFM.VariantKey(itemID, link)
   r.agg:Add(key, KindOf(r, itemID), math.floor(buyout / count + 0.5), count)
+  NoteSuffixOf(itemID, key, link)
   if not (session.sampleBonus and session.sampleSuffix) then
     NoteSample(link, key)
   end
@@ -1045,6 +1235,12 @@ local function StatusLines()
   if session.readError then
     Add("reading an auction failed: " .. session.readError)
   end
+  local suffixes, named = SuffixCount()
+  Add(string.format("suffix table: %s gear versions, %s with a name%s (/wf suffixes reads more)", Num(suffixes), Num(named),
+    dump and string.format("; reading %s/%s now", Num(dump.cursor - 1), Num(#dump.ids)) or ""))
+  if suffixError then
+    Add("reading a suffix failed: " .. suffixError)
+  end
   if session.sampleBonus then
     Add("sample with bonus ids: " .. Escaped(session.sampleBonus.link) .. " -> " .. session.sampleBonus.key)
   end
@@ -1227,6 +1423,8 @@ SlashCmdList["WOWFOREVERMCP"] = function(msg)
     else
       Say("the spike diagnostics aren't available", "reply")
     end
+  elseif cmd == "suffixes" then
+    DumpSuffixes(string.match(msg or "", "^%s*%S+%s*(.*)$") or "")
   elseif cmd == "options" then
     if WFM.OpenOptions then
       WFM.OpenOptions()
@@ -1234,7 +1432,7 @@ SlashCmdList["WOWFOREVERMCP"] = function(msg)
       Say("the options panel isn't available", "reply")
     end
   else
-    Say("/wf (the window), /wf status, /wf cheap (cheapest scan: start or stop), /wf scan (full scan), /wf send (save and reload, so Claude gets it), /wf debug (what the search hook saw), /wf spike (read-only diagnostics), /wf options", "reply")
+    Say("/wf (the window), /wf status, /wf cheap (cheapest scan: start or stop), /wf scan (full scan), /wf send (save and reload, so Claude gets it), /wf suffixes [from-to] [item id] (read gear suffix names), /wf debug (what the search hook saw), /wf spike (read-only diagnostics), /wf options", "reply")
   end
 end
 

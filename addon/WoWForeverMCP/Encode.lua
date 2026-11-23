@@ -35,6 +35,79 @@ function WFM.VariantKey(itemId, link)
   return key .. ":" .. table.concat(bonus, ".")
 end
 
+---------------------------------------------------------------- suffix names (WOWFOREVERMCP_DB.suffixes)
+-- suffixes["<bonus ids as in a variant key>"] = { name = "of the Defender", item = <item id the stats
+-- were read on>, stats = { ["Stamina"] = 5, ... } }. The name is the same on every item; the stat
+-- amounts depend on the item (level, slot).
+
+-- The bonus part of a variant key: "2077:12701.12742" -> "12701.12742"; nil for a base key.
+function WFM.BonusPart(key)
+  if type(key) ~= "string" then return nil end
+  return string.match(key, "^%d+:([%d%.]+)$")
+end
+
+-- The name shown in a hyperlink: "|cff1eff00|Hitem:...|h[Name]|h|r" -> "Name" (nil without one).
+function WFM.LinkName(link)
+  if type(link) ~= "string" then return nil end
+  return string.match(link, "|h%[(.-)%]|h")
+end
+
+-- What a version's full name adds to the base name: "of the Defender"; "" when the names are the
+-- same; nil when the full name doesn't start with the base name.
+function WFM.SuffixOf(full, base)
+  if type(full) ~= "string" or type(base) ~= "string" or base == "" then return nil end
+  if full == base then return "" end
+  if string.sub(full, 1, #base + 1) == base .. " " then
+    return string.sub(full, #base + 2)
+  end
+  return nil
+end
+
+-- The stats a version adds: with[k] - base[k] where that isn't 0. `name(k)` gives the stat's
+-- readable name (default: k). Either table may be nil.
+function WFM.StatDiff(with, base, name)
+  local out = {}
+  with = type(with) == "table" and with or {}
+  base = type(base) == "table" and base or {}
+  for k, v in pairs(with) do
+    local d = (tonumber(v) or 0) - (tonumber(base[k]) or 0)
+    if d ~= 0 then out[name and name(k) or k] = d end
+  end
+  return out
+end
+
+-- An item string for item `id` with these bonus ids, for loading a version we haven't seen:
+-- item:id + 11 empty fields (enchant .. context) + numBonus + bonus ids.
+function WFM.BonusItemString(id, bonuses)
+  local parts = {}
+  for i = 1, #bonuses do parts[i] = int(bonuses[i]) end
+  return "item:" .. int(id) .. string.rep(":", 11) .. ":" .. int(#parts) ..
+    (#parts > 0 and ":" .. table.concat(parts, ":") or "")
+end
+
+-- Saves an entry in the suffix table unless it adds nothing: a new bonus set is saved when it has
+-- a name or stats; a known one is replaced only when it had no name and this one has. True if saved.
+function WFM.NoteSuffix(t, bonus, entry)
+  local hasStats = next(entry.stats or {}) ~= nil
+  local name = entry.name or ""
+  local old = t[bonus]
+  if old then
+    if (old.name or "") ~= "" or name == "" then return false end
+  elseif name == "" and not hasStats then
+    return false
+  end
+  t[bonus] = { name = name, item = entry.item, stats = entry.stats or {} }
+  return true
+end
+
+-- "12700-12800" -> 12700, 12800; nil for anything else or a range over `max` ids.
+function WFM.ParseRange(s, max)
+  local a, b = string.match(s or "", "^(%d+)%-(%d+)$")
+  a, b = tonumber(a), tonumber(b)
+  if not a or not b or b < a or b - a + 1 > max then return nil end
+  return a, b
+end
+
 local Aggregator = {}
 Aggregator.__index = Aggregator
 

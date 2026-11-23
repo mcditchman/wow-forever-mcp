@@ -48,7 +48,7 @@ function WFM.UpgradeDB(t)
   if type(t.cheapest) ~= "table" then
     t.cheapest = {}
   end
-  for _, name in ipairs({ "posts", "mail", "owned", "characters" }) do
+  for _, name in ipairs({ "posts", "mail", "owned", "characters", "suffixes" }) do
     if type(t[name]) ~= "table" then
       t[name] = {}
     end

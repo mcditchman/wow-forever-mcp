@@ -7,6 +7,7 @@ import { accountOf, changedSaveFiles, findSaveFiles, importGameScans } from "./g
 import type { GameCaptureRecord, GameScanRecord } from "./gameFormat.js";
 import type { HouseInfo } from "./houses.js";
 import { AuctionStore } from "./store.js";
+import { loadSuffixes } from "./suffixes.js";
 
 const HOUSES: HouseInfo[] = [
   { id: 111, name: "Alliance Auction House", faction: "alliance", set: 2, ruleset: "Normal" },
@@ -698,5 +699,57 @@ test("a locked database while saving the record is thrown", () => {
       throw Object.assign(new Error("database is locked"), { errcode: 5 });
     };
     assert.throws(() => run(), /locked/);
+  });
+});
+
+// ---- Suffix names (WOWFOREVERMCP_DB.suffixes)
+
+const SUFFIX_FILE = String.raw`WOWFOREVERMCP_DB = {
+	["version"] = 2,
+	["scans"] = {
+	},
+	["suffixes"] = {
+		["12718"] = {
+			["name"] = "of the Defender",
+			["item"] = 9897,
+			["stats"] = {
+				["Stamina"] = 5,
+				["Defense"] = 3,
+			},
+		},
+		["12701.12742"] = {
+			["name"] = "of the Bear",
+			["item"] = 2077,
+			["stats"] = {
+			},
+		},
+		["bad key"] = {
+			["name"] = "of Nothing",
+		},
+	},
+}
+`;
+
+test("suffix names in a save file are stored once and survive another read", () => {
+  withWow(({ store, write, run }) => {
+    const path = write("ACC1", SUFFIX_FILE);
+    assert.equal(run().suffixNames, 2);
+    const t = loadSuffixes(store);
+    assert.deepEqual(t.get("12718"), { name: "of the Defender", item: 9897, stats: { Stamina: 5, Defense: 3 } });
+    assert.equal(t.get("12701.12742")?.name, "of the Bear");
+    assert.equal(t.has("bad key"), false);
+    store.setMeta(`game_file:${path}`, "stale");
+    assert.equal(run().suffixNames, undefined);
+  });
+});
+
+test("a file already read as f3 is read again once for its suffix names", () => {
+  withWow(({ store, wowDir, write, run }) => {
+    const path = write("ACC1", SUFFIX_FILE);
+    const st = statSync(path);
+    store.setMeta(`game_file:${path}`, `${st.mtimeMs}:${st.size}:f3`);
+    assert.equal(changedSaveFiles(store, wowDir).changed.length, 1);
+    assert.equal(run().suffixNames, 2);
+    assert.equal(changedSaveFiles(store, wowDir).changed.length, 0);
   });
 });

@@ -13,6 +13,7 @@ import type { RecipeBook } from "./recipes.js";
 import { LAST_SKIPS, changedSaveFiles, findSaveFiles, importGameScans } from "./gameImport.js";
 import type { AuctionStore, CheapestOverlay, PriceSource } from "./store.js";
 import { LEFT_LABEL } from "./leftAh.js";
+import { keysWithSuffix, loadSuffixes, splitSuffix, variantLabel, type SuffixTable } from "./suffixes.js";
 import { noteToolUse } from "./schedule.js";
 import { backgroundJobStatus, nextPricesExpected } from "./tray.js";
 
@@ -229,22 +230,35 @@ export async function pickHouse(
 }
 
 type ItemInput = number | string;
-type Resolved = { id: number } | { input: ItemInput };
+/** `suffix`: the input named a gear version ('Jazeraint Chestguard of the Defender'), lower-case. */
+type Resolved = { id: number; suffix?: string } | { input: ItemInput };
 
-export async function resolveItems(deps: AuctionDeps, inputs: ItemInput[]): Promise<Resolved[]> {
+export async function resolveItems(deps: AuctionDeps, inputs: ItemInput[], suffixes?: SuffixTable): Promise<Resolved[]> {
   const out: Resolved[] = [];
   for (const input of inputs) {
     if (typeof input === "number") out.push({ id: input });
     else if (/^\d+$/.test(input.trim())) out.push({ id: Number(input.trim()) });
     else {
       const found = await deps.items.find(input, 1);
-      out.push(found.length ? { id: found[0].id } : { input });
+      if (found.length) {
+        out.push({ id: found[0].id });
+        continue;
+      }
+      // No item has that name: it may be a base name plus a known suffix.
+      const split = suffixes && splitSuffix(input, suffixes);
+      const base = split && split.base ? await deps.items.find(split.base, 1) : [];
+      out.push(split && base.length ? { id: base[0].id, suffix: split.suffix } : { input });
     }
   }
   return out;
 }
 
-const variantLabel = (key: string) => (key.includes(":") ? `bonus ${key.slice(key.indexOf(":") + 1)}` : "base");
+/** An item's keys, narrowed to the asked-for suffix when there is one and the item has it listed. */
+function keysFor(keys: string[], r: { suffix?: string }, suffixes: SuffixTable): string[] {
+  if (!r.suffix) return keys;
+  const narrowed = keysWithSuffix(keys, r.suffix, suffixes);
+  return narrowed.length ? narrowed : keys;
+}
 export const pct = (now: number, then: number | undefined) =>
   then ? `${now >= then ? "+" : ""}${Math.round(((now - then) / then) * 100)}%` : undefined;
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -268,8 +282,10 @@ export async function getItemPrices(deps: AuctionDeps, args: ItemPricesArgs): Pr
   const now = Date.now();
   const source = pricesFrom(store, house.id, now);
   const results: unknown[] = [];
-  const resolvedItems = await resolveItems(deps, inputs);
-  const perItem = resolvedItems.map((r) => ("id" in r ? { id: r.id, keys: store.itemKeysForItem(house.id, r.id) } : undefined));
+  const suffixes = loadSuffixes(store);
+  const label = (k: string) => variantLabel(k, suffixes);
+  const resolvedItems = await resolveItems(deps, inputs, suffixes);
+  const perItem = resolvedItems.map((r) => ("id" in r ? { id: r.id, keys: keysFor(store.itemKeysForItem(house.id, r.id), r, suffixes) } : undefined));
   const sells = await sellsFor(
     deps,
     house.id,
@@ -298,7 +314,7 @@ export async function getItemPrices(deps: AuctionDeps, args: ItemPricesArgs): Pr
     // A row whose snapshot is older than its endpoint's newest one is no longer listed:
     // show its last-seen price and time instead of passing it off as current.
     const rows = [...latest.values()].map((l) => ({
-      variant: variantLabel(l.itemKey),
+      variant: label(l.itemKey),
       ...(l.listedNow ? {} : { status: "not listed now" }),
       sells: sells.get(l.itemKey) ?? null,
       low: fmt.money(l.low),
@@ -310,8 +326,9 @@ export async function getItemPrices(deps: AuctionDeps, args: ItemPricesArgs): Pr
       ...(l.listedNow ? { as_of: iso(l.at) } : { last_seen: iso(l.at) }),
     }));
     if (rows.length === 1) {
-      const { variant: _v, ...flat } = rows[0];
-      results.push({ name, id: r.id, ...flat });
+      const { variant, ...flat } = rows[0];
+      // One row of a gear version (a suffix asked for, or the only version listed) still says which.
+      results.push({ name, id: r.id, ...(variant !== "base" ? { variant } : {}), ...flat });
     } else {
       const listed = [...latest.values()].filter((l) => l.listedNow).map((l) => l.low);
       results.push({ name, id: r.id, variants: rows, all_variants: { low: listed.length ? fmt.money(Math.min(...listed)) : null } });
@@ -331,7 +348,9 @@ export async function getPriceHistory(deps: AuctionDeps, args: PriceHistoryArgs)
   if ("error" in house) return house;
   const { store, items, cfg } = deps;
   const houseOut = { id: house.id, name: house.name };
-  const [r] = await resolveItems(deps, [args.item]);
+  const suffixes = loadSuffixes(store);
+  const label = (k: string) => variantLabel(k, suffixes);
+  const [r] = await resolveItems(deps, [args.item], suffixes);
   if (!("id" in r)) return { house: houseOut, input: r.input, status: "not_found" };
   const name = await items.name(r.id);
   const days = args.days ?? 7;
@@ -347,12 +366,13 @@ export async function getPriceHistory(deps: AuctionDeps, args: PriceHistoryArgs)
       collecting_since: first === undefined ? null : iso(first),
     };
   }
-  const key = keys.includes(String(r.id)) ? String(r.id) : keys[0];
+  const wanted = keysFor(keys, r, suffixes);
+  const key = wanted.includes(String(r.id)) ? String(r.id) : wanted[0];
   const pts = store.history(house.id, key, Date.now() - days * DAY, granularity);
   const notes: string[] = [];
   if (cfg.hourlyDays > 0 && days > cfg.hourlyDays) notes.push(`hourly data is kept for ${cfg.hourlyDays} days`);
   if (keys.length > 1) {
-    notes.push(`showing variant "${variantLabel(key)}"; other variants: ${keys.filter((k) => k !== key).map(variantLabel).join(", ")}`);
+    notes.push(`showing variant "${label(key)}"; other variants: ${keys.filter((k) => k !== key).map(label).join(", ")}`);
   }
   const out: Record<string, unknown> = { house: houseOut, name, id: r.id, granularity, days };
   if (pts.length === 0) {
@@ -390,6 +410,7 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
   const limit = args.limit ?? 20;
   const flip = args.flip ?? false;
   const from = now - 7 * DAY;
+  const suffixes = loadSuffixes(store);
   const overlay = store.cheapestOverlay(house.id); // once per call: the ladders, listed-in-all counts and prices_from
   const ladders = store.allLadders(house.id, overlay);
   const medians = store.allMediansSince(house.id, from);
@@ -421,7 +442,7 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
         name: names.get(d.itemId) ?? `item ${d.itemId}`,
         id: d.itemId,
       };
-      if (d.itemKey.includes(":")) row.variant = variantLabel(d.itemKey);
+      if (d.itemKey.includes(":")) row.variant = variantLabel(d.itemKey, suffixes);
       row.price = fmt.money(d.price);
       row.quantity_at_price = d.quantityUnknown ? "unknown" : d.quantityAtPrice;
       if (d.listedInAll !== undefined) row.listed_in_all = d.listedInAll;
@@ -482,7 +503,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
 
   tool(
     "get_item_prices",
-    "Current auction price for items from the collected price history: lowest price, median, quantity, 7-day and 30-day medians, and the current median versus the 7-day median. Items are ids or names. Variants (e.g. random-enchant suffixes) are reported separately. " + SELLS_DESCRIPTION,
+    "Current auction price for items from the collected price history: lowest price, median, quantity, 7-day and 30-day medians, and the current median versus the 7-day median. Items are ids or names; a gear version can be named with its suffix ('Jazeraint Chestguard of the Defender'). Variants (random-suffix gear) are reported separately, named by suffix and stats once the addon has learned them. " + SELLS_DESCRIPTION,
     {
       items: z.array(itemInput).optional().describe("Item ids or names"),
       item: itemInput.optional().describe("A single item id or name"),
@@ -493,7 +514,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
 
   tool(
     "get_price_history",
-    "Price history for one item: points (low, median, quantity) with min, max and the change from first to last. Hourly granularity by default for up to 14 days, otherwise daily.",
+    "Price history for one item: points (low, median, quantity) with min, max and the change from first to last. Hourly granularity by default for up to 14 days, otherwise daily. Name a gear version with its suffix ('... of the Bear') to see that version.",
     {
       item: itemInput.describe("Item id or name"),
       days: z.number().int().min(1).optional().describe("Days back (default 7)"),

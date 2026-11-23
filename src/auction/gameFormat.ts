@@ -43,10 +43,13 @@ export interface GameOwnedRecord {
   character: string; at: number; ahFaction: string; region: string; ruleset: string; items: GameOwnedItem[];
 }
 export interface GameCharacterRecord { name: string; surname: string; faction: string; at: number }
+/** One gear version's suffix, keyed by its bonus ids as in a variant key ("12718", "12701.12742"). Unchecked: see suffixes.ts. */
+export interface GameSuffixRecord { name?: unknown; item?: unknown; stats?: unknown }
 
 export interface ParsedSavedVariables {
   version: number; scans: GameScanRecord[]; cheapest: GameCaptureRecord[];
   posts: GamePostRecord[]; mail: GameMailRecord[]; owned: GameOwnedRecord[]; characters: GameCharacterRecord[];
+  suffixes: Record<string, GameSuffixRecord>;
 }
 
 /** The file ends mid-value: WoW is probably still writing it. Try again later. */
@@ -201,7 +204,12 @@ export function parseSavedVariables(text: string): ParsedSavedVariables {
   const mail = tables(db["mail"]) as unknown as GameMailRecord[];
   const owned = tables(db["owned"]).map((o) => ({ ...o, items: tables(o["items"]) })) as unknown as GameOwnedRecord[];
   const characters = tables(db["characters"]) as unknown as GameCharacterRecord[];
-  return { version, scans, cheapest, posts, mail, owned, characters };
+  const sx = db["suffixes"];
+  const suffixes: Record<string, GameSuffixRecord> = {};
+  if (sx !== null && typeof sx === "object") {
+    for (const [k, v] of Object.entries(sx)) if (v !== null && typeof v === "object") suffixes[k] = v;
+  }
+  return { version, scans, cheapest, posts, mail, owned, characters, suffixes };
 }
 
 export function decodeScanData(data: string): GameItem[] {

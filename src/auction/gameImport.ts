@@ -17,6 +17,7 @@ import {
   type GameScanRecord,
 } from "./gameFormat.js";
 import { mapScanToHouse } from "./gameHouse.js";
+import { mergeSuffixes } from "./suffixes.js";
 import { gameSummary } from "./gameSummary.js";
 import type { HouseInfo } from "./houses.js";
 import type { MailRow, OwnedRow, PostRow } from "./salesStore.js";
@@ -50,6 +51,8 @@ export interface GameImportResult {
   learned: number;
   /** Sales-record rows new or changed in this call (posts, mail entries, owned lists replaced, characters noted). */
   sales: { posts: number; mail: number; owned: number; characters: number };
+  /** Gear suffix names (bonus ids -> "of the Defender") new or filled in by this call; absent when none. */
+  suffixNames?: number;
 }
 
 export interface GameImportOptions {
@@ -75,11 +78,11 @@ export interface SaveFileStat {
 
 const fileKey = (f: SaveFileStat) => `game_file:${f.path}`;
 /**
- * What `game_file:<path>` holds once the file is read. The `f3` tag (the sales record) makes a server
+ * What `game_file:<path>` holds once the file is read. The `f4` tag (f3: the sales record; f4: suffix names) makes a server
  * that couldn't read it, and so marked the file read, read every file once more; re-importing is a
  * no-op (hasGameScan / hasCheapestCapture, post ids, nearest-time mail matching, owned views).
  */
-const fileSig = (f: SaveFileStat) => `${f.mtimeMs}:${f.size}:f3`;
+const fileSig = (f: SaveFileStat) => `${f.mtimeMs}:${f.size}:f4`;
 
 /** The account folder of a save file: the one after `Account` in its path ("" when the path has none). */
 export function accountOf(path: string): string {
@@ -414,6 +417,8 @@ export function importGameScans(o: GameImportOptions): GameImportResult {
     importMailFile(f.path, account, parsed.mail);
     for (const ow of parsed.owned) importOwned(account, ow);
     importCharacters(account, parsed.characters);
+    const named = mergeSuffixes(store, parsed.suffixes);
+    if (named > 0) result.suffixNames = (result.suffixNames ?? 0) + named;
     store.setMeta(key, sig);
   }
 

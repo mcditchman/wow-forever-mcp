@@ -732,3 +732,21 @@ test("a failing sales lookup still answers with sells null", async () => {
   const again: any = await getItemPrices(deps, { items: [2840], house: 113 });
   assert.equal(again.items[0].sells, null);
 });
+
+test("price tools name gear versions by suffix and take a suffixed item name", async () => {
+  const { deps, store } = setup();
+  const now = Date.now() - 1000;
+  snap(store, now, [["2840", 500, 600], ["2840:12742", 300, 900], ["2840:12743", 400, 800]]);
+  store.setMeta("suffix_names", JSON.stringify({
+    "12742": { name: "of the Bear", item: 2840, stats: { Strength: 4, Stamina: 4 } },
+    "12743": { name: "of the Owl", item: 9897, stats: { Intellect: 3 } },
+  }));
+  const r: any = await getItemPrices(deps, { items: ["Copper Bar"], house: 113 });
+  assert.deepEqual(r.items[0].variants.map((v: any) => v.variant).sort(), ["base", "of the Bear (Stamina +4, Strength +4)", "of the Owl (Intellect)"]);
+  const one: any = await getItemPrices(deps, { items: ["Copper Bar of the Bear"], house: 113 });
+  assert.equal(one.items[0].id, 2840);
+  assert.equal(one.items[0].variant, "of the Bear (Stamina +4, Strength +4)");
+  assert.equal(one.items[0].low, fmt.money(300));
+  const h: any = await getPriceHistory(deps, { item: "copper bar OF THE OWL", house: 113 });
+  assert.ok(h.notes.some((n: string) => n.startsWith('showing variant "of the Owl (Intellect)"')), JSON.stringify(h.notes));
+});
