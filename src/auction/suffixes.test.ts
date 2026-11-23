@@ -1,6 +1,19 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkSuffix, statName, keysWithSuffix, loadSuffixes, mergeSuffixes, splitSuffix, variantLabel, type SuffixInfo, type SuffixTable } from "./suffixes.js";
+import {
+  bonusSetsMatching,
+  checkSuffix,
+  keysWithSuffix,
+  loadSuffixes,
+  mergeSuffixes,
+  splitSuffix,
+  statName,
+  suffixNames,
+  suffixStats,
+  variantLabel,
+  type SuffixInfo,
+  type SuffixTable,
+} from "./suffixes.js";
 
 /** A stand-in for the store's meta. */
 function metaStore(initial: Record<string, string> = {}) {
@@ -63,10 +76,37 @@ test("keysWithSuffix keeps every version with that name", () => {
 
 test("raw stat constants read as words, and a resistance reported twice counts once", () => {
   assert.equal(statName("ITEM_MOD_ARCANE_RESISTANCE_SHORT"), "Arcane Resistance");
-  assert.equal(statName("RESISTANCE0_NAME"), "Resistance0 Name");
+  assert.equal(statName("RESISTANCE0_NAME"), "RESISTANCE0_NAME");
   assert.equal(statName("Stamina"), "Stamina");
   assert.deepEqual(checkSuffix({ name: "of Arcane Protection", stats: { ITEM_MOD_ARCANE_RESISTANCE_SHORT: 11, "Arcane Resistance": 11, Stamina: 11 } })?.stats, {
     "Arcane Resistance": 11, Stamina: 11,
   });
   assert.deepEqual(checkSuffix({ stats: { ITEM_MOD_NATURE_RESISTANCE_SHORT: 9 } })?.stats, { "Nature Resistance": 9 });
+});
+
+test("statName turns the game's unlocalized stat keys into names", () => {
+  assert.equal(statName("ITEM_MOD_FIRE_RESISTANCE_SHORT"), "Fire Resistance");
+  assert.equal(statName("ITEM_MOD_STAMINA"), "Stamina");
+  assert.equal(statName("Spell Power"), "Spell Power");
+  assert.deepEqual(checkSuffix({ name: "of Fire Protection", stats: { ITEM_MOD_FIRE_RESISTANCE_SHORT: 7 } }), {
+    name: "of Fire Protection", stats: { "Fire Resistance": 7 },
+  });
+});
+
+test("bonusSetsMatching matches a suffix by name, a stat it adds, or both", () => {
+  assert.deepEqual([...bonusSetsMatching(TABLE, { suffix: "of the Bear" })], ["12719", "12720"]);
+  assert.deepEqual([...bonusSetsMatching(TABLE, { suffix: "  BEAR " })], ["12719", "12720"]);
+  assert.deepEqual([...bonusSetsMatching(TABLE, { suffix: "the defender" })], ["12718"]);
+  assert.deepEqual([...bonusSetsMatching(TABLE, { stat: "stamina" })], ["12718", "12719", "12720"]);
+  assert.deepEqual([...bonusSetsMatching(TABLE, { stat: "Armor" })], ["12701"]);
+  assert.deepEqual([...bonusSetsMatching(TABLE, { suffix: "of the Bear", stat: "Defense" })], []);
+  assert.deepEqual([...bonusSetsMatching(TABLE, { suffix: "of the Defender", stat: "Defense" })], ["12718"]);
+  assert.deepEqual([...bonusSetsMatching(TABLE, { suffix: "Defend" })], []);
+  assert.deepEqual([...bonusSetsMatching(TABLE, {})], []);
+  assert.deepEqual([...bonusSetsMatching(TABLE, { suffix: " ", stat: "" })], []);
+});
+
+test("suffixNames and suffixStats list what is known, sorted and unique", () => {
+  assert.deepEqual(suffixNames(TABLE), ["of the Bear", "of the Defender"]);
+  assert.deepEqual(suffixStats(TABLE), ["Armor", "Defense", "Stamina", "Strength"]);
 });

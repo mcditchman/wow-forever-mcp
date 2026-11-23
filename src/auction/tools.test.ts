@@ -10,6 +10,7 @@ import { AuctionStore, type CaptureMeta } from "./store.js";
 import {
   characterArg,
   findAuctionDeals,
+  findGearBySuffix,
   gameImporter,
   getItemPrices,
   getPriceHistory,
@@ -197,7 +198,7 @@ test("every registered auction tool records its use; get_auction_houses reports 
   const { deps, store } = setup();
   const handlers = new Map<string, (a: any) => Promise<unknown>>();
   registerAuctionTools(((name: string, _d: string, _s: unknown, run: (a: any) => Promise<unknown>) => void handlers.set(name, run)) as any, { ...deps, platform: "linux" });
-  for (const name of ["get_item_prices", "get_price_history", "find_auction_deals", "get_auction_houses", "plan_profession_leveling", "find_crafting_profit", "get_sales_record"]) {
+  for (const name of ["get_item_prices", "get_price_history", "find_auction_deals", "find_gear_by_suffix", "get_auction_houses", "plan_profession_leveling", "find_crafting_profit", "get_sales_record"]) {
     assert.ok(handlers.has(name), name);
   }
   assert.equal(store.getMeta("last_tool_use"), undefined);
@@ -757,4 +758,117 @@ test("price tools name gear versions by suffix and take a suffixed item name", a
   assert.equal(none.items[0].variants.length, 3);
   const hNone: any = await getPriceHistory(deps, { item: "Copper Bar of the Whale", house: 113 });
   assert.ok(hNone.notes.includes('no "of the Whale" version of this item has been seen; showing every version'), JSON.stringify(hNone.notes));
+});
+
+// ---- Gear by suffix ----
+
+const GEAR_SUFFIXES = {
+  "12754": { name: "of the Defender", item: 9897, stats: { Stamina: 12, Defense: 5, "Spell Power": 6 } },
+  "12760": { name: "of Defense", item: 9897, stats: { Defense: 7 } },
+  "12718": { name: "of the Eagle", item: 9897, stats: { Intellect: 11, Stamina: 11 } },
+  "12770": { name: "of Fire Protection", item: 9897, stats: { ITEM_MOD_FIRE_RESISTANCE_SHORT: 7 } },
+};
+
+/** A Blizzard main snapshot of house 113 at `at`, each key with a one-step ladder [price, quantity]. */
+function gearSnap(store: AuctionStore, at: number, steps: Record<string, [number, number]>) {
+  const keys = Object.keys(steps);
+  store.saveSnapshot(113, "main", at, {
+    items: keys.map((k) => ({ itemKey: k, itemId: parseInt(k, 10), low: steps[k][0], median: steps[k][0], quantity: steps[k][1], listings: 1 })),
+    ladders: new Map(keys.map((k) => [k, [{ price: steps[k][0], quantity: steps[k][1] }]])),
+  });
+}
+
+function gearSetup() {
+  const s = setup();
+  s.store.setMeta("suffix_names", JSON.stringify(GEAR_SUFFIXES));
+  gearSnap(s.store, Date.now() - 38 * MIN, {
+    "9897:12754": [50_000, 1],
+    "10058:12754": [30_000, 2],
+    "10058:12760": [20_000, 1],
+    "10058:12718": [1_000, 1],
+    "10059:12770": [4_000, 1],
+    "10060": [10, 1],
+  });
+  return s;
+}
+
+test("find_gear_by_suffix lists the cheapest versions with a suffix across items, cheapest first", async () => {
+  const { deps } = gearSetup();
+  const r: any = await findGearBySuffix(deps, { suffix: "of the Defender", house: 113 });
+  assert.deepEqual(r.house, { id: 113, name: "Horde Auction House" });
+  assert.deepEqual(r.suffixes, ["of the Defender"]);
+  assert.equal(r.listed_versions, 2);
+  assert.match(r.prices_from, /^Blizzard snapshot, 38 min ago$/);
+  assert.deepEqual(r.results, [
+    { name: "Copper Bar", id: 10058, variant: "of the Defender (Defense, Spell Power, Stamina)", price: fmt.money(30_000), quantity_at_price: 2 },
+    { name: "Copper Bar", id: 9897, variant: "of the Defender (Defense +5, Spell Power +6, Stamina +12)", price: fmt.money(50_000), quantity_at_price: 1 },
+  ]);
+  const bare: any = await findGearBySuffix(deps, { suffix: "defender", house: 113 });
+  assert.equal(bare.listed_versions, 2);
+});
+
+test("find_gear_by_suffix finds versions by a stat they add, with a price cap and a limit", async () => {
+  const { deps } = gearSetup();
+  const r: any = await findGearBySuffix(deps, { stat: "defense", house: 113 });
+  assert.deepEqual(r.suffixes, ["of Defense", "of the Defender"]);
+  assert.deepEqual(r.results.map((x: any) => [x.id, x.price]), [[10058, fmt.money(20_000)], [10058, fmt.money(30_000)], [9897, fmt.money(50_000)]]);
+  const capped: any = await findGearBySuffix(deps, { stat: "Defense", max_price_copper: 30_000, limit: 1, house: 113 });
+  assert.equal(capped.listed_versions, 2);
+  assert.deepEqual(capped.results.map((x: any) => x.variant), ["of Defense (Defense)"]);
+  const both: any = await findGearBySuffix(deps, { suffix: "of the Defender", stat: "Spell Power", house: 113 });
+  assert.deepEqual(both.results.map((x: any) => x.id), [10058, 9897]);
+  // A stat the game named only by its key is found by its name.
+  const fire: any = await findGearBySuffix(deps, { stat: "Fire Resistance", house: 113 });
+  assert.deepEqual(fire.results.map((x: any) => x.variant), ["of Fire Protection (Fire Resistance)"]);
+  const none: any = await findGearBySuffix(deps, { stat: "Defense", max_price_copper: 100, house: 113 });
+  assert.deepEqual(none.results, []);
+  assert.equal(none.note, "none of these versions is listed at or below max_price_copper");
+});
+
+test("find_gear_by_suffix uses the cheapest-price capture: unknown quantity and the listed-in-all count", async () => {
+  const { deps, store } = gearSetup();
+  const now = Date.now();
+  cheapestCapture(store, now, 2, { "9897:12754": [25_000, 3] });
+  const r: any = await findGearBySuffix(deps, { suffix: "of the Defender", house: 113 });
+  assert.match(r.prices_from, /^cheapest prices from searches by Not, 2 min ago/);
+  assert.deepEqual(r.results[0], {
+    name: "Copper Bar",
+    id: 9897,
+    variant: "of the Defender (Defense +5, Spell Power +6, Stamina +12)",
+    price: fmt.money(25_000),
+    quantity_at_price: "unknown",
+    listed_in_all: 3,
+  });
+  assert.equal(r.results[1].id, 10058);
+});
+
+test("find_gear_by_suffix explains a missing query, unknown names, an empty table and no data", async () => {
+  const { deps } = gearSetup();
+  assert.match(((await findGearBySuffix(deps, { house: 113 })) as any).error, /^Provide suffix/);
+  const unknown: any = await findGearBySuffix(deps, { suffix: "of the Banana", house: 113 });
+  assert.equal(unknown.status, 'no known suffix named "of the Banana"');
+  assert.deepEqual(unknown.known_suffixes, ["of Defense", "of Fire Protection", "of the Defender", "of the Eagle"]);
+  assert.equal(unknown.known_stats, undefined);
+  const stat: any = await findGearBySuffix(deps, { suffix: "of the Eagle", stat: "Defense", house: 113 });
+  assert.equal(stat.status, 'no known suffix named "of the Eagle" adds Defense');
+  assert.ok(stat.known_stats.includes("Fire Resistance"), JSON.stringify(stat.known_stats));
+  const empty: any = await findGearBySuffix(setup().deps, { suffix: "of the Defender", house: 113 });
+  assert.equal(empty.status, "no suffix names learned yet");
+  const fresh = setup();
+  fresh.store.setMeta("suffix_names", JSON.stringify(GEAR_SUFFIXES));
+  assert.equal(((await findGearBySuffix(fresh.deps, { suffix: "of the Defender", house: 113 })) as any).status, "no data yet");
+});
+
+test("find_gear_by_suffix is registered and looks up the whole-house overlay once", async () => {
+  const { deps, store } = gearSetup();
+  const s = store as unknown as { overlay: (house: number, keys: string[] | undefined, sources: unknown) => unknown };
+  const orig = s.overlay;
+  let whole = 0;
+  s.overlay = function (this: unknown, house, keys, sources) {
+    if (keys === undefined) whole++;
+    return orig.call(this, house, keys, sources);
+  };
+  const r = await handlersFor(deps)("find_gear_by_suffix", { suffix: "of the Defender", house: 113 });
+  assert.equal(r.listed_versions, 2);
+  assert.equal(whole, 1);
 });

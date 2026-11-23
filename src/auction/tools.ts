@@ -13,7 +13,16 @@ import type { RecipeBook } from "./recipes.js";
 import { LAST_SKIPS, changedSaveFiles, findSaveFiles, importGameScans } from "./gameImport.js";
 import type { AuctionStore, CheapestOverlay, PriceSource } from "./store.js";
 import { LEFT_LABEL } from "./leftAh.js";
-import { keysWithSuffix, loadSuffixes, splitSuffix, variantLabel, type SuffixTable } from "./suffixes.js";
+import {
+  bonusSetsMatching,
+  keysWithSuffix,
+  loadSuffixes,
+  splitSuffix,
+  suffixNames,
+  suffixStats,
+  variantLabel,
+  type SuffixTable,
+} from "./suffixes.js";
 import { noteToolUse } from "./schedule.js";
 import { backgroundJobStatus, nextPricesExpected } from "./tray.js";
 
@@ -478,6 +487,82 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
   return out;
 }
 
+export interface GearSearchArgs extends HouseArgs {
+  suffix?: string;
+  stat?: string;
+  max_price_copper?: number;
+  limit?: number;
+}
+
+/**
+ * The cheapest listed gear versions, across all items, whose suffix is `suffix` and/or adds `stat`: one row per
+ * version (item + bonus set) at its lowest current price, cheapest first. Reads the house's current ladders with
+ * the capture overlay, like find_auction_deals.
+ */
+export async function findGearBySuffix(deps: AuctionDeps, args: GearSearchArgs): Promise<unknown> {
+  const suffix = args.suffix?.trim() || undefined;
+  const stat = args.stat?.trim() || undefined;
+  if (!suffix && !stat) return { error: "Provide suffix (e.g. 'of the Defender'), stat (e.g. 'Defense'), or both." };
+  const house = await pickHouse(deps, args);
+  if ("error" in house) return house;
+  const { store, items } = deps;
+  const houseOut = { id: house.id, name: house.name };
+  const suffixes = loadSuffixes(store);
+  if (suffixes.size === 0) {
+    return {
+      house: houseOut,
+      status: "no suffix names learned yet",
+      note: "The addon learns them in game, from a full AH scan or /wf suffixes; the next tool call imports them.",
+    };
+  }
+  const sets = bonusSetsMatching(suffixes, { suffix, stat });
+  if (sets.size === 0) {
+    return {
+      house: houseOut,
+      status: `no known suffix${suffix ? ` named "${suffix}"` : ""}${stat ? ` adds ${stat}` : ""}`,
+      ...(suffix ? { known_suffixes: suffixNames(suffixes) } : {}),
+      ...(stat ? { known_stats: suffixStats(suffixes) } : {}),
+    };
+  }
+  const last = store.lastObservation(house.id);
+  if (last === undefined) return { house: houseOut, status: "no data yet" };
+  const now = Date.now();
+  const limit = args.limit ?? 20;
+  const overlay = store.cheapestOverlay(house.id); // once per call: the ladders, listed-in-all counts and prices_from
+  const hits: { key: string; itemId: number; price: number; quantity: number | "unknown" }[] = [];
+  for (const [key, ladder] of store.allLadders(house.id, overlay)) {
+    const at = key.indexOf(":");
+    if (at < 0 || ladder.length === 0 || !sets.has(key.slice(at + 1))) continue;
+    const step = ladder[0];
+    if (args.max_price_copper !== undefined && step.price > args.max_price_copper) continue;
+    hits.push({ key, itemId: Number(key.slice(0, at)), price: step.price, quantity: step.unknown ? "unknown" : step.quantity });
+  }
+  hits.sort((a, b) => a.price - b.price || a.key.localeCompare(b.key));
+  const top = hits.slice(0, limit);
+  const names = await items.names([...new Set(top.map((h) => h.itemId))]);
+  const out: Record<string, unknown> = {
+    house: houseOut,
+    as_of: iso(last),
+    prices_from: pricesFrom(store, house.id, now, overlay),
+    next_blizzard_prices: nextBlizzardPrices(store, house.id, now),
+    suffixes: [...new Set([...sets].map((s) => suffixes.get(s)!.name || `bonus ${s}`))].sort(),
+    listed_versions: hits.length,
+    results: top.map((h) => {
+      const listedInAll = overlay.rows.get(h.key)?.totalQty;
+      return {
+        name: names.get(h.itemId) ?? `item ${h.itemId}`,
+        id: h.itemId,
+        variant: variantLabel(h.key, suffixes),
+        price: fmt.money(h.price),
+        quantity_at_price: h.quantity,
+        ...(listedInAll !== undefined ? { listed_in_all: listedInAll } : {}),
+      };
+    }),
+  };
+  if (hits.length === 0) out.note = args.max_price_copper === undefined ? "none of these versions is listed now" : "none of these versions is listed at or below max_price_copper";
+  return out;
+}
+
 export const houseShape = {
   house: z
     .union([z.string(), z.number()])
@@ -543,6 +628,19 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
       ...houseShape,
     },
     async (a) => findAuctionDeals(deps, a),
+  );
+
+  tool(
+    "find_gear_by_suffix",
+    "Cheapest gear listed now with a given suffix ('of the Defender') or a suffix that adds a given stat ('Defense'), across all items: name, version (suffix and its stats), price, quantity at that price, cheapest first. Stat amounts depend on the item, so a version shows amounts only on the item the addon read them on. Suffix names and stats are those the addon has learned. Can't filter by armor type or slot yet.",
+    {
+      suffix: z.string().optional().describe("Suffix name, e.g. 'of the Defender' (or just 'Defender')"),
+      stat: z.string().optional().describe("A stat the suffix adds, e.g. 'Defense', 'Spell Power', 'Fire Resistance'"),
+      max_price_copper: z.number().int().min(0).optional().describe("Price cap in copper"),
+      limit: z.number().int().min(1).optional().describe("Max rows (default 20)"),
+      ...houseShape,
+    },
+    async (a) => findGearBySuffix(deps, a),
   );
 
   tool(
