@@ -20,13 +20,28 @@ export type SuffixTable = Map<string, SuffixInfo>;
 
 const BONUS_SET = /^\d+(\.\d+)*$/;
 
+/**
+ * A stat's display name. The game sometimes hands the addon its unlocalized key instead
+ * ("ITEM_MOD_FIRE_RESISTANCE_SHORT"): that becomes "Fire Resistance". Other names are unchanged.
+ */
+export function statName(raw: string): string {
+  const m = /^ITEM_MOD_(.+?)(?:_SHORT)?$/.exec(raw);
+  if (!m) return raw;
+  return m[1]
+    .toLowerCase()
+    .split("_")
+    .filter(Boolean)
+    .map((w) => w[0].toUpperCase() + w.slice(1))
+    .join(" ");
+}
+
 /** A save-file entry checked: null when it has neither a name nor a stat. */
 export function checkSuffix(raw: GameSuffixRecord): SuffixInfo | null {
   const name = typeof raw.name === "string" ? raw.name.trim() : "";
   const stats: Record<string, number> = {};
   if (raw.stats !== null && typeof raw.stats === "object") {
     for (const [k, v] of Object.entries(raw.stats as Record<string, unknown>)) {
-      if (typeof v === "number" && Number.isFinite(v) && v !== 0 && k) stats[k] = v;
+      if (typeof v === "number" && Number.isFinite(v) && v !== 0 && k) stats[statName(k)] = v;
     }
   }
   if (!name && Object.keys(stats).length === 0) return null;
@@ -106,6 +121,38 @@ export function splitSuffix(input: string, suffixes: SuffixTable): { base: strin
   }
   if (!best) return undefined;
   return { base: text.slice(0, text.length - best.length - 1).trim(), suffix: best };
+}
+
+const words = (s: string) => s.trim().toLowerCase().replace(/\s+/g, " ");
+/** "of the Defender", "the defender" and "Defender" alike: "defender". */
+const bareSuffix = (s: string) => words(s).replace(/^(of )?(the )?/, "");
+
+/**
+ * The bonus sets (as in variant keys) whose suffix is named `suffix` ("of the Defender", or just
+ * "Defender") and that add `stat` ("Defense"), both case-insensitive. Either may be left out; with
+ * neither, nothing matches.
+ */
+export function bonusSetsMatching(suffixes: SuffixTable, q: { suffix?: string; stat?: string }): Set<string> {
+  const out = new Set<string>();
+  const wantName = q.suffix?.trim() ? bareSuffix(q.suffix) : undefined;
+  const wantStat = q.stat?.trim() ? words(q.stat) : undefined;
+  if (wantName === undefined && wantStat === undefined) return out;
+  for (const [set, info] of suffixes) {
+    if (wantName !== undefined && (!info.name || bareSuffix(info.name) !== wantName)) continue;
+    if (wantStat !== undefined && !Object.keys(info.stats).some((s) => words(s) === wantStat)) continue;
+    out.add(set);
+  }
+  return out;
+}
+
+/** Every known suffix name, sorted. */
+export function suffixNames(suffixes: SuffixTable): string[] {
+  return [...new Set([...suffixes.values()].map((i) => i.name).filter(Boolean))].sort();
+}
+
+/** Every stat a known suffix adds, sorted. */
+export function suffixStats(suffixes: SuffixTable): string[] {
+  return [...new Set([...suffixes.values()].flatMap((i) => Object.keys(i.stats)))].sort();
 }
 
 /** The keys among `keys` whose suffix name is `suffix` (case-insensitive). */

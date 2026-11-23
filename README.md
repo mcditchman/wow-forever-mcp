@@ -67,6 +67,7 @@ The price, deal and profession tools (every auction tool except `get_auction_hou
 | `get_item_prices` | Current lowest price, median and quantity for items (ids or names), with 7- and 30-day medians and how today compares | "What's Copper Bar going for, and is that normal?" |
 | `get_price_history` | Hourly or daily price series for one item, with min, max and trend | "How has Peacebloom moved over the last week?" |
 | `find_auction_deals` | Current listings priced well below the 7-day median (default 30% below); `flip` also shows resale value after the 5% cut | "Anything on the auction house worth flipping right now?" |
+| `find_gear_by_suffix` | The cheapest gear listed now with a suffix (`of the Defender`) or a suffix that adds a stat (`Defense`), across all items, cheapest first; optional `max_price_copper`. Needs the suffix names the addon learns (see [Live prices from in game](#live-prices-from-in-game)) | "What's the cheapest of the Defender gear?" |
 | `plan_profession_leveling` | A full route from your current skill to a target: crafting steps, shopping list, total cost, buy-bars-vs-smelt-ore for miners | "Plan my Blacksmithing from 125 to 150 at the lowest cost." |
 | `find_crafting_profit` | Your known recipes ranked by profit: product price after the AH cut minus current reagent cost | "Which of my Blacksmithing recipes make money right now?" |
 
@@ -120,6 +121,8 @@ Commands: `/wf` (window), `/wf status`, `/wf cheap`, `/wf scan`, `/wf send`, `/w
 - **`/wf suffixes [from-to] [item id]`.** It reads every bonus id in a range on one item, 12700-12800 on Jazeraint Chestguard (9897) by default, at most 2,000 ids at a time. This finds suffixes nobody has listed. Typing it again while it runs stops it.
 
 Then `/wf send` so Claude gets the table. `/wf status` shows how many versions have names.
+
+`find_gear_by_suffix` searches every current listing by suffix name or by a stat a suffix adds, such as "cheapest gear with Defense". It can't filter by armor type or slot yet: Blizzard's item data has fewer than 1 in 20 of the random-suffix items, so the type has to come from the addon.
 
 **How scans reach Claude.** On Windows the tray watches the save file and imports within seconds, logging "Imported in-game scan" or "Imported in-game cheapest prices". Every auction tool also imports new data when you call it, so this works without the tray, and on macOS and Linux. Anything you haven't sent is written to disk at the next reload or logout and imported then. Tool output says where prices came from: "in-game scan by <character>, n min ago", "Blizzard snapshot, n min ago", or, for cheapest captures, "cheapest prices from searches by <character>, n min ago; other prices from ..." (it says so when another addon's scan was the source). Prices from cheapest captures show the quantity as unknown, with how many are listed in all. Price history and the usual price still come from Blizzard's hourly data and full scans. `get_auction_houses` shows `last_game_scan` for each house, plus a `game_scans` block with `wow_dir`, `save_files` and `recent_skips`.
 
