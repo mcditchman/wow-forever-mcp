@@ -749,4 +749,12 @@ test("price tools name gear versions by suffix and take a suffixed item name", a
   assert.equal(one.items[0].low, fmt.money(300));
   const h: any = await getPriceHistory(deps, { item: "copper bar OF THE OWL", house: 113 });
   assert.ok(h.notes.some((n: string) => n.startsWith('showing variant "of the Owl (Intellect)"')), JSON.stringify(h.notes));
+  const missing: any = await getItemPrices(deps, { items: ["Copper Bar of the Owl"], house: 113 });
+  assert.equal(missing.items[0].note, undefined); // of the Owl is listed
+  store.setMeta("suffix_names", JSON.stringify({ "12742": { name: "of the Bear", stats: {} }, "12799": { name: "of the Whale", stats: {} } }));
+  const none: any = await getItemPrices(deps, { items: ["Copper Bar of the Whale"], house: 113 });
+  assert.equal(none.items[0].note, 'no "of the Whale" version of this item has been seen; showing every version');
+  assert.equal(none.items[0].variants.length, 3);
+  const hNone: any = await getPriceHistory(deps, { item: "Copper Bar of the Whale", house: 113 });
+  assert.ok(hNone.notes.includes('no "of the Whale" version of this item has been seen; showing every version'), JSON.stringify(hNone.notes));
 });

@@ -20,13 +20,28 @@ export type SuffixTable = Map<string, SuffixInfo>;
 
 const BONUS_SET = /^\d+(\.\d+)*$/;
 
+/** A game constant: a stat the client had no text for ("ITEM_MOD_ARCANE_RESISTANCE_SHORT"). */
+const RAW_STAT = /^[A-Z0-9_]+$/;
+
+/** "ITEM_MOD_ARCANE_RESISTANCE_SHORT" -> "Arcane Resistance"; readable names are kept as they are. */
+export function statName(k: string): string {
+  if (!RAW_STAT.test(k)) return k;
+  const words = k.replace(/^ITEM_MOD_/, "").replace(/_SHORT$/, "").split("_").filter(Boolean);
+  return words.map((w) => w.charAt(0) + w.slice(1).toLowerCase()).join(" ") || k;
+}
+
 /** A save-file entry checked: null when it has neither a name nor a stat. */
 export function checkSuffix(raw: GameSuffixRecord): SuffixInfo | null {
   const name = typeof raw.name === "string" ? raw.name.trim() : "";
   const stats: Record<string, number> = {};
   if (raw.stats !== null && typeof raw.stats === "object") {
-    for (const [k, v] of Object.entries(raw.stats as Record<string, unknown>)) {
-      if (typeof v === "number" && Number.isFinite(v) && v !== 0 && k) stats[k] = v;
+    // Readable names first, so a game constant that means the same stat is dropped, not added twice
+    // (the game reports resistances both as "Arcane Resistance" and as ITEM_MOD_ARCANE_RESISTANCE_SHORT).
+    const entries = Object.entries(raw.stats as Record<string, unknown>).sort(([a], [b]) => Number(RAW_STAT.test(a)) - Number(RAW_STAT.test(b)));
+    for (const [k, v] of entries) {
+      if (typeof v !== "number" || !Number.isFinite(v) || v === 0 || !k) continue;
+      const s = statName(k);
+      if (!(s in stats)) stats[s] = v;
     }
   }
   if (!name && Object.keys(stats).length === 0) return null;
@@ -93,7 +108,7 @@ export function variantLabel(key: string, suffixes: SuffixTable): string {
 
 /**
  * "Jazeraint Chestguard of the Defender" -> the base name and the suffix, when the input ends with a
- * known suffix name (the longest that fits, case-insensitive). Undefined otherwise.
+ * known suffix name (the longest that fits, case-insensitive; `suffix` as the table spells it). Undefined otherwise.
  */
 export function splitSuffix(input: string, suffixes: SuffixTable): { base: string; suffix: string } | undefined {
   const text = input.trim();
@@ -102,7 +117,7 @@ export function splitSuffix(input: string, suffixes: SuffixTable): { base: strin
   for (const { name } of suffixes.values()) {
     if (!name) continue;
     const n = name.toLowerCase();
-    if (lower.length > n.length + 1 && lower.endsWith(" " + n) && (!best || n.length > best.length)) best = n;
+    if (lower.length > n.length + 1 && lower.endsWith(" " + n) && (!best || n.length > best.length)) best = name;
   }
   if (!best) return undefined;
   return { base: text.slice(0, text.length - best.length - 1).trim(), suffix: best };

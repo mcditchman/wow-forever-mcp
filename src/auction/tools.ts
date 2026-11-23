@@ -253,11 +253,15 @@ export async function resolveItems(deps: AuctionDeps, inputs: ItemInput[], suffi
   return out;
 }
 
-/** An item's keys, narrowed to the asked-for suffix when there is one and the item has it listed. */
-function keysFor(keys: string[], r: { suffix?: string }, suffixes: SuffixTable): string[] {
-  if (!r.suffix) return keys;
+/**
+ * An item's keys, narrowed to the asked-for suffix when there is one. When no version with that suffix
+ * has been seen, all keys come back with a note saying so.
+ */
+function keysFor(keys: string[], r: { suffix?: string }, suffixes: SuffixTable): { keys: string[]; note?: string } {
+  if (!r.suffix) return { keys };
   const narrowed = keysWithSuffix(keys, r.suffix, suffixes);
-  return narrowed.length ? narrowed : keys;
+  if (narrowed.length) return { keys: narrowed };
+  return { keys, note: `no "${r.suffix}" version of this item has been seen; showing every version` };
 }
 export const pct = (now: number, then: number | undefined) =>
   then ? `${now >= then ? "+" : ""}${Math.round(((now - then) / then) * 100)}%` : undefined;
@@ -285,7 +289,7 @@ export async function getItemPrices(deps: AuctionDeps, args: ItemPricesArgs): Pr
   const suffixes = loadSuffixes(store);
   const label = (k: string) => variantLabel(k, suffixes);
   const resolvedItems = await resolveItems(deps, inputs, suffixes);
-  const perItem = resolvedItems.map((r) => ("id" in r ? { id: r.id, keys: keysFor(store.itemKeysForItem(house.id, r.id), r, suffixes) } : undefined));
+  const perItem = resolvedItems.map((r) => ("id" in r ? { id: r.id, ...keysFor(store.itemKeysForItem(house.id, r.id), r, suffixes) } : undefined));
   const sells = await sellsFor(
     deps,
     house.id,
@@ -298,7 +302,8 @@ export async function getItemPrices(deps: AuctionDeps, args: ItemPricesArgs): Pr
       continue;
     }
     const name = await items.name(r.id);
-    const keys = perItem[n]!.keys;
+    const { keys, note } = perItem[n]!;
+    const noted = note ? { note } : {};
     const latest = store.latest(house.id, keys);
     if (latest.size === 0) {
       results.push({
@@ -306,6 +311,7 @@ export async function getItemPrices(deps: AuctionDeps, args: ItemPricesArgs): Pr
         id: r.id,
         status: "no data yet for this item",
         collecting_since: first === undefined ? null : iso(first),
+        ...noted,
       });
       continue;
     }
@@ -328,10 +334,10 @@ export async function getItemPrices(deps: AuctionDeps, args: ItemPricesArgs): Pr
     if (rows.length === 1) {
       const { variant, ...flat } = rows[0];
       // One row of a gear version (a suffix asked for, or the only version listed) still says which.
-      results.push({ name, id: r.id, ...(variant !== "base" ? { variant } : {}), ...flat });
+      results.push({ name, id: r.id, ...(variant !== "base" ? { variant } : {}), ...flat, ...noted });
     } else {
       const listed = [...latest.values()].filter((l) => l.listedNow).map((l) => l.low);
-      results.push({ name, id: r.id, variants: rows, all_variants: { low: listed.length ? fmt.money(Math.min(...listed)) : null } });
+      results.push({ name, id: r.id, ...noted, variants: rows, all_variants: { low: listed.length ? fmt.money(Math.min(...listed)) : null } });
     }
   }
   return { house: houseOut, prices_from: source, next_blizzard_prices: nextBlizzardPrices(store, house.id, now), items: results };
@@ -367,9 +373,10 @@ export async function getPriceHistory(deps: AuctionDeps, args: PriceHistoryArgs)
     };
   }
   const wanted = keysFor(keys, r, suffixes);
-  const key = wanted.includes(String(r.id)) ? String(r.id) : wanted[0];
+  const key = wanted.keys.includes(String(r.id)) ? String(r.id) : wanted.keys[0];
   const pts = store.history(house.id, key, Date.now() - days * DAY, granularity);
   const notes: string[] = [];
+  if (wanted.note) notes.push(wanted.note);
   if (cfg.hourlyDays > 0 && days > cfg.hourlyDays) notes.push(`hourly data is kept for ${cfg.hourlyDays} days`);
   if (keys.length > 1) {
     notes.push(`showing variant "${label(key)}"; other variants: ${keys.filter((k) => k !== key).map(label).join(", ")}`);

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkSuffix, keysWithSuffix, loadSuffixes, mergeSuffixes, splitSuffix, variantLabel, type SuffixInfo, type SuffixTable } from "./suffixes.js";
+import { checkSuffix, statName, keysWithSuffix, loadSuffixes, mergeSuffixes, splitSuffix, variantLabel, type SuffixInfo, type SuffixTable } from "./suffixes.js";
 
 /** A stand-in for the store's meta. */
 function metaStore(initial: Record<string, string> = {}) {
@@ -49,8 +49,8 @@ test("variantLabel names the suffix, with amounts only on the item they were rea
 });
 
 test("splitSuffix finds a known suffix at the end of a name", () => {
-  assert.deepEqual(splitSuffix("Jazeraint Chestguard of the Defender", TABLE), { base: "Jazeraint Chestguard", suffix: "of the defender" });
-  assert.deepEqual(splitSuffix("  jazeraint chestguard OF THE BEAR ", TABLE), { base: "jazeraint chestguard", suffix: "of the bear" });
+  assert.deepEqual(splitSuffix("Jazeraint Chestguard of the Defender", TABLE), { base: "Jazeraint Chestguard", suffix: "of the Defender" });
+  assert.deepEqual(splitSuffix("  jazeraint chestguard OF THE BEAR ", TABLE), { base: "jazeraint chestguard", suffix: "of the Bear" });
   assert.equal(splitSuffix("Jazeraint Chestguard", TABLE), undefined);
   assert.equal(splitSuffix("of the Bear", TABLE), undefined);
 });
@@ -59,4 +59,14 @@ test("keysWithSuffix keeps every version with that name", () => {
   const keys = ["9897", "9897:12718", "9897:12719", "9897:12720"];
   assert.deepEqual(keysWithSuffix(keys, "of the bear", TABLE), ["9897:12719", "9897:12720"]);
   assert.deepEqual(keysWithSuffix(keys, "of the owl", TABLE), []);
+});
+
+test("raw stat constants read as words, and a resistance reported twice counts once", () => {
+  assert.equal(statName("ITEM_MOD_ARCANE_RESISTANCE_SHORT"), "Arcane Resistance");
+  assert.equal(statName("RESISTANCE0_NAME"), "Resistance0 Name");
+  assert.equal(statName("Stamina"), "Stamina");
+  assert.deepEqual(checkSuffix({ name: "of Arcane Protection", stats: { ITEM_MOD_ARCANE_RESISTANCE_SHORT: 11, "Arcane Resistance": 11, Stamina: 11 } })?.stats, {
+    "Arcane Resistance": 11, Stamina: 11,
+  });
+  assert.deepEqual(checkSuffix({ stats: { ITEM_MOD_NATURE_RESISTANCE_SHORT: 9 } })?.stats, { "Nature Resistance": 9 });
 });
