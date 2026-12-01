@@ -47,7 +47,7 @@ The server reads `.env` from the project root, whatever working directory it's s
 | `find_quest` / `get_quest` | Quest search by name/zone; quest level, objectives, giver coordinates, chain, rewards |
 | `get_npc` | NPC level, location and coordinates, drops with rates, quests it gives |
 | `search_spells` / `get_recipe` | Spell ids; recipe reagents |
-| `lookup_fan_db` | One ZugZugDB record (objects such as ore and herb nodes, spells, item sets) |
+| `lookup_fan_db` | One EverlookDB record (objects such as ore and herb nodes, spells) |
 | `get_rulesets` | Rulesets (WoW Forever's replacement for realms) |
 | `blizzard_api_get` | Raw GET for anything else |
 
@@ -164,6 +164,7 @@ Set these in `.env` (see `.env.example`). Restart Claude after editing, because 
 | `AH_DAILY_DAYS` | `0` | Days of daily rollups kept (0 = forever) | About 1 MB per day with `auto`, growing until you set a cap |
 | `AH_POLL_MINUTES` | `15` | Minutes between checks for new data (1 to 1440) | None. Unchanged checks cost nothing; shorter just notices changes sooner |
 | `AH_DB_PATH` | `.cache/auction.db` | Where the history database lives. A relative path is relative to this folder | None |
+| `EVERLOOK_API_KEY` | none | Free [EverlookDB key](https://everlookdb.com/api.html): 50 requests a second instead of 5 | None |
 
 ## Always-on collection
 
@@ -202,7 +203,7 @@ On any OS you can instead leave `npm run collect -- --watch` running in a termin
 ## Stop or uninstall
 
 1. **Pause:** set `AH_COLLECT=off` in `.env` and restart Claude. On Windows, also quit the tray app; on macOS and Linux, run `npm run unschedule` if you scheduled collection.
-2. **Delete history only:** `npm run reset-data` deletes `auction.db` (and its `-wal` / `-shm` files) after printing the path and size. `npm run reset-data -- --all` also clears the rest of `.cache/` (recipe cache, ZugZugDB page cache, quest index). Add `--dry-run` to preview. Close Claude and quit the tray app first, since Windows can't delete a database that's open. On macOS and Linux a scheduled job loses its usage record with the database, so it switches itself off at its next run; run `npm run schedule` again if you want it.
+2. **Delete history only:** `npm run reset-data` deletes `auction.db` (and its `-wal` / `-shm` files) after printing the path and size. `npm run reset-data -- --all` also clears the rest of `.cache/` (recipe cache, EverlookDB cache, quest index). Add `--dry-run` to preview. Close Claude and quit the tray app first, since Windows can't delete a database that's open. On macOS and Linux a scheduled job loses its usage record with the database, so it switches itself off at its next run; run `npm run schedule` again if you want it.
 3. **Remove completely:**
    - On Windows, use the tray's **Uninstall…** item. It removes the Startup shortcut and any old scheduled task, asks whether to delete the saved data, and lists what's left. `npm run unschedule` does the same, minus the data question.
    - On macOS and Linux, run `npm run unschedule` (if you scheduled it) **before** deleting the folder. A job whose folder is gone can't run, so it can't switch itself off either.
@@ -218,19 +219,20 @@ Nothing else is installed: no global packages, services or registry entries beyo
 
 - **House-to-set mapping is unconfirmed.** Which set of houses belongs to your ruleset isn't documented. `auto` collects all three houses of one market set, picked once for your default character's faction (the set whose house for that faction had the most listings) and kept, and says so in `get_auction_houses`. If the prices look wrong, compare one against what you see in game and set `AH_HOUSES` to specific ids.
 - **Sales data is partial.** Blizzard only exposes current listings, so market sell speed is an estimate (see [Sales record and sell speed](#sales-record-and-sell-speed)), and your own record only covers what the addon saw.
-- **The first leveling run per profession takes a few minutes.** Recipe skill-up levels come from ZugZugDB, which is rate-limited to one request every 2 seconds. The tool replies "loading", and later calls use the cache (30 days).
+- **The first leveling run per profession takes about a minute.** Each known recipe is fetched from Blizzard once. If that takes too long, the tool replies "loading", and later calls use the cache (30 days).
 - **Vendor reagent prices are estimates.** Reagents that only vendors sell (thread, flux and the like) are priced from an estimate, not from the auction house.
 - **History only exists from when you start collecting.** Deals and 7- and 30-day comparisons need days or weeks of data first.
 
 ## Game-data sources
 
 - **Blizzard API** (official): quest text and rewards, quest lists per zone, items, spells, recipes, auctions. It has no quest levels, givers, objectives, NPCs, drop tables or zone info.
-- **[ZugZugDB](https://zugzugdb.com)** (community fan site) fills those gaps. Lines marked *Classic data* or *vanilla reference* are patch 1.12 data not yet confirmed in Forever.
-  - This server only fetches single record pages (`/quest/{id}`, `/npc/{id}`, ...) when you ask about something, following the site's robots.txt and terms.
-  - It never touches `/api/` or `/search` and never walks through ids.
-  - Requests are spaced 2 seconds apart, per the site's crawl delay. If the site answers "too many requests", every request waits for its Retry-After (30 seconds when none is given).
+- **[EverlookDB](https://everlookdb.com)** (community fan database) fills those gaps: quest levels, givers and objectives, NPC levels, spawns and drops, zone level ranges, ore and herb nodes, and recipe skill-up levels. Lines marked ≈ are classic-db (Classic 1.12) estimates not yet confirmed in Forever.
+  - This server reads single records (`/quest/{id}.md`, `/npc/{id}.md`, ... and the object endpoints) when you ask about something, plus three whole-table downloads (spells, items, zones) for recipe skill levels, item names and zone ids.
+  - It never uses EverlookDB's search or query endpoints.
+  - An optional free key (`EVERLOOK_API_KEY`, sent as `X-API-Key`) raises the limit from 5 to 50 requests a second. If the site answers "too many requests", every request waits for its Retry-After (30 seconds when none is given).
   - Requests identify themselves with a User-Agent that names this repository.
-  - Pages are cached in `.cache/` for 24 hours (recipe and skill data for 30 days).
+  - Records are cached in `.cache/everlook/` for 24 hours and the tables for 7 days (recipe skill levels for 30 days). Downloaded data stays in `.cache/` and isn't redistributed.
+  - ZugZugDB was the source until December 2026, when its Cloudflare protection started blocking automated requests.
 - **Quest name search** uses an index built from Blizzard's own zone and category quest lists. It's built on first use (~3 s) and cached for 7 days.
 - Wowhead also has a WoW Forever section but blocks automated access, so it isn't used.
 
@@ -248,4 +250,4 @@ Character tools default to the character in `.env`. Pass `name` and `surname` to
 
 ## License
 
-MIT. See [LICENSE](LICENSE). World of Warcraft is a trademark of Blizzard Entertainment; this project is not affiliated with or endorsed by Blizzard or ZugZugDB.
+MIT. See [LICENSE](LICENSE). World of Warcraft is a trademark of Blizzard Entertainment; this project is not affiliated with or endorsed by Blizzard or EverlookDB.
