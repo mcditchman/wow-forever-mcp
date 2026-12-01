@@ -148,3 +148,32 @@ export function findEnchants(rows: EnchantRow[], q: EnchantQuery): { total: numb
   });
   return { total: hits.length, enchants };
 }
+
+/** EverlookDB's /api/v1/status as a short per-region summary; `region` (any case) keeps one region. */
+export function formatStatus(raw: any, region?: string): object | { error: string } {
+  let regions: any[] = Array.isArray(raw?.regions) ? raw.regions : [];
+  if (region?.trim()) {
+    const want = region.trim().toUpperCase();
+    const one = regions.filter((r) => String(r?.region ?? "").toUpperCase() === want);
+    if (!one.length) {
+      return { error: `EverlookDB has no status for region "${region.trim()}". Known: ${regions.map((r) => r?.region).filter(Boolean).join(", ")}.` };
+    }
+    regions = one;
+  }
+  return {
+    overall: raw?.pill?.kind,
+    newest_build: raw?.newest?.version,
+    ...(typeof raw?.updated === "number" ? { updated: new Date(raw.updated * 1000).toISOString() } : {}),
+    regions: regions.map((r) => {
+      const out: Record<string, unknown> = { region: r.region, status: r.kind, version: r.version };
+      const patch = r.new_build?.version ?? (typeof r.new_build === "string" ? r.new_build : undefined);
+      if (patch) out.patch_rolling_out = patch;
+      if (Array.isArray(r.groups_down) && r.groups_down.length) out.groups_down = r.groups_down;
+      if (r.auctions?.state) out.auctions = r.auctions.state;
+      const groups = (r.auctions?.groups ?? []).map((g: any) => ({ group: g.group, minutes_ago: g.minutes_ago, ...(g.stalled ? { stalled: true } : {}) }));
+      if (groups.length) out.auction_groups = groups;
+      return out;
+    }),
+    source: "https://everlookdb.com",
+  };
+}

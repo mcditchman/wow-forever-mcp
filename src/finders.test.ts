@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { EnchantRow, NpcRow } from "./everlook.js";
-import { findEnchants, findNpcs, parseReagents } from "./finders.js";
+import { findEnchants, findNpcs, formatStatus, parseReagents } from "./finders.js";
 
 const NPCS: NpcRow[] = [
   { id: 1, name: "Meilosh", zone: "Felwood", services: "quests, vendor, trainer", trains: "Tailoring", sells: "Leatherworking patterns, Tailoring patterns" },
@@ -57,4 +57,43 @@ test("find_enchants filters by slot, stat alias and skill", () => {
   assert.ok(!("error" in r));
   assert.deepEqual(r.enchants[0].skill, { orange: 15, yellow: 70, green: 90, gray: 110 });
   assert.deepEqual(r.enchants[0].reagents, [{ itemId: 10940, name: "Strange Dust", quantity: 1 }]);
+});
+
+const RAW = {
+  pill: { kind: "up", level: "green" },
+  updated: 1796129558,
+  newest: { version: "1.60.1.71139" },
+  regions: [
+    {
+      region: "US",
+      kind: "up",
+      level: "green",
+      version: "1.60.1.71139",
+      new_build: null,
+      groups_down: [],
+      auctions: { state: "fresh", groups: [{ group: "PvP ≈", minutes_ago: 26, stalled: false }] },
+    },
+    { region: "EU", kind: "down", level: "red", version: "1.60.1.71139", new_build: { version: "1.60.2.1" }, groups_down: ["PvP"], auctions: { state: "stalled", groups: [] } },
+  ],
+};
+
+test("formatStatus summarises each region", () => {
+  const r: any = formatStatus(RAW);
+  assert.equal(r.overall, "up");
+  assert.equal(r.updated, new Date(1796129558 * 1000).toISOString());
+  assert.equal(r.source, "https://everlookdb.com");
+  assert.deepEqual(r.regions[0], { region: "US", status: "up", version: "1.60.1.71139", auctions: "fresh", auction_groups: [{ group: "PvP ≈", minutes_ago: 26 }] });
+  assert.equal(r.regions[1].status, "down");
+  assert.equal(r.regions[1].patch_rolling_out, "1.60.2.1");
+  assert.deepEqual(r.regions[1].groups_down, ["PvP"]);
+});
+
+test("a region filter keeps one region", () => {
+  const r: any = formatStatus(RAW, "eu");
+  assert.equal(r.regions.length, 1);
+  assert.equal(r.regions[0].region, "EU");
+});
+
+test("unknown region says so", () => {
+  assert.deepEqual(formatStatus(RAW, "kr"), { error: 'EverlookDB has no status for region "kr". Known: US, EU.' });
 });

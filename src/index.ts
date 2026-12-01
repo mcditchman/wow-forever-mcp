@@ -9,7 +9,7 @@ import { BlizzardApiError, BlizzardClient, characterSlug, type Region } from "./
 import * as fmt from "./format.js";
 import { EVERLOOK_TYPES, EverlookDb } from "./everlook.js";
 import { zoneFanPage } from "./zoneGuide.js";
-import { findNpcs } from "./finders.js";
+import { findNpcs, formatStatus } from "./finders.js";
 import { QuestIndex } from "./questIndex.js";
 import { loadAuctionConfig, parseCharacters, type AuctionConfig } from "./auction/config.js";
 import { spawnCollectorWorker, startCollector, WorkerCollector } from "./auction/collector.js";
@@ -368,6 +368,13 @@ tool(
     limit: z.number().int().min(1).max(100).optional().describe("Default 25"),
   },
   async (a) => findNpcs(await fanDb.table("npcs"), a),
+);
+
+tool(
+  "get_server_status",
+  "WoW Forever server status per region from EverlookDB: up/down, patch rolling out, client build, and how fresh Blizzard's auction data is.",
+  { region: z.string().optional().describe('Region, e.g. "us" or "eu" (default: all)') },
+  async (a) => formatStatus(await fanDb.status(), a.region),
 );
 
 tool(
