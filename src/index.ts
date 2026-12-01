@@ -8,6 +8,7 @@ import { z } from "zod";
 import { BlizzardApiError, BlizzardClient, characterSlug, type Region } from "./blizzard.js";
 import * as fmt from "./format.js";
 import { FAN_DB_TYPES, FanDb } from "./fandb.js";
+import { EverlookDb } from "./everlook.js";
 import { QuestIndex } from "./questIndex.js";
 import { loadAuctionConfig, parseCharacters, type AuctionConfig } from "./auction/config.js";
 import { spawnCollectorWorker, startCollector, WorkerCollector } from "./auction/collector.js";
@@ -39,6 +40,7 @@ const DEFAULT_SURNAME = process.env.WOW_CHARACTER_SURNAME?.trim();
 const api = new BlizzardClient(BLIZZARD_CLIENT_ID, BLIZZARD_CLIENT_SECRET, REGION, LOCALE);
 const CACHE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", ".cache");
 const fanDb = new FanDb(resolve(CACHE_DIR, "zugzugdb"));
+const everlook = new EverlookDb(resolve(CACHE_DIR, "everlook"), process.env.EVERLOOK_API_KEY?.trim() || undefined);
 const questIndex = new QuestIndex(api, CACHE_DIR);
 
 const server = new McpServer({ name: "wow-forever", version: "0.1.0" });
@@ -468,7 +470,7 @@ try {
     fanDb,
     cacheDir: CACHE_DIR,
     items: new ItemNames(api, CACHE_DIR, fanDb),
-    recipes: new RecipeBook(api, fanDb, CACHE_DIR),
+    recipes: new RecipeBook(api, everlook, CACHE_DIR),
     defaultCharacter,
     characters,
     importGame: gameImporter({ api, store, cfg, region: REGION, defaultCharacter }),
