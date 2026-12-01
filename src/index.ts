@@ -10,6 +10,7 @@ import * as fmt from "./format.js";
 import { EVERLOOK_TYPES, EverlookDb } from "./everlook.js";
 import { zoneFanPage } from "./zoneGuide.js";
 import { findNpcs, formatStatus } from "./finders.js";
+import { searchQuests } from "./questSearch.js";
 import { QuestIndex } from "./questIndex.js";
 import { loadAuctionConfig, parseCharacters, type AuctionConfig } from "./auction/config.js";
 import { spawnCollectorWorker, startCollector, WorkerCollector } from "./auction/collector.js";
@@ -313,14 +314,25 @@ tool(
 
 tool(
   "find_quest",
-  "Find quests by name (and optionally zone). Uses an index built from Blizzard's quest lists; the first call can take ~20s while it builds, then it's cached for 7 days.",
+  "Find quests by name and optionally zone, level range, faction or reputation gained. Results include level, giver and reputation (EverlookDB quest table) plus Blizzard's zones and categories. Blizzard's index is built on first use (~20s), then cached for 7 days.",
   {
-    name: z.string().describe("Quest name or part of it (can be empty if zone is given)"),
+    name: z.string().describe("Quest name or part of it (can be empty if another filter is given)"),
     zone: z.string().optional().describe("Zone name filter"),
+    min_level: z.number().int().optional().describe("Lowest quest level"),
+    max_level: z.number().int().optional().describe("Highest quest level"),
+    faction: z.enum(["alliance", "horde"]).optional().describe("Only quests this faction can take (both-faction quests included)"),
+    reputation: z.string().optional().describe('Reputation gained, e.g. "Thorium Brotherhood", "Thunder Bluff"'),
     limit: z.number().int().min(1).max(100).optional().describe("Default 25"),
     region: regionArg,
   },
-  async (a) => questIndex.findQuests(a.name, a.zone, a.region, a.limit ?? 25),
+  async (a) => {
+    const [rows, index] = await Promise.allSettled([fanDb.table("quests"), questIndex.load(a.region)]);
+    if (rows.status === "rejected" && index.status === "rejected") throw rows.reason;
+    return searchQuests(rows.status === "fulfilled" ? rows.value : undefined, index.status === "fulfilled" ? index.value.quests : undefined, {
+      ...a,
+      limit: a.limit ?? 25,
+    });
+  },
 );
 
 tool(
