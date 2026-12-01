@@ -22,8 +22,6 @@ import { ItemNames } from "./items.js";
 
 const SELLS_NOTE = "sells: yours = your own AH record; market = left the AH: an estimate. Cancels count in it, and listings bought within an hour of posting don't.";
 const INDEX = { auctions: [{ id: 113, name: "Horde Auction House" }, { id: 110, name: "Alliance Auction House" }] };
-const IDX = "<sitemapindex><loc>https://zugzugdb.com/sitemap-item-1.xml</loc></sitemapindex>";
-const ITEMS = "<urlset><loc>https://zugzugdb.com/item/2840/copper-bar</loc></urlset>";
 function setup(hourlyDays = 14) {
   const dir = mkdtempSync(join(tmpdir(), "tools-"));
   const store = new AuctionStore(join(dir, "a.db"));
@@ -34,7 +32,7 @@ function setup(hourlyDays = 14) {
     },
   } as any;
   const cfg = { dbPath: "", houses: [113], hourlyDays, dailyDays: 0, pollMinutes: 30, collect: false } as any;
-  const items = new ItemNames(api, dir, { sitemap: async (u) => (u.endsWith("index.xml") ? IDX : ITEMS) });
+  const items = new ItemNames(api, dir, { table: async () => [{ id: 2840, name: "Copper Bar" }] });
   const deps = { api, store, cfg, cacheDir: dir, items } as unknown as AuctionDeps;
   return { store, deps };
 }

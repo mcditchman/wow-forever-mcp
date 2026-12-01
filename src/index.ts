@@ -469,7 +469,7 @@ try {
     cfg,
     fanDb,
     cacheDir: CACHE_DIR,
-    items: new ItemNames(api, CACHE_DIR, fanDb),
+    items: new ItemNames(api, CACHE_DIR, everlook),
     recipes: new RecipeBook(api, everlook, CACHE_DIR),
     defaultCharacter,
     characters,
