@@ -36,7 +36,7 @@ export function matchSpell(rows: SpellRow[], name: string, profession: string, c
   const n = name.trim().toLowerCase();
   const p = profession.trim().toLowerCase();
   const hits = rows
-    .filter((r) => r.yellow > 0 && r.name.toLowerCase() === n && r.skill.toLowerCase() === p)
+    .filter((r) => r.yellow > 0 && String(r.name ?? "").toLowerCase() === n && String(r.skill ?? "").toLowerCase() === p)
     .sort((a, b) => a.id - b.id);
   return (craftedItemId !== undefined ? hits.find((r) => r.creates === craftedItemId) : undefined) ?? hits[0];
 }

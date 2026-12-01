@@ -33,6 +33,11 @@ test("collision prefers creates === craftedItemId, else the lowest id", () => {
   assert.equal(matchSpell(rows, "Thing", "Tailoring", 999)?.id, 10);
 });
 
+test("rows with missing names or professions are skipped, not a crash", () => {
+  const bad = { ...row({ id: 1, name: "x", skill: "y" }), name: null, skill: null } as unknown as SpellRow;
+  assert.equal(matchSpell([bad, ...SPELLS], "Heavy Grinding Stone", "Blacksmithing")?.id, 3337);
+});
+
 test("rows without yellow > 0 don't match", () => {
   assert.equal(matchSpell([row({ id: 1, name: "Thing", skill: "Tailoring", yellow: 0 })], "Thing", "Tailoring"), undefined);
 });

@@ -119,7 +119,7 @@ test("object page combines crowd and base JSON", () =>
         calls.map((c) => c.url).sort(),
         ["https://everlookdb.com/api/v1/base/object/1731", "https://everlookdb.com/api/v1/crowd/object/1731"],
       );
-      assert.equal(p.url, "https://everlookdb.com/object/1731");
+      assert.equal(p.url, "https://everlookdb.com/api/v1/crowd/object/1731"); // objects have no page
       assert.equal(p.title, "Copper Vein");
       for (const s of ["Copper Vein", "Dun Morogh", "Mulgore", "Durotar"]) assert.match(p.text, new RegExp(s));
       assert.deepEqual(p.related, [{ type: "item", id: 2770, name: "item 2770" }]);
@@ -205,3 +205,96 @@ test("zoneIdByName matches case-insensitively and ignores a leading 'The'", () =
 test("User-Agent names the repository", () => {
   assert.equal(USER_AGENT, "wow-forever-mcp/0.1 (+https://github.com/mcditchman/wow-forever-mcp)");
 });
+
+// ---------- final-review fixes ----------
+
+const json = (v: unknown) => new Response(JSON.stringify(v), { status: 200, headers: { "content-type": "application/json" } });
+
+test("a table with an unexpected shape throws and is not cached", () =>
+  withFetch(
+    (_u, i) => (i === 0 ? json({ build: "x", rows: [{ id: 1 }] }) : json({ build: "x", data: [{ id: 1, name: "A" }] })),
+    async (calls) => {
+      const dir = tmp();
+      await assert.rejects(new EverlookDb(dir).table("items"), /EverlookDB returned an unexpected response for the items table/);
+      assert.deepEqual(await new EverlookDb(dir).table("items"), [{ id: 1, name: "A" }]);
+      assert.equal(calls.length, 2);
+    },
+  ));
+
+test("an empty table is not cached", () =>
+  withFetch(
+    () => json({ build: "x", data: [] }),
+    async (calls) => {
+      const dir = tmp();
+      await assert.rejects(new EverlookDb(dir).table("zones"), /unexpected response for the zones table/);
+      await assert.rejects(new EverlookDb(dir).table("zones"));
+      assert.equal(calls.length, 2);
+    },
+  ));
+
+test("a network failure names EverlookDB", async () => {
+  const real = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    throw new TypeError("fetch failed");
+  }) as typeof fetch;
+  resetEverlookThrottle();
+  try {
+    await assert.rejects(new EverlookDb(tmp()).page("npc", 1), (e: Error) => e.message === "Could not reach EverlookDB for npc 1 (fetch failed).");
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+test("an HTML page instead of Markdown is an error and is not cached", () =>
+  withFetch(
+    (_u, i) =>
+      i === 0
+        ? new Response("<!doctype html><title>Just a moment...</title>", { status: 200, headers: { "content-type": "text/html; charset=utf-8" } })
+        : new Response("# Hogger", { status: 200, headers: { "content-type": "text/markdown" } }),
+    async (calls) => {
+      const dir = tmp();
+      await assert.rejects(new EverlookDb(dir).page("npc", 448), /EverlookDB returned an unexpected response for npc 448/);
+      assert.equal((await new EverlookDb(dir).page("npc", 448)).title, "Hogger");
+      assert.equal(calls.length, 2);
+    },
+  ));
+
+test("HTML on a JSON endpoint is an error, not a JSON parse failure", () =>
+  withFetch(
+    () => new Response("<!doctype html>", { status: 200, headers: { "content-type": "text/html" } }),
+    async () => {
+      await assert.rejects(new EverlookDb(tmp()).table("spells"), /EverlookDB returned an unexpected response for the spells table/);
+      await assert.rejects(new EverlookDb(tmp()).page("object", 1731), /EverlookDB returned an unexpected response for object 1731/);
+    },
+  ));
+
+test("a long cool-down fails fast instead of hanging the tool call", () =>
+  withFetch(
+    (_u, i) => (i === 0 ? new Response("", { status: 429, headers: { "retry-after": "120" } }) : md()),
+    async (calls) => {
+      const db = new EverlookDb(tmp());
+      await assert.rejects(db.page("quest", 1));
+      const t = Date.now();
+      await assert.rejects(db.page("quest", 2), /EverlookDB is rate-limiting; try again in about 120 s\./);
+      assert.ok(Date.now() - t < 1000);
+      assert.equal(calls.length, 1);
+    },
+  ));
+
+test("same-site redirects are followed with the key; other sites are refused", () =>
+  withFetch(
+    (url) =>
+      url.endsWith("/npc/1.md")
+        ? new Response("", { status: 301, headers: { location: "/npc/2.md" } })
+        : url.endsWith("/npc/3.md")
+          ? new Response("", { status: 302, headers: { location: "https://elsewhere.example/steal" } })
+          : md(),
+    async (calls) => {
+      const db = new EverlookDb(tmp(), "k");
+      assert.equal((await db.page("npc", 1)).title, "Hogger");
+      assert.equal(calls[1].url, "https://everlookdb.com/npc/2.md");
+      assert.equal(calls[1].headers["X-API-Key"], "k");
+      await assert.rejects(db.page("npc", 3), /EverlookDB redirected npc 3 to another site/);
+      assert.ok(!calls.some((c) => c.url.startsWith("https://elsewhere.example")));
+    },
+  ));

@@ -77,8 +77,13 @@ export class EverlookHttpError extends Error {
   }
 }
 
-/** Shared 429 settings; tests shorten them. `coolDownMs` is used when a 429 has no Retry-After. */
-export const everlookThrottle = { coolDownMs: 30_000 };
+/**
+ * Shared 429 settings; tests shorten them. `coolDownMs` is used when a 429 has no Retry-After; a request facing a
+ * longer wait than `maxWaitMs` fails at once rather than outliving the MCP client's timeout.
+ */
+export const everlookThrottle = { coolDownMs: 30_000, maxWaitMs: 20_000 };
+
+const unexpected = (what: string, status: number) => new EverlookHttpError(`EverlookDB returned an unexpected response for ${what}.`, status);
 /** Set by any 429: no EverlookDB request starts before this time. */
 let coolDownUntil = 0;
 
@@ -150,15 +155,39 @@ export class EverlookDb {
     mkdirSync(cacheDir, { recursive: true });
   }
 
-  /** GET with User-Agent and key; a 429 starts the shared cool-down. Errors never include the key. */
+  /**
+   * GET with User-Agent and key. A 429 starts the shared cool-down; a long cool-down fails at once instead of
+   * hanging the tool call. Redirects are followed only within everlookdb.com, so the key never leaves the site.
+   * HTML (a block or maintenance page) is never accepted as data. Errors always name EverlookDB, never the key.
+   */
   private async get(path: string, what: string, accept: string): Promise<Response> {
     for (let wait = coolDownUntil - Date.now(); wait > 0; wait = coolDownUntil - Date.now()) {
+      if (wait > everlookThrottle.maxWaitMs) {
+        throw new EverlookHttpError(`EverlookDB is rate-limiting; try again in about ${Math.ceil(wait / 1000)} s.`, 429, wait);
+      }
       await new Promise((r) => setTimeout(r, wait));
     }
     const headers: Record<string, string> = { "User-Agent": USER_AGENT, Accept: accept };
     if (this.apiKey) headers["X-API-Key"] = this.apiKey;
-    const res = await fetch(`${BASE}${path}`, { headers, redirect: "follow" });
-    if (res.ok) return res;
+    let url = `${BASE}${path}`;
+    let res: Response;
+    for (let hops = 0; ; hops++) {
+      try {
+        res = await fetch(url, { headers, redirect: "manual" });
+      } catch (e) {
+        throw new EverlookHttpError(`Could not reach EverlookDB for ${what} (${(e as Error).message}).`, 0);
+      }
+      if (res.status < 300 || res.status >= 400) break;
+      const location = res.headers.get("location");
+      const next = location ? new URL(location, url) : undefined;
+      if (!next || next.origin !== BASE) throw new EverlookHttpError(`EverlookDB redirected ${what} to another site.`, res.status);
+      if (hops >= 3) throw new EverlookHttpError(`EverlookDB redirected ${what} too many times.`, res.status);
+      url = next.href;
+    }
+    if (res.ok) {
+      if (/text\/html/i.test(res.headers.get("content-type") ?? "")) throw unexpected(what, res.status);
+      return res;
+    }
     const retryAfterMs = parseRetryAfter(res.headers.get("retry-after"));
     if (res.status === 429) coolDownUntil = Math.max(coolDownUntil, Date.now() + (retryAfterMs ?? everlookThrottle.coolDownMs));
     if (res.status === 404) throw new EverlookHttpError(`EverlookDB has no ${what}.`, 404);
@@ -186,15 +215,24 @@ export class EverlookDb {
   private async object(id: number): Promise<{ title?: string; text: string; related: FanPage["related"]; url: string }> {
     const what = `object ${id}`;
     const json = (kind: string) =>
-      this.get(`/api/v1/${kind}/object/${id}`, what, "application/json")
-        .then((r) => r.json())
-        .catch((e) => {
-          if (e instanceof EverlookHttpError && e.status === 404) return undefined;
-          throw e;
-        });
+      this.getJson(`/api/v1/${kind}/object/${id}`, what).catch((e) => {
+        if (e instanceof EverlookHttpError && e.status === 404) return undefined;
+        throw e;
+      });
     const [crowd, base] = await Promise.all([json("crowd"), json("base")]);
     if (!crowd && !base) throw new EverlookHttpError(`EverlookDB has no ${what}.`, 404);
-    return { ...renderObject(id, crowd, base), url: `${BASE}/object/${id}` };
+    // Objects have no page on the site; cite the API record.
+    return { ...renderObject(id, crowd, base), url: `${BASE}/api/v1/crowd/object/${id}` };
+  }
+
+  /** GET and parse JSON; a body that isn't JSON is an "unexpected response", not a parser error. */
+  private async getJson(path: string, what: string): Promise<any> {
+    const res = await this.get(path, what, "application/json");
+    try {
+      return await res.json();
+    } catch {
+      throw unexpected(what, res.status);
+    }
   }
 
   async page(type: EverlookType, id: number, maxChars = 4000): Promise<FanPage> {
@@ -228,10 +266,12 @@ export class EverlookDb {
   async table(name: "spells" | "items" | "zones"): Promise<unknown[]> {
     const file = join(this.cacheDir, `table-${name}.json`);
     const c = this.readCache(file, TABLE_TTL_MS);
-    if (c) return c.data;
-    const body = await (await this.get(`/downloads/${name}.json`, `the ${name} table`, "application/json")).json();
-    const data = Array.isArray(body?.data) ? body.data : [];
-    this.writeCache(file, { data });
-    return data;
+    if (Array.isArray(c?.data) && c.data.length) return c.data;
+    const what = `the ${name} table`;
+    const body = await this.getJson(`/downloads/${name}.json`, what);
+    // An empty or reshaped table would silently wipe recipe, item or zone data for a week: refuse it, don't cache it.
+    if (!Array.isArray(body?.data) || !body.data.length) throw unexpected(what, 200);
+    this.writeCache(file, { data: body.data });
+    return body.data;
   }
 }
