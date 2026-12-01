@@ -85,19 +85,23 @@ test("startCollector runs immediately, skips overlapping ticks, stops", async ()
   release();
 });
 
-/** An eval'd worker that answers each "collect" with the next behaviour in `script`. */
-function fakeWorker(script: ("ok" | "error" | "crash" | "exit")[]) {
+/**
+ * An eval'd worker that answers each "collect" with the next behaviour in `script`. `startupMs` blocks the worker
+ * before it listens, like a slow start on a busy machine (messages sent meanwhile wait in its queue).
+ */
+function fakeWorker(script: ("ok" | "error" | "crash" | "exit")[], startupMs = 0) {
   return new Worker(
     `const { parentPort, workerData } = require("node:worker_threads");
+     if (workerData.startupMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, workerData.startupMs);
      let n = 0;
      parentPort.on("message", (m) => {
-       const what = workerData[n++] ?? "ok";
+       const what = workerData.script[n++] ?? "ok";
        if (what === "crash") throw new Error("boom");
        if (what === "exit") process.exit(3);
        if (what === "error") return parentPort.postMessage({ type: "error", id: m.id, message: "no network" });
        parentPort.postMessage({ type: "done", id: m.id, results: [{ house: 110, endpoint: "main", status: "new" }] });
      });`,
-    { eval: true, workerData: script },
+    { eval: true, workerData: { script, startupMs } },
   );
 }
 
@@ -135,10 +139,14 @@ test("startCollector with a WorkerCollector survives a crashing worker", async (
   console.error = () => {};
   try {
     let spawned = 0;
-    const c = new WorkerCollector(() => fakeWorker(spawned++ === 0 ? ["crash"] : ["ok", "ok", "ok", "ok", "ok"]));
+    // The replacement worker starts slowly, as real workers do on a busy machine.
+    const c = new WorkerCollector(() => (spawned++ === 0 ? fakeWorker(["crash"]) : fakeWorker(["ok", "ok", "ok", "ok", "ok"], 600)));
     let ok = 0;
     const stop = startCollector(() => c.run().then(() => ok++), 0.0005); // 30 ms
-    await new Promise((r) => setTimeout(r, 500));
+    // Wait for the first good run rather than a fixed time: starting a worker thread can take
+    // hundreds of milliseconds on a busy machine.
+    const deadline = Date.now() + 10_000;
+    while (ok < 1 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
     stop();
     assert.ok(spawned >= 2, `spawned ${spawned}`);
     assert.ok(ok >= 1, `ok runs ${ok}`);
