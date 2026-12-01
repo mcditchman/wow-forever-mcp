@@ -105,7 +105,7 @@ export class RecipeBook {
     return recipe;
   }
 
-  /** A recipe with skill levels; cached ones without levels (e.g. from the old ZugZugDB lookups) are looked up again. */
+  /** A recipe with skill levels; cached ones without levels (e.g. from before EverlookDB) are looked up again. */
   private async resolve(recipeId: number, fallbackName: string, profession: string): Promise<Recipe> {
     const cached = this.readCache(recipeId);
     if (cached?.skill) return cached;

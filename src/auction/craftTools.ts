@@ -11,7 +11,7 @@ import { characterArg, nextBlizzardPrices, pickHouse, pricesFrom, type AuctionDe
 const DAY = 86_400_000;
 const GUARD_MS = 45_000;
 const KEEP_MS = 10 * 60_000;
-const SECONDS_PER_RECIPE = 5;
+const SECONDS_PER_RECIPE = 1;
 
 const inflight = new Map<string, Promise<ProfessionState>>();
 const progress = new Map<string, { done: number; total: number }>();
@@ -66,7 +66,7 @@ async function loadProfession(deps: AuctionDeps, who: Who, profession: string): 
           status: "loading",
           fetched: done,
           total,
-          message: `First run fetches recipe data from ZugZugDB (about 2-5 s per recipe). Ask again in about ${wait} seconds.`,
+          message: `First run fetches recipe data from Blizzard (about 1 s per recipe). Ask again in about ${wait} seconds.`,
         },
       };
     }
@@ -295,7 +295,7 @@ export function registerCraftTools(tool: ToolFn, deps: AuctionDeps): void {
   };
   tool(
     "plan_profession_leveling",
-    "Plan the cheapest route to level a profession from the character's current skill to a target using current auction prices: crafting steps, a shopping list, total cost, where the route stops and why, reagents not on the AH, and the best recipes right now. The first run for a profession fetches recipe data from ZugZugDB and can take minutes; it then returns status 'loading' with a retry hint.",
+    "Plan the cheapest route to level a profession from the character's current skill to a target using current auction prices: crafting steps, a shopping list, total cost, where the route stops and why, reagents not on the AH, and the best recipes right now. The first run for a profession fetches recipe data and can take a minute; it then returns status 'loading' with a retry hint.",
     {
       profession: z.string().describe('Profession name, e.g. "Blacksmithing"'),
       target: z.number().int().min(1).optional().describe("Target skill (default: the current maximum)"),

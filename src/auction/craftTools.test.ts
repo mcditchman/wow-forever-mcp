@@ -70,7 +70,7 @@ test("guard returns loading when the lookup outlasts it, and the next call reuse
   assert.equal(first.status, "loading");
   assert.equal(first.fetched, 3);
   assert.equal(first.total, 10);
-  assert.match(first.message, /Ask again in about 35 seconds/);
+  assert.match(first.message, /fetches recipe data from Blizzard \(about 1 s per recipe\)\. Ask again in about 10 seconds/);
   await sleep(100);
   const second: any = await planProfessionLeveling(deps, { profession: "Blacksmithing", name: "Load", surname: "Test", house: 113 });
   assert.ok(second.steps.length > 0);

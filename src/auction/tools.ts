@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { BlizzardClient } from "../blizzard.js";
-import type { FanDb } from "../fandb.js";
+import type { EverlookDb } from "../everlook.js";
 import * as fmt from "../format.js";
 import type { ToolFn } from "../toolkit.js";
 import type { AuctionConfig } from "./config.js";
@@ -30,7 +30,7 @@ export interface AuctionDeps {
   api: BlizzardClient;
   store: AuctionStore;
   cfg: AuctionConfig;
-  fanDb: FanDb;
+  fanDb: EverlookDb;
   cacheDir: string;
   items: ItemNames;
   recipes: RecipeBook;
