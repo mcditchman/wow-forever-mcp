@@ -9,6 +9,7 @@ import { BlizzardApiError, BlizzardClient, characterSlug, type Region } from "./
 import * as fmt from "./format.js";
 import { EVERLOOK_TYPES, EverlookDb } from "./everlook.js";
 import { zoneFanPage } from "./zoneGuide.js";
+import { findNpcs } from "./finders.js";
 import { QuestIndex } from "./questIndex.js";
 import { loadAuctionConfig, parseCharacters, type AuctionConfig } from "./auction/config.js";
 import { spawnCollectorWorker, startCollector, WorkerCollector } from "./auction/collector.js";
@@ -353,6 +354,20 @@ tool(
     max_chars: z.number().int().optional().describe("Text limit (default 4000)"),
   },
   async (a) => fanDb.page("npc", a.npc_id, a.max_chars ?? 4000),
+);
+
+tool(
+  "find_npc",
+  "Find WoW Forever NPCs by name, zone, service (trainer, vendor, innkeeper, flight master, auctioneer, banker, stable master, repair, …), profession or class they train, or goods they sell (EverlookDB). Returns ids for get_npc, which has map coordinates and hostility.",
+  {
+    name: z.string().optional().describe("Part of the NPC's name"),
+    zone: z.string().optional().describe("Part of the zone name"),
+    service: z.string().optional().describe('e.g. "trainer", "innkeeper", "flight master", "vendor", "auctioneer", "banker"'),
+    trains: z.string().optional().describe('Profession or class trained, e.g. "Blacksmithing", "Rogue"'),
+    sells: z.string().optional().describe('Goods sold, e.g. "Tailoring patterns", "Flux"'),
+    limit: z.number().int().min(1).max(100).optional().describe("Default 25"),
+  },
+  async (a) => findNpcs(await fanDb.table("npcs"), a),
 );
 
 tool(
