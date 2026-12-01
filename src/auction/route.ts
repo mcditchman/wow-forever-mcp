@@ -27,6 +27,8 @@ export interface Route {
   shopping: { itemId: number; quantity: number; cost: number; via?: string }[];
   total: number;
   stoppedAt?: { skill: number; reason: "cap" | "shortfall" | "no_recipe"; detail: string };
+  /** The skill the route gets to: where it stopped, else the target. */
+  reached: number;
   notOnAh: { itemId: number; name: string; quantity: number; estimatedUnitPrice?: number }[];
   notes: string[];
   ranking: { recipeId: number; name: string; color: string; costPerPoint: number | null; unpriced?: string[] }[];
@@ -38,6 +40,12 @@ export function skillUpChance(skill: number, l: SkillLevels): number {
   if (skill < l.yellow) return 1;
   if (skill >= l.gray) return 0;
   return (l.gray - skill) / (l.gray - l.yellow);
+}
+
+/** Skill-up chance, 0 below the learn level of a recipe that would still have to be learned. */
+function chanceAt(skill: number, recipe: Recipe): number {
+  if (recipe.learn && skill < recipe.learn.at) return 0;
+  return skillUpChance(skill, recipe.skill!);
 }
 
 export function color(skill: number, l: SkillLevels): "orange" | "yellow" | "green" | "gray" {
@@ -229,12 +237,12 @@ export function planRoute(input: RouteInput): Route {
   const target = Math.min(input.target, input.maxSkill);
   const clipped = input.target > input.maxSkill;
 
-  const route: Route = { steps: [], shopping: [], total: 0, notOnAh: [], notes: [], ranking: [] };
+  const route: Route = { steps: [], shopping: [], total: 0, reached: target, notOnAh: [], notes: [], ranking: [] };
 
   const rank = (skill: number): Candidate[] => {
     const out: Candidate[] = [];
     for (const recipe of usable) {
-      const chance = skillUpChance(skill, recipe.skill!);
+      const chance = chanceAt(skill, recipe);
       if (chance <= 0) continue;
       const m = planner.marginal(recipe, st);
       if (m.ok) out.push({ recipe, chance, marginal: m.choice, perPoint: m.choice / chance, unpriced: m.unpriced });
@@ -262,7 +270,7 @@ export function planRoute(input: RouteInput): Route {
     const exhausted: string[] = [];
     let anyChance = false;
     for (const recipe of usable) {
-      const chance = skillUpChance(s, recipe.skill!);
+      const chance = chanceAt(s, recipe);
       if (chance <= 0) continue;
       anyChance = true;
       const need = Math.ceil((frac.get(recipe.recipeId) ?? 0) + 1 / chance - EPS) - (bought.get(recipe.recipeId) ?? 0);
@@ -312,7 +320,10 @@ export function planRoute(input: RouteInput): Route {
   if (!stopped && clipped) {
     stopped = { skill: input.maxSkill, reason: "cap", detail: `Train the next rank to go past ${input.maxSkill}` };
   }
-  if (stopped) route.stoppedAt = stopped;
+  if (stopped) {
+    route.stoppedAt = stopped;
+    route.reached = stopped.skill;
+  }
 
   route.total = p.cost;
   route.shopping = [...p.buys.values()].sort((a, b) => b.cost - a.cost || a.itemId - b.itemId);

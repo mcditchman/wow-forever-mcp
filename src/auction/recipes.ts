@@ -18,6 +18,8 @@ export interface Recipe {
   reagents: { itemId: number; name: string; quantity: number }[];
   spellId?: number;
   skill?: SkillLevels;
+  /** Set on a recipe the character doesn't know yet: how it would be learned, its price (copper) and learn level. */
+  learn?: { via: "trainer" | "ah"; cost: number; at: number; itemId?: number };
 }
 export interface ProfessionState {
   professionId: number;
