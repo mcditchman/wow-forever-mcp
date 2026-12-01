@@ -40,8 +40,8 @@ test("parseReagents pairs ids with names and quantities", () => {
 
 const ENCHANTS = [
   { id: 41, name: "Stamina +2", slot: "chest", sta: 2, skillrank: 15, yellow: 70, green: 90, gray: 110, reagents: "Strange Dust", reagent_ids: "10940:1", learn: "trainer" },
-  { id: 50, name: "Agility +1", slot: "bracer", agi: 1, skillrank: 80, yellow: 100, green: 120, gray: 140, reagents: "", reagent_ids: "" },
-  { id: 60, name: "Stamina +3", slot: "bracer", sta: 3, skillrank: 120, yellow: 140, green: 160, gray: 180, reagents: "", reagent_ids: "" },
+  { id: 50, name: "Agility +1", slot: "wrist", agi: 1, skillrank: 80, yellow: 100, green: 120, gray: 140, reagents: "", reagent_ids: "" },
+  { id: 60, name: "Stamina +3", slot: "wrist", sta: 3, skillrank: 120, yellow: 140, green: 160, gray: 180, reagents: "", reagent_ids: "" },
 ] as unknown as EnchantRow[];
 
 test("find_enchants requires a filter", () => {
@@ -96,4 +96,22 @@ test("a region filter keeps one region", () => {
 
 test("unknown region says so", () => {
   assert.deepEqual(formatStatus(RAW, "kr"), { error: 'EverlookDB has no status for region "kr". Known: US, EU.' });
+});
+
+test("find_enchants understands everyday slot names", () => {
+  const rows = [
+    { id: 1, name: "Boots", slot: "feet", skillrank: 1, yellow: 1, green: 2, gray: 3 },
+    { id: 2, name: "Gloves", slot: "hands", skillrank: 1, yellow: 1, green: 2, gray: 3 },
+    { id: 3, name: "Cloak", slot: "back", skillrank: 1, yellow: 1, green: 2, gray: 3 },
+    { id: 4, name: "2H", slot: "twohand", skillrank: 1, yellow: 1, green: 2, gray: 3 },
+  ] as unknown as EnchantRow[];
+  const one = (slot: string) => {
+    const r = findEnchants(rows, { slot });
+    return "error" in r ? r.error : r.enchants.map((e) => e.name);
+  };
+  assert.deepEqual(one("boots"), ["Boots"]);
+  assert.deepEqual(one("gloves"), ["Gloves"]);
+  assert.deepEqual(one("cloak"), ["Cloak"]);
+  assert.deepEqual(one("two-hand"), ["2H"]);
+  assert.deepEqual(one("2h weapon"), ["2H"]);
 });

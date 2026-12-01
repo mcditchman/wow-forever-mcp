@@ -256,3 +256,53 @@ test("find_crafting_profit keeps its order and shows sells beside profit", async
   assert.equal(r.recipes[0].sells, null);
   assert.match(r.note, /sells: yours = your own AH record; market = left the AH: an estimate\. Cancels count in it, and listings bought within an hour of posting don't\.$/);
 });
+
+// ---------- learnable recipes ----------
+
+const BRONZE = { recipeId: -77, name: "Bronze Rod", spellId: 77, craftedItemId: 901, craftedQty: 1, reagents: [{ itemId: 501, name: "Bronze Bar", quantity: 1 }], skill: { yellow: 65, green: 75, gray: 85 } };
+const learnBook = (cands: unknown[]) => ({
+  profession: async () => state([recipe()], 65, 75),
+  recipesOnly: async () => undefined,
+  learnable: async () => cands,
+});
+
+test("leveling output lists what to learn and includes its cost", async () => {
+  resetProfessionGuard();
+  const { deps, store } = setup(learnBook([{ recipe: BRONZE, at: 65, trainerCost: 300 }]));
+  snap(store, { 500: 100, 501: 50 }, { 500: [{ price: 100, quantity: 100 }], 501: [{ price: 50, quantity: 100 }] });
+  const r: any = await planProfessionLeveling(deps, { profession: "Blacksmithing", house: 113 });
+  assert.deepEqual(r.learn, [{ recipe: "Bronze Rod", at_skill: 65, via: "trainer", cost: "0g 3s 0c" }]);
+  assert.equal(r.learning_cost, "0g 3s 0c");
+  assert.equal(r.stopped, undefined); // the learned recipe carries the route to 75
+  const stepCost = r.steps.reduce((s: number, x: any) => s + Number(x.cost.match(/(\d+)c$/)[1]) + 100 * Number(x.cost.match(/(\d+)s/)[1]), 0);
+  assert.equal(r.total, `0g ${Math.floor((stepCost + 300) / 100)}s ${(stepCost + 300) % 100}c`);
+  assert.ok(r.steps.some((s: any) => s.recipe === "Bronze Rod" && s.learn === "trainer"));
+  assert.ok(r.notes.includes("Trainer recipes assume your faction's trainer teaches them."));
+});
+
+test("a recipe item listed on the AH is a candidate, bought there", async () => {
+  resetProfessionGuard();
+  const { deps, store } = setup(learnBook([{ recipe: BRONZE, at: 65, recipeItemId: 7000 }]));
+  snap(store, { 500: 100, 501: 50, 7000: 2000 }, { 500: [{ price: 100, quantity: 100 }], 501: [{ price: 50, quantity: 100 }], 7000: [{ price: 2000, quantity: 1 }] });
+  const r: any = await planProfessionLeveling(deps, { profession: "Blacksmithing", house: 113 });
+  assert.deepEqual(r.learn, [{ recipe: "Bronze Rod", at_skill: 65, via: "AH", item: "Item 7000", cost: "0g 20s 0c" }]);
+});
+
+test("recipe items not listed on the AH are not candidates", async () => {
+  resetProfessionGuard();
+  const { deps, store } = setup(learnBook([{ recipe: BRONZE, at: 65, recipeItemId: 7000 }]));
+  snap(store, { 500: 100, 501: 50 }, { 500: [{ price: 100, quantity: 100 }], 501: [{ price: 50, quantity: 100 }] });
+  const r: any = await planProfessionLeveling(deps, { profession: "Blacksmithing", house: 113 });
+  assert.equal(r.learn, undefined);
+  assert.equal(r.stopped.at_skill, 70);
+});
+
+test("a learnable lookup failure still plans with known recipes", async () => {
+  resetProfessionGuard();
+  const book = { ...learnBook([]), learnable: async () => Promise.reject(new Error("EverlookDB returned 503 for the spells table.")) };
+  const { deps, store } = setup(book);
+  snap(store, { 500: 100 }, { 500: [{ price: 100, quantity: 100 }] });
+  const r: any = await planProfessionLeveling(deps, { profession: "Blacksmithing", house: 113 });
+  assert.ok(r.steps.length > 0);
+  assert.ok(r.notes.some((n: string) => /recipes to learn/.test(n)));
+});

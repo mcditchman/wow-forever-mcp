@@ -167,3 +167,33 @@ test("allKnown reads every profession", async () => {
   assert.deepEqual(s.recipes.find((r) => r.recipeId === 1868)!.skill, { yellow: 100, green: 112, gray: 125 });
   assert.equal(calls.tables, 1);
 });
+
+test("learnable lists unknown trainer and recipe-item spells in range", async () => {
+  const { api, dir } = setup();
+  const more = [
+    ...SPELLS,
+    row({ id: 9954, name: "Truesilver Gauntlets", skill: "Blacksmithing", skillrank: 225, yellow: 225, green: 235, gray: 245, creates: 7938, source: "trainer", train_cost: 10000, reagent_ids: "3860:10,5966:1", reagents: "Mithril Bar x10, Guardian Gloves" }),
+    row({ id: 9933, name: "Heavy Mithril Pants", skill: "Blacksmithing", skillrank: 185, yellow: 185, green: 200, gray: 220, source: "recipe", recipe: 7975 }),
+    row({ id: 9964, name: "Mithril Spurs", skill: "Blacksmithing", skillrank: 215, yellow: 215, green: 235, gray: 255, creates: 7969, source: "recipe", recipe: 7989, reagent_ids: "3860:4", reagents: "Mithril Bar x4", yield: 2 }),
+    row({ id: 9999, name: "Drop Only", skill: "Blacksmithing", skillrank: 210, yellow: 210, green: 230, gray: 250, source: "", recipe: 0 }),
+  ];
+  const book = new RecipeBook(api, { table: async () => more }, dir);
+  const known = [{ recipeId: 1868, name: "Heavy Grinding Stone", craftedQty: 1, reagents: [], spellId: 3337 }];
+  const got = await book.learnable("blacksmithing", known, 221, 225);
+  assert.deepEqual(
+    got.map((c) => [c.recipe.recipeId, c.recipe.name, c.at, c.trainerCost, c.recipeItemId]),
+    [
+      [-9964, "Mithril Spurs", 215, undefined, 7989],
+      [-9954, "Truesilver Gauntlets", 225, 10000, undefined],
+    ],
+  );
+  const gauntlets = got.find((c) => c.recipe.recipeId === -9954)!.recipe;
+  assert.equal(gauntlets.spellId, 9954);
+  assert.equal(gauntlets.craftedItemId, 7938);
+  assert.deepEqual(gauntlets.skill, { yellow: 225, green: 235, gray: 245 });
+  assert.deepEqual(gauntlets.reagents, [
+    { itemId: 3860, name: "Mithril Bar", quantity: 10 },
+    { itemId: 5966, name: "Guardian Gloves", quantity: 1 },
+  ]);
+  assert.equal(got.find((c) => c.recipe.recipeId === -9964)!.recipe.craftedQty, 2);
+});

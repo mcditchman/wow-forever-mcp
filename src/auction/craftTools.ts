@@ -3,7 +3,7 @@ import * as fmt from "../format.js";
 import type { ToolFn } from "../toolkit.js";
 import { AH_CUT } from "./config.js";
 import type { ProfessionState, Recipe } from "./recipes.js";
-import { planRoute } from "./route.js";
+import { planWithLearning } from "./learning.js";
 import { sellsFor, SELLS_DESCRIPTION, SELLS_NOTE } from "./salesTools.js";
 import type { LadderStep } from "./summarize.js";
 import { characterArg, nextBlizzardPrices, pickHouse, pricesFrom, type AuctionDeps, type HouseArgs, type Who } from "./tools.js";
@@ -109,6 +109,28 @@ export async function planProfessionLeveling(deps: AuctionDeps, args: LevelingAr
   if ("error" in loaded) return { error: loaded.error };
   const st = loaded.state;
 
+  const target = args.target ?? st.maxSkill;
+  const notes: string[] = [];
+
+  // Recipes the character could still learn (trainer, or a recipe item listed on this house's AH now).
+  const candidates: Recipe[] = [];
+  try {
+    const learnable = typeof recipes.learnable === "function" ? await recipes.learnable(st.name, st.recipes, st.skill, Math.min(target, st.maxSkill)) : [];
+    const itemIds = learnable.map((c) => c.recipeItemId).filter((x): x is number => x !== undefined);
+    const recipeLadders = itemIds.length ? store.ladders(house.id, itemIds.map(String)) : new Map<string, LadderStep[]>();
+    for (const c of learnable) {
+      const ah = c.recipeItemId !== undefined ? recipeLadders.get(String(c.recipeItemId))?.[0]?.price : undefined;
+      const ways: NonNullable<Recipe["learn"]>[] = [];
+      if (c.trainerCost !== undefined) ways.push({ via: "trainer", cost: c.trainerCost, at: c.at });
+      if (ah !== undefined) ways.push({ via: "ah", cost: ah, at: c.at, itemId: c.recipeItemId });
+      if (!ways.length) continue;
+      ways.sort((a, b) => a.cost - b.cost);
+      candidates.push({ ...c.recipe, learn: ways[0] });
+    }
+  } catch {
+    notes.push("Couldn't load recipes to learn from EverlookDB, so the route only uses known recipes.");
+  }
+
   let conversions: Recipe[] = [];
   try {
     const mining = await recipes.recipesOnly(who, "Mining");
@@ -118,7 +140,7 @@ export async function planProfessionLeveling(deps: AuctionDeps, args: LevelingAr
   }
 
   const reagentIds = new Set<number>();
-  for (const r of [...st.recipes, ...conversions]) for (const x of r.reagents) reagentIds.add(x.itemId);
+  for (const r of [...st.recipes, ...conversions, ...candidates]) for (const x of r.reagents) reagentIds.add(x.itemId);
   const ladders = new Map<number, LadderStep[]>();
   const fallbackPrices = new Map<number, number>();
   const current = store.ladders(house.id, [...reagentIds].map(String)); // the current sources, looked up once
@@ -132,11 +154,14 @@ export async function planProfessionLeveling(deps: AuctionDeps, args: LevelingAr
     if (v !== undefined && v > 0) fallbackPrices.set(id, v);
   }
 
-  const target = args.target ?? st.maxSkill;
-  const route = planRoute({ skill: st.skill, maxSkill: st.maxSkill, target, recipes: st.recipes, ladders, conversions, fallbackPrices });
+  const learning = planWithLearning({ skill: st.skill, maxSkill: st.maxSkill, target, recipes: st.recipes, ladders, conversions, fallbackPrices }, candidates);
+  const route = learning.route;
+  const learnedById = new Map(learning.learned.map((r) => [r.recipeId, r]));
+  const viaText = (r: Recipe) => (r.learn?.via === "ah" ? "AH" : "trainer");
 
-  const names = await items.names([...new Set(route.shopping.map((s) => s.itemId))]);
-  const byRecipe = new Map(st.recipes.map((r) => [r.recipeId, r]));
+  const learnItemIds = learning.learned.map((r) => r.learn?.itemId).filter((x): x is number => x !== undefined);
+  const names = await items.names([...new Set([...route.shopping.map((s) => s.itemId), ...learnItemIds])]);
+  const byRecipe = new Map([...st.recipes, ...learning.learned].map((r) => [r.recipeId, r]));
   const out: Record<string, unknown> = {
     house: houseOut,
     character: `${who.name} ${who.surname}`,
@@ -146,21 +171,37 @@ export async function planProfessionLeveling(deps: AuctionDeps, args: LevelingAr
     as_of: iso(last),
     prices_from: pricesFrom(store, house.id, Date.now()),
     next_blizzard_prices: nextBlizzardPrices(store, house.id, Date.now()),
-    steps: route.steps.map((s) => ({
-      range: `${s.from}→${s.to}`,
-      recipe: s.name,
-      color: s.color,
-      crafts: s.crafts,
-      cost: fmt.money(s.cost),
-    })),
+    steps: route.steps.map((s) => {
+      const learned = learnedById.get(s.recipeId);
+      return {
+        range: `${s.from}→${s.to}`,
+        recipe: s.name,
+        color: s.color,
+        crafts: s.crafts,
+        cost: fmt.money(s.cost),
+        ...(learned ? { learn: viaText(learned) } : {}),
+      };
+    }),
     shopping: route.shopping.map((s) => ({
       item: names.get(s.itemId) ?? `item ${s.itemId}`,
       quantity: s.quantity,
       cost: fmt.money(s.cost),
       ...(s.via ? { via: s.via } : {}),
     })),
-    total: fmt.money(route.total),
+    total: fmt.money(route.total + learning.learnCost),
   };
+  if (learning.learned.length) {
+    out.learn = learning.learned.map((r) => ({
+      recipe: r.name,
+      at_skill: r.learn!.at,
+      via: viaText(r),
+      ...(r.learn!.itemId !== undefined ? { item: names.get(r.learn!.itemId) ?? `item ${r.learn!.itemId}` } : {}),
+      cost: fmt.money(r.learn!.cost),
+    }));
+    out.learning_cost = fmt.money(learning.learnCost);
+    if (learning.learned.some((r) => r.learn!.via === "trainer")) notes.push("Trainer recipes assume your faction's trainer teaches them.");
+  }
+  if (learning.stoppedEarly) notes.push("Stopped looking for recipes to learn after 20 s; the route may not be the cheapest.");
   if (route.stoppedAt) {
     out.stopped = { at_skill: route.stoppedAt.skill, reason: route.stoppedAt.reason, explanation: `Route stops at skill ${route.stoppedAt.skill}: ${route.stoppedAt.detail}` };
   }
@@ -171,7 +212,7 @@ export async function planProfessionLeveling(deps: AuctionDeps, args: LevelingAr
       ...(n.estimatedUnitPrice !== undefined ? { estimated_unit_price: fmt.money(n.estimatedUnitPrice) } : {}),
     }));
   }
-  if (route.notes.length) out.notes = route.notes;
+  if (route.notes.length || notes.length) out.notes = [...route.notes, ...notes];
   if (st.missingSkill.length) out.missing_skill_data = st.missingSkill;
   out.top_choices_now = route.ranking.slice(0, 5).map((r) => ({
     recipe: r.name,

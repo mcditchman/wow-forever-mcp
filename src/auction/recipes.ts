@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { join } from "node:path";
 import { characterSlug, type BlizzardClient } from "../blizzard.js";
 import type { SpellRow } from "../everlook.js";
+import { parseReagents } from "../finders.js";
 
 const RECIPE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -41,6 +42,15 @@ export function matchSpell(rows: SpellRow[], name: string, profession: string, c
     .filter((r) => r.yellow > 0 && String(r.name ?? "").toLowerCase() === n && String(r.skill ?? "").toLowerCase() === p)
     .sort((a, b) => a.id - b.id);
   return (craftedItemId !== undefined ? hits.find((r) => r.creates === craftedItemId) : undefined) ?? hits[0];
+}
+
+/** A recipe the character could learn: at a trainer (`trainerCost`) and/or from a recipe item (`recipeItemId`). */
+export interface LearnableRecipe {
+  recipe: Recipe;
+  /** Learn level (EverlookDB's skillrank). */
+  at: number;
+  trainerCost?: number;
+  recipeItemId?: number;
 }
 
 export interface SpellTable {
@@ -120,6 +130,40 @@ export class RecipeBook {
     }
     this.writeCache(recipe);
     return recipe;
+  }
+
+  /**
+   * Recipes of a profession the character doesn't know yet that could help between `skill` and `limitSkill`: with skill
+   * levels, learnable at or below `limitSkill`, not gray at `skill`, and taught by a trainer or a recipe item.
+   * Ids are the negative spell id, so they never collide with Blizzard recipe ids. Sorted by learn level, then name.
+   */
+  async learnable(profession: string, known: Recipe[], skill: number, limitSkill: number): Promise<LearnableRecipe[]> {
+    const p = profession.trim().toLowerCase();
+    const knownSpells = new Set(known.map((r) => r.spellId).filter((x): x is number => x !== undefined));
+    const knownNames = new Set(known.map((r) => r.name.toLowerCase()));
+    const out: LearnableRecipe[] = [];
+    for (const r of await this.loadSpells()) {
+      if (!(r.yellow > 0) || String(r.skill ?? "").toLowerCase() !== p) continue;
+      if (knownSpells.has(r.id) || knownNames.has(String(r.name ?? "").toLowerCase())) continue;
+      if (r.skillrank > limitSkill || r.gray <= skill) continue;
+      const trainer = String(r.source ?? "").includes("trainer");
+      if (!trainer && !(r.recipe > 0)) continue;
+      out.push({
+        recipe: {
+          recipeId: -r.id,
+          name: r.name,
+          spellId: r.id,
+          craftedItemId: r.creates > 0 ? r.creates : undefined,
+          craftedQty: r.yield > 0 ? r.yield : 1,
+          reagents: parseReagents(r.reagent_ids, r.reagents),
+          skill: { yellow: r.yellow, green: r.green, gray: r.gray },
+        },
+        at: r.skillrank,
+        ...(trainer ? { trainerCost: r.train_cost ?? 0 } : {}),
+        ...(r.recipe > 0 ? { recipeItemId: r.recipe } : {}),
+      });
+    }
+    return out.sort((a, b) => a.at - b.at || a.recipe.name.localeCompare(b.recipe.name));
   }
 
   /** Known recipes with reagents and crafted item from Blizzard only (no skill levels); undefined if the profession is unknown. */

@@ -628,7 +628,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
     "Find enchants by name, slot, stat or skill (EverlookDB): effect, reagents, skill levels, where learned, and reagent cost at current AH prices when auction data exists.",
     {
       name: z.string().optional().describe("Part of the enchant's name, spell or effect"),
-      slot: z.string().optional().describe('Slot, e.g. "bracer", "chest", "weapon", "boots"'),
+      slot: z.string().optional().describe('Slot, e.g. "bracer", "chest", "boots", "gloves", "cloak", "weapon", "2h weapon"'),
       stat: z.string().optional().describe('Stat it adds, e.g. "stamina", "agility", "spell power", "fire resistance"'),
       max_skill: z.number().int().optional().describe("Only enchants learnable at or below this Enchanting skill"),
       limit: z.number().int().min(1).max(100).optional().describe("Default 25"),

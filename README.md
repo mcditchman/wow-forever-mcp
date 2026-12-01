@@ -44,9 +44,11 @@ The server reads `.env` from the project root, whatever working directory it's s
 | `get_guild` | Guild info and roster (class/race resolved) |
 | `get_item` / `search_items` | Item game data; `include_sources` adds drop sources and rates |
 | `find_zone` / `get_zone` | Zone ids; zone level range, flight masters, trainers, vendors and quest list |
-| `find_quest` / `get_quest` | Quest search by name/zone; quest level, objectives, giver coordinates, chain, rewards |
-| `get_npc` | NPC level, location and coordinates, drops with rates, quests it gives |
+| `find_quest` / `get_quest` | Quest search by name, zone, level range, faction or reputation gained; quest level, objectives, giver coordinates, chain, rewards |
+| `find_npc` / `get_npc` | NPC search by name, zone, service (trainer, innkeeper, flight master, …), what they train or sell; NPC level, location and coordinates, drops with rates, quests it gives |
 | `search_spells` / `get_recipe` | Spell ids; recipe reagents |
+| `find_enchants` | Enchants by name, slot, stat or skill: effect, reagents, skill levels, where learned, reagent cost at current AH prices |
+| `get_server_status` | Servers up or down per region, patch rolling out, client build, auction data freshness |
 | `lookup_fan_db` | One EverlookDB record (objects such as ore and herb nodes, spells) |
 | `get_rulesets` | Rulesets (WoW Forever's replacement for realms) |
 | `blizzard_api_get` | Raw GET for anything else |
@@ -68,7 +70,7 @@ The price, deal and profession tools (every auction tool except `get_auction_hou
 | `get_price_history` | Hourly or daily price series for one item, with min, max and trend | "How has Peacebloom moved over the last week?" |
 | `find_auction_deals` | Current listings priced well below the 7-day median (default 30% below); `flip` also shows resale value after the 5% cut | "Anything on the auction house worth flipping right now?" |
 | `find_gear_by_suffix` | The cheapest gear listed now with a suffix (`of the Defender`) or a suffix that adds a stat (`Defense`), across all items, cheapest first; optional `max_price_copper`. Needs the suffix names the addon learns (see [Live prices from in game](#live-prices-from-in-game)) | "What's the cheapest of the Defender gear?" |
-| `plan_profession_leveling` | A full route from your current skill to a target: crafting steps, shopping list, total cost, buy-bars-vs-smelt-ore for miners | "Plan my Blacksmithing from 125 to 150 at the lowest cost." |
+| `plan_profession_leveling` | A full route from your current skill to a target: crafting steps, shopping list, total cost, buy-bars-vs-smelt-ore for miners. Adds recipes worth learning (trainer, or a recipe item listed on the AH) when they get further or cost less, with what learning costs | "Plan my Blacksmithing from 125 to 150 at the lowest cost." |
 | `find_crafting_profit` | Your known recipes ranked by profit: product price after the AH cut minus current reagent cost | "Which of my Blacksmithing recipes make money right now?" |
 
 ### Which houses get collected
@@ -227,7 +229,7 @@ Nothing else is installed: no global packages, services or registry entries beyo
 
 - **Blizzard API** (official): quest text and rewards, quest lists per zone, items, spells, recipes, auctions. It has no quest levels, givers, objectives, NPCs, drop tables or zone info.
 - **[EverlookDB](https://everlookdb.com)** (community fan database) fills those gaps: quest levels, givers and objectives, NPC levels, spawns and drops, zone level ranges, ore and herb nodes, and recipe skill-up levels. Lines marked ≈ are classic-db (Classic 1.12) estimates not yet confirmed in Forever.
-  - This server reads single records (`/quest/{id}.md`, `/npc/{id}.md`, ... and the object endpoints) when you ask about something, plus three whole-table downloads (spells, items, zones) for recipe skill levels, item names and zone ids.
+  - This server reads single records (`/quest/{id}.md`, `/npc/{id}.md`, ... and the object endpoints) when you ask about something, plus whole-table downloads (spells, items, zones, NPCs, quests, enchants) for recipe skill levels and learnable recipes, item names, zone ids, and the NPC, quest and enchant searches. `get_server_status` reads `/api/v1/status` live.
   - It never uses EverlookDB's search or query endpoints.
   - An optional free key (`EVERLOOK_API_KEY`, sent as `X-API-Key`) raises the limit from 5 to 50 requests a second. If the site answers "too many requests", every request waits for its Retry-After (30 seconds when none is given).
   - Requests identify themselves with a User-Agent that names this repository.

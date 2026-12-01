@@ -97,6 +97,42 @@ export const STAT_ALIASES: Record<string, string> = {
   "arcane resistance": "arcane_res",
 };
 
+/** Everyday slot words → EverlookDB's enchant slot values (wrist, feet, hands, back, twohand, …). */
+export const SLOT_ALIASES: Record<string, string> = {
+  bracer: "wrist",
+  bracers: "wrist",
+  wrists: "wrist",
+  boot: "feet",
+  boots: "feet",
+  foot: "feet",
+  glove: "hands",
+  gloves: "hands",
+  hand: "hands",
+  cloak: "back",
+  cape: "back",
+  "2h": "twohand",
+  "2h weapon": "twohand",
+  "two-hand": "twohand",
+  "two hand": "twohand",
+  "two-handed": "twohand",
+  "two-hand weapon": "twohand",
+  "two handed weapon": "twohand",
+  ring: "finger",
+  belt: "waist",
+  helm: "head",
+  helmet: "head",
+  pants: "legs",
+  leggings: "legs",
+  shoulders: "shoulder",
+  "one-hand": "weapon",
+  "1h": "weapon",
+};
+
+const slotValue = (slot: string | undefined) => {
+  const w = slot?.trim().toLowerCase();
+  return w ? (SLOT_ALIASES[w] ?? w) : undefined;
+};
+
 export interface EnchantQuery {
   name?: string;
   slot?: string;
@@ -127,7 +163,7 @@ export function findEnchants(rows: EnchantRow[], q: EnchantQuery): { total: numb
   const hits = rows.filter(
     (r) =>
       (has(r.name, q.name) || has(r.spell, q.name) || has(r.effect, q.name)) &&
-      has(r.slot, q.slot) &&
+      has(r.slot, slotValue(q.slot)) &&
       (!column || Number(r[column]) > 0) &&
       (q.max_skill === undefined || r.skillrank <= q.max_skill),
   );
