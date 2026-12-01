@@ -224,3 +224,27 @@ test("fallback-priced recipe competes on cost and ranks normally", () => {
   assert.deepEqual(r.ranking.map((x) => [x.recipeId, x.costPerPoint]), [[1, 8], [2, 50]]);
   assert.equal(r.total, 16);
 });
+
+test("a recipe is not used below its learn level", () => {
+  const A = recipe(1, "A", [[10, 1]], { yellow: 100, green: 105, gray: 110 });
+  const B = recipe(-2, "B", [[20, 1]], { yellow: 100, green: 110, gray: 120 }, { learn: { via: "trainer", cost: 0, at: 105 } });
+  const r = planRoute(
+    input({ skill: 100, target: 110, recipes: [A, B], ladders: new Map([[10, lad([100, 100])], [20, lad([10, 100])]]) }),
+  );
+  assert.deepEqual(
+    r.steps.map((s) => [s.name, s.from, s.to]),
+    [
+      ["A", 100, 105],
+      ["B", 105, 110],
+    ],
+  );
+});
+
+test("reached reports how far the route got", () => {
+  const A = recipe(1, "A", [[10, 1]], { yellow: 110, green: 115, gray: 120 });
+  const ladders = new Map([[10, lad([100, 1000])]]);
+  const stopped = planRoute(input({ skill: 115, target: 130, recipes: [A], ladders }));
+  assert.equal(stopped.stoppedAt?.reason, "no_recipe");
+  assert.equal(stopped.reached, 120);
+  assert.equal(planRoute(input({ skill: 110, target: 118, recipes: [A], ladders })).reached, 118);
+});

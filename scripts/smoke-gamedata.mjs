@@ -18,6 +18,10 @@ const calls = [
   ["search_spells", { name: "judgement", page_size: 5 }],
   ["get_recipe", { recipe_id: 1632 }],
   ["lookup_fan_db", { type: "object", id: 1731, max_chars: 800 }],
+  ["find_npc", { trains: "Blacksmithing", zone: "Orgrimmar" }],
+  ["find_enchants", { slot: "bracer", stat: "stamina" }],
+  ["get_server_status", {}],
+  ["find_quest", { name: "", zone: "Barrens", min_level: 15, max_level: 20, limit: 5 }],
 ];
 let errors = 0;
 for (const [name, args] of calls) {

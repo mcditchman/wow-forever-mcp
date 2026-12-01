@@ -3,6 +3,7 @@ import type { BlizzardClient } from "../blizzard.js";
 import type { EverlookDb } from "../everlook.js";
 import * as fmt from "../format.js";
 import type { ToolFn } from "../toolkit.js";
+import { findEnchants, type EnchantQuery } from "../finders.js";
 import type { AuctionConfig } from "./config.js";
 import { characterFaction, characterMarket, houseArg, resolveHouses, type CharacterMarket } from "./houses.js";
 import { findDeals } from "./deals.js";
@@ -563,6 +564,35 @@ export async function findGearBySuffix(deps: AuctionDeps, args: GearSearchArgs):
   return out;
 }
 
+/** find_enchants: EverlookDB enchants, plus reagent cost at the house's current prices when it has auction data. */
+export async function findEnchantsAt(deps: AuctionDeps, args: EnchantQuery & HouseArgs): Promise<unknown> {
+  const found = findEnchants(await deps.fanDb.table("enchants"), args);
+  if ("error" in found) return found;
+  const out: Record<string, unknown> = { total: found.total, enchants: found.enchants };
+  let house: Awaited<ReturnType<typeof pickHouse>> | undefined;
+  try {
+    house = await pickHouse(deps, { house: args.house }); // args.name is the enchant name, not a character
+  } catch {
+    house = undefined; // costs are a bonus; the enchants still answer
+  }
+  if (!house || "error" in house || deps.store.lastObservation(house.id) === undefined) return out;
+  const ids = [...new Set(found.enchants.flatMap((e) => e.reagents.map((r) => String(r.itemId))))];
+  const latest = new Map([...deps.store.latest(house.id, ids)].filter(([, l]) => l.listedNow));
+  out.house = { id: house.id, name: house.name };
+  out.enchants = found.enchants.map((e) => {
+    if (!e.reagents.length) return e;
+    let cost = 0;
+    const notListed: string[] = [];
+    for (const r of e.reagents) {
+      const row = latest.get(String(r.itemId));
+      if (row) cost += row.low * r.quantity;
+      else notListed.push(r.name);
+    }
+    return { ...e, reagent_cost: fmt.money(cost), ...(notListed.length ? { not_listed: notListed } : {}) };
+  });
+  return out;
+}
+
 export const houseShape = {
   house: z
     .union([z.string(), z.number()])
@@ -592,6 +622,20 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
       return run(a);
     })) as ToolFn;
   const itemInput = z.union([z.number().int(), z.string()]);
+
+  tool(
+    "find_enchants",
+    "Find enchants by name, slot, stat or skill (EverlookDB): effect, reagents, skill levels, where learned, and reagent cost at current AH prices when auction data exists.",
+    {
+      name: z.string().optional().describe("Part of the enchant's name, spell or effect"),
+      slot: z.string().optional().describe('Slot, e.g. "bracer", "chest", "boots", "gloves", "cloak", "weapon", "2h weapon"'),
+      stat: z.string().optional().describe('Stat it adds, e.g. "stamina", "agility", "spell power", "fire resistance"'),
+      max_skill: z.number().int().optional().describe("Only enchants learnable at or below this Enchanting skill"),
+      limit: z.number().int().min(1).max(100).optional().describe("Default 25"),
+      house: houseShape.house,
+    },
+    async (a) => findEnchantsAt(deps, a),
+  );
 
   tool(
     "get_item_prices",

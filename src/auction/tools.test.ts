@@ -16,6 +16,7 @@ import {
   getPriceHistory,
   pricesFrom,
   registerAuctionTools,
+  findEnchantsAt,
   type AuctionDeps,
 } from "./tools.js";
 import { ItemNames } from "./items.js";
@@ -869,4 +870,32 @@ test("find_gear_by_suffix is registered and looks up the whole-house overlay onc
   const r = await handlersFor(deps)("find_gear_by_suffix", { suffix: "of the Defender", house: 113 });
   assert.equal(r.listed_versions, 2);
   assert.equal(whole, 1);
+});
+
+
+test("find_enchants adds reagent cost at the house's current prices and names unlisted reagents", async () => {
+  const { deps, store } = setup();
+  const at = Math.floor((Date.now() - 3_600_000) / 1000) * 1000;
+  store.saveSnapshot(113, "main", at, {
+    items: [{ itemKey: "10940", itemId: 10940, low: 50, median: 60, quantity: 9, listings: 2 }],
+    ladders: new Map(),
+  });
+  (deps as any).fanDb = {
+    table: async () => [
+      { id: 1, name: "Stamina +2", slot: "chest", sta: 2, skillrank: 15, yellow: 70, green: 90, gray: 110, reagents: "Strange Dust x2, Rare Thing", reagent_ids: "10940:2,99999:1" },
+    ],
+  };
+  const r: any = await findEnchantsAt(deps, { slot: "chest", house: 113 });
+  assert.equal(r.enchants[0].reagent_cost, "0g 1s 0c");
+  assert.deepEqual(r.enchants[0].not_listed, ["Rare Thing"]);
+  assert.deepEqual(r.house, { id: 113, name: "Horde Auction House" });
+  // An enchant-name filter is not a character name: costs still come back.
+  const byName: any = await findEnchantsAt(deps, { name: "stamina", house: 113 });
+  assert.equal(byName.enchants[0].reagent_cost, "0g 1s 0c");
+  // Without auction data the enchants still come back, just without costs.
+  const empty = setup();
+  (empty.deps as any).fanDb = (deps as any).fanDb;
+  const r2: any = await findEnchantsAt(empty.deps, { slot: "chest", house: 113 });
+  assert.equal(r2.enchants[0].name, "Stamina +2");
+  assert.equal(r2.enchants[0].reagent_cost, undefined);
 });

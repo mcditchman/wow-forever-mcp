@@ -39,10 +39,25 @@ export interface SpellRow {
   green: number;
   gray: number;
   creates: number;
+  /** How it is learned, comma list: "trainer", "recipe", "quest", "auto", … */
+  source: string;
+  /** Training cost in copper (trainer recipes). */
+  train_cost: number;
+  /** Item id of the recipe item that teaches it, 0 if none. */
+  recipe: number;
+  /** "itemId:qty,itemId:qty" */
+  reagent_ids: string;
+  /** "Mithril Bar x10, Guardian Gloves" — names in the same order as reagent_ids */
+  reagents: string;
+  yield: number;
+  /** Cooldown between crafts (ms), 0 if none. */
+  cooldown_ms?: number;
 }
 export interface ItemRow {
   id: number;
   name: string;
+  /** How it is obtained, comma list: "vendor", "drop", "crafted", … */
+  source?: string;
 }
 export interface ZoneRow {
   id: number;
@@ -51,6 +66,57 @@ export interface ZoneRow {
   max_level: number;
   faction: string;
   continent: string;
+}
+export interface NpcRow {
+  id: number;
+  name: string;
+  title?: string;
+  level?: number;
+  maxlevel?: number;
+  zone?: string;
+  /** Comma list, e.g. "quests, vendor, trainer". */
+  services?: string;
+  /** Profession or class trained, e.g. "Blacksmithing", "Rogue". */
+  trains?: string;
+  /** Comma list of goods, e.g. "Leatherworking patterns, Enchanting formulas". */
+  sells?: string;
+  teaches?: string;
+}
+export interface QuestRow {
+  id: number;
+  name: string;
+  /** 0 when unknown. */
+  level: number;
+  reqlevel: number;
+  zone?: string;
+  zone_id?: number;
+  /** "alliance" | "horde" | "both" */
+  faction?: string;
+  giver?: string;
+  giver_id?: number;
+  /** Comma list, e.g. "Thunder Bluff +100". */
+  reputation?: string;
+  xp?: number;
+}
+export interface EnchantRow {
+  id: number;
+  name: string;
+  spell?: string;
+  spell_id?: number;
+  effect?: string;
+  slot?: string;
+  profession?: string;
+  skillrank: number;
+  yellow: number;
+  green: number;
+  gray: number;
+  reagents?: string;
+  reagent_ids?: string;
+  learn?: string;
+  temporary?: number;
+  url?: string;
+  /** Stat columns: sta, agi, str, int, spi, armor, attack_power, spell_power, healing, … */
+  [stat: string]: unknown;
 }
 
 const NOTE =
@@ -259,11 +325,19 @@ export class EverlookDb {
     return page;
   }
 
+  /** Server and patch status per region (not cached: it changes by the minute). */
+  status(): Promise<any> {
+    return this.getJson("/api/v1/status", "server status");
+  }
+
   table(name: "spells"): Promise<SpellRow[]>;
   table(name: "items"): Promise<ItemRow[]>;
   table(name: "zones"): Promise<ZoneRow[]>;
+  table(name: "npcs"): Promise<NpcRow[]>;
+  table(name: "quests"): Promise<QuestRow[]>;
+  table(name: "enchants"): Promise<EnchantRow[]>;
   /** A whole EverlookDB table (game data only), downloaded once and cached on disk for 7 days. */
-  async table(name: "spells" | "items" | "zones"): Promise<unknown[]> {
+  async table(name: "spells" | "items" | "zones" | "npcs" | "quests" | "enchants"): Promise<unknown[]> {
     const file = join(this.cacheDir, `table-${name}.json`);
     const c = this.readCache(file, TABLE_TTL_MS);
     if (Array.isArray(c?.data) && c.data.length) return c.data;
