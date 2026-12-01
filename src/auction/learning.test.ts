@@ -50,9 +50,12 @@ test("skips candidates with unpriceable reagents", () => {
   const r = planWithLearning(input, [U]);
   assert.deepEqual(r.learned, []);
   assert.equal(r.route.reached, 120);
-  // A vendor price makes it priceable.
-  const priced = planWithLearning({ ...input, fallbackPrices: new Map([[99, 5]]) }, [U]);
-  assert.deepEqual(priced.learned.map((x) => x.recipeId), [-2]);
+  // A vendor estimate alone (Blizzard's purchase_price, which drop-only items have too) is not enough...
+  const estimated = planWithLearning({ ...input, fallbackPrices: new Map([[99, 5]]) }, [U]);
+  assert.deepEqual(estimated.learned, []);
+  // ...but an item vendors really sell is.
+  const vendorSold = planWithLearning({ ...input, fallbackPrices: new Map([[99, 5]]) }, [U], { vendorSold: new Set([99]) });
+  assert.deepEqual(vendorSold.learned.map((x) => x.recipeId), [-2]);
 });
 
 test("stops at the time budget", () => {
@@ -63,4 +66,15 @@ test("stops at the time budget", () => {
   const r = planWithLearning(input, cands, { now: () => (t += 25_000) });
   assert.equal(r.stoppedEarly, true);
   assert.ok(r.route.reached >= planRoute(input).reached);
+});
+
+test("recipes learnable only above the first route's reach are still tried in later rounds", () => {
+  const A = recipe(1, [[10, 1]], { yellow: 110, green: 115, gray: 120 });
+  const T1 = recipe(-2, [[20, 1]], { yellow: 115, green: 130, gray: 140 }, trainer(10, 100));
+  const T2 = recipe(-3, [[20, 1]], { yellow: 135, green: 150, gray: 165 }, trainer(10, 135));
+  const fillers = [4, 5, 6, 7].map((i) => recipe(-i, [[30, 1]], { yellow: 115, green: 130, gray: 140 }, trainer(1000, 100)));
+  const input: RouteInput = { skill: 110, maxSkill: 300, target: 160, recipes: [A], ladders: new Map([[10, lad(100)], [20, lad(50)], [30, lad(5000)]]) };
+  const r = planWithLearning(input, [...fillers, T1, T2], { shortlist: 2 });
+  assert.equal(r.route.reached, 160);
+  assert.deepEqual(r.learned.map((x) => x.recipeId).sort((a, b) => a - b), [-3, -2]);
 });

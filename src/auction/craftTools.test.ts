@@ -306,3 +306,16 @@ test("a learnable lookup failure still plans with known recipes", async () => {
   assert.ok(r.steps.length > 0);
   assert.ok(r.notes.some((n: string) => /recipes to learn/.test(n)));
 });
+
+test("a candidate whose reagent vendors sell is learnable; a drop-only one is not", async () => {
+  resetProfessionGuard();
+  const run = async (source: string) => {
+    const { deps, store } = setup(learnBook([{ recipe: BRONZE, at: 65, trainerCost: 300 }]), 1000, { 501: 50 });
+    (deps as any).fanDb = { table: async () => [{ id: 501, name: "Bronze Bar", source }] };
+    snap(store, { 500: 100 }, { 500: [{ price: 100, quantity: 100 }] }); // 501 is not on the AH
+    return (await planProfessionLeveling(deps, { profession: "Blacksmithing", house: 113 })) as any;
+  };
+  assert.deepEqual((await run("vendor")).learn?.map((l: any) => l.recipe), ["Bronze Rod"]);
+  resetProfessionGuard();
+  assert.equal((await run("drop")).learn, undefined);
+});

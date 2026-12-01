@@ -66,3 +66,8 @@ test("quests only in the Blizzard index still match name searches without table 
   // With a level filter only quests with known levels can match.
   assert.deepEqual(ids(searchQuests(rows, index, { name: "wolves", max_level: 10, limit: 25 })), [1]);
 });
+
+test("faction filter keeps quests marked both", () => {
+  const rows = [q({ id: 1, name: "H", faction: "horde" }), q({ id: 2, name: "A", faction: "alliance" }), q({ id: 3, name: "Both", faction: "both" })];
+  assert.deepEqual(ids(searchQuests(rows, undefined, { name: "", faction: "horde", limit: 25 })).sort(), [1, 3]);
+});

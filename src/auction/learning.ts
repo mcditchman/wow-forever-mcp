@@ -8,10 +8,16 @@ import { planRoute, type Route, type RouteInput } from "./route.js";
 export interface LearningOptions {
   /** Most recipes to add (default 10). */
   maxAdds?: number;
-  /** After the first round, only this many of its best candidates are tried again (default 15). */
+  /**
+   * After the first round, only this many of its best candidates are tried again (default: all). A recipe learnable
+   * only above the first route's reach ties with doing nothing in round 1, so a shortlist can drop exactly the
+   * recipes that carry the route past the next gray-out; the time budget bounds the search instead.
+   */
   shortlist?: number;
   /** Stop searching after this long and return the best route so far (default 20 s). */
   budgetMs?: number;
+  /** Items vendors really sell: only these count as priced by a vendor estimate for a candidate's reagents. */
+  vendorSold?: Set<number>;
   now?: () => number;
 }
 
@@ -36,20 +42,24 @@ const learnCostOf = (rs: Recipe[]) => rs.reduce((sum, r) => sum + (r.learn?.cost
 const beats = (a: Scored, b: Scored) =>
   a.route.reached > b.route.reached || (a.route.reached === b.route.reached && a.route.total + a.learnCost < b.route.total + b.learnCost);
 
-/** Every reagent has a price: listed on the AH, a vendor price, or a conversion (smelt) whose inputs are listed. */
-function priceable(recipe: Recipe, input: RouteInput): boolean {
+/**
+ * Every reagent has a real price: listed on the AH, sold by a vendor (and vendor-priced), or made by a conversion (smelt)
+ * whose inputs are listed. A vendor estimate alone isn't enough: Blizzard gives drop-only items a purchase price too.
+ */
+function priceable(recipe: Recipe, input: RouteInput, vendorSold: Set<number>): boolean {
   const listed = (id: number) => (input.ladders.get(id)?.length ?? 0) > 0;
   return recipe.reagents.every(
     (r) =>
       listed(r.itemId) ||
-      input.fallbackPrices?.has(r.itemId) ||
+      (vendorSold.has(r.itemId) && input.fallbackPrices?.has(r.itemId)) ||
       (input.conversions ?? []).some((c) => c.craftedItemId === r.itemId && c.reagents.every((x) => listed(x.itemId))),
   );
 }
 
 export function planWithLearning(input: RouteInput, candidates: Recipe[], opts: LearningOptions = {}): LearningResult {
   const maxAdds = opts.maxAdds ?? 10;
-  const shortlist = opts.shortlist ?? 15;
+  const shortlist = opts.shortlist ?? Number.POSITIVE_INFINITY;
+  const vendorSold = opts.vendorSold ?? new Set<number>();
   const budgetMs = opts.budgetMs ?? 20_000;
   const now = opts.now ?? Date.now;
   const start = now();
@@ -57,7 +67,9 @@ export function planWithLearning(input: RouteInput, candidates: Recipe[], opts: 
   const plan = (chosen: Recipe[]) => planRoute({ ...input, recipes: [...input.recipes, ...chosen] });
   let best: Scored = { route: planRoute(input), learnCost: 0 };
   let chosen: Recipe[] = [];
-  let pool = candidates.filter((c) => c.skill && priceable(c, input));
+  const all = candidates.filter((c) => c.skill && priceable(c, input, vendorSold));
+  let pool = all;
+  let reached = best.route.reached;
   let stoppedEarly = false;
 
   for (let round = 0; round < maxAdds && pool.length; round++) {
@@ -79,6 +91,11 @@ export function planWithLearning(input: RouteInput, candidates: Recipe[], opts: 
     if (top && beats(top, best)) {
       best = top;
       chosen = [...chosen, top.added!];
+      // Getting further brings recipes with higher learn levels into play: try every candidate again.
+      if (best.route.reached > reached) {
+        reached = best.route.reached;
+        pool = all;
+      }
     } else break;
     if (stoppedEarly) break;
   }

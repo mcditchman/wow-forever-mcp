@@ -50,10 +50,14 @@ export interface SpellRow {
   /** "Mithril Bar x10, Guardian Gloves" — names in the same order as reagent_ids */
   reagents: string;
   yield: number;
+  /** Cooldown between crafts (ms), 0 if none. */
+  cooldown_ms?: number;
 }
 export interface ItemRow {
   id: number;
   name: string;
+  /** How it is obtained, comma list: "vendor", "drop", "crafted", … */
+  source?: string;
 }
 export interface ZoneRow {
   id: number;
@@ -86,7 +90,7 @@ export interface QuestRow {
   reqlevel: number;
   zone?: string;
   zone_id?: number;
-  /** "alliance" | "horde" | "" (both) */
+  /** "alliance" | "horde" | "both" */
   faction?: string;
   giver?: string;
   giver_id?: number;

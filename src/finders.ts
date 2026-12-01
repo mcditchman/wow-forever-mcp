@@ -147,10 +147,13 @@ export interface EnchantHit {
   slot?: string;
   effect?: string;
   reagents: { itemId: number; name: string; quantity: number }[];
-  skill: { orange: number; yellow: number; green: number; gray: number };
+  skill?: { orange: number; yellow: number; green: number; gray: number };
   learn?: string;
   temporary?: true;
   url?: string;
+  profession?: string;
+  /** How a non-profession enchant is obtained (e.g. "item"). */
+  source?: string;
 }
 
 /** Enchants matching every given filter, sorted by skill then name. */
@@ -165,15 +168,17 @@ export function findEnchants(rows: EnchantRow[], q: EnchantQuery): { total: numb
       (has(r.name, q.name) || has(r.spell, q.name) || has(r.effect, q.name)) &&
       has(r.slot, slotValue(q.slot)) &&
       (!column || Number(r[column]) > 0) &&
-      (q.max_skill === undefined || r.skillrank <= q.max_skill),
+      // Item enchants (scopes, armor kits, librams) have no profession or skill: a skill limit is about learning one.
+      (q.max_skill === undefined || (!!r.profession && r.skillrank <= q.max_skill)),
   );
-  hits.sort((a, b) => a.skillrank - b.skillrank || a.name.localeCompare(b.name));
+  const itemLast = (r: EnchantRow) => Number(!r.profession);
+  hits.sort((a, b) => itemLast(a) - itemLast(b) || a.skillrank - b.skillrank || a.name.localeCompare(b.name));
   const enchants = hits.slice(0, clampLimit(q.limit)).map((r) => {
-    const hit: EnchantHit = {
-      name: r.name,
-      reagents: parseReagents(r.reagent_ids ?? "", r.reagents ?? ""),
-      skill: { orange: r.skillrank, yellow: r.yellow, green: r.green, gray: r.gray },
-    };
+    const hit: EnchantHit = { name: r.name, reagents: parseReagents(r.reagent_ids ?? "", r.reagents ?? "") };
+    if (r.profession) {
+      hit.profession = r.profession;
+      hit.skill = { orange: r.skillrank, yellow: r.yellow, green: r.green, gray: r.gray };
+    } else if (r.source) hit.source = String(r.source);
     if (r.spell) hit.spell = r.spell;
     if (r.slot) hit.slot = r.slot;
     if (r.effect) hit.effect = r.effect;

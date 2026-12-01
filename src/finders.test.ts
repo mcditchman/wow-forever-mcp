@@ -39,9 +39,9 @@ test("parseReagents pairs ids with names and quantities", () => {
 });
 
 const ENCHANTS = [
-  { id: 41, name: "Stamina +2", slot: "chest", sta: 2, skillrank: 15, yellow: 70, green: 90, gray: 110, reagents: "Strange Dust", reagent_ids: "10940:1", learn: "trainer" },
-  { id: 50, name: "Agility +1", slot: "wrist", agi: 1, skillrank: 80, yellow: 100, green: 120, gray: 140, reagents: "", reagent_ids: "" },
-  { id: 60, name: "Stamina +3", slot: "wrist", sta: 3, skillrank: 120, yellow: 140, green: 160, gray: 180, reagents: "", reagent_ids: "" },
+  { id: 41, name: "Stamina +2", slot: "chest", profession: "Enchanting", sta: 2, skillrank: 15, yellow: 70, green: 90, gray: 110, reagents: "Strange Dust", reagent_ids: "10940:1", learn: "trainer" },
+  { id: 50, name: "Agility +1", slot: "wrist", profession: "Enchanting", agi: 1, skillrank: 80, yellow: 100, green: 120, gray: 140, reagents: "", reagent_ids: "" },
+  { id: 60, name: "Stamina +3", slot: "wrist", profession: "Enchanting", sta: 3, skillrank: 120, yellow: 140, green: 160, gray: 180, reagents: "", reagent_ids: "" },
 ] as unknown as EnchantRow[];
 
 test("find_enchants requires a filter", () => {
@@ -114,4 +114,21 @@ test("find_enchants understands everyday slot names", () => {
   assert.deepEqual(one("cloak"), ["Cloak"]);
   assert.deepEqual(one("two-hand"), ["2H"]);
   assert.deepEqual(one("2h weapon"), ["2H"]);
+});
+
+test("find_enchants applies max_skill only to profession enchants and lists item enchants last", () => {
+  const rows = [
+    { id: 1, name: "Scope +2", slot: "ranged", profession: "", skillrank: 0, yellow: 0, green: 0, gray: 0, source: "item", sta: 0 },
+    { id: 2, name: "Stamina +1", slot: "wrist", profession: "Enchanting", skillrank: 100, yellow: 120, green: 140, gray: 160, sta: 1, learn: "trainer" },
+    { id: 3, name: "Armor Kit Stamina", slot: "chest", profession: "", skillrank: 0, yellow: 0, green: 0, gray: 0, source: "item", sta: 3 },
+  ] as unknown as EnchantRow[];
+  const r = findEnchants(rows, { max_skill: 150 });
+  assert.ok(!("error" in r));
+  assert.deepEqual(r.enchants.map((e) => e.name), ["Stamina +1"]);
+  assert.equal(r.enchants[0].profession, "Enchanting");
+  const all = findEnchants(rows, { stat: "stamina" });
+  assert.ok(!("error" in all));
+  assert.deepEqual(all.enchants.map((e) => e.name), ["Stamina +1", "Armor Kit Stamina"]);
+  assert.equal(all.enchants[1].skill, undefined);
+  assert.equal(all.enchants[1].source, "item");
 });

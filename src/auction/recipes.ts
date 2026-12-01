@@ -134,7 +134,7 @@ export class RecipeBook {
 
   /**
    * Recipes of a profession the character doesn't know yet that could help between `skill` and `limitSkill`: with skill
-   * levels, learnable at or below `limitSkill`, not gray at `skill`, and taught by a trainer or a recipe item.
+   * levels, learnable at or below `limitSkill`, not gray at `skill`, without a cooldown, and taught by a trainer or a recipe item.
    * Ids are the negative spell id, so they never collide with Blizzard recipe ids. Sorted by learn level, then name.
    */
   async learnable(profession: string, known: Recipe[], skill: number, limitSkill: number): Promise<LearnableRecipe[]> {
@@ -146,6 +146,7 @@ export class RecipeBook {
       if (!(r.yellow > 0) || String(r.skill ?? "").toLowerCase() !== p) continue;
       if (knownSpells.has(r.id) || knownNames.has(String(r.name ?? "").toLowerCase())) continue;
       if (r.skillrank > limitSkill || r.gray <= skill) continue;
+      if ((r.cooldown_ms ?? 0) > 0) continue; // transmutes, mooncloth: can't be crafted over and over to level
       const trainer = String(r.source ?? "").includes("trainer");
       if (!trainer && !(r.recipe > 0)) continue;
       out.push({

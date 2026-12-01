@@ -176,6 +176,7 @@ test("learnable lists unknown trainer and recipe-item spells in range", async ()
     row({ id: 9933, name: "Heavy Mithril Pants", skill: "Blacksmithing", skillrank: 185, yellow: 185, green: 200, gray: 220, source: "recipe", recipe: 7975 }),
     row({ id: 9964, name: "Mithril Spurs", skill: "Blacksmithing", skillrank: 215, yellow: 215, green: 235, gray: 255, creates: 7969, source: "recipe", recipe: 7989, reagent_ids: "3860:4", reagents: "Mithril Bar x4", yield: 2 }),
     row({ id: 9999, name: "Drop Only", skill: "Blacksmithing", skillrank: 210, yellow: 210, green: 230, gray: 250, source: "", recipe: 0 }),
+    row({ id: 9998, name: "Daily Bar", skill: "Blacksmithing", skillrank: 210, yellow: 210, green: 230, gray: 250, source: "trainer", cooldown_ms: 86_400_000 }),
   ];
   const book = new RecipeBook(api, { table: async () => more }, dir);
   const known = [{ recipeId: 1868, name: "Heavy Grinding Stone", craftedQty: 1, reagents: [], spellId: 3337 }];

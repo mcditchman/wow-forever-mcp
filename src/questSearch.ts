@@ -50,7 +50,7 @@ export function searchQuests(rows: QuestRow[] | undefined, index: QuestEntry[] |
       if ((q.min_level !== undefined || q.max_level !== undefined) && level === undefined) continue;
       if (q.min_level !== undefined && level! < q.min_level) continue;
       if (q.max_level !== undefined && level! > q.max_level) continue;
-      if (q.faction && r.faction && r.faction !== q.faction) continue;
+      if (q.faction && r.faction && r.faction !== "both" && r.faction !== q.faction) continue;
       if (q.reputation?.trim() && !norm(r.reputation ?? "").includes(norm(q.reputation))) continue;
       const hit: QuestHit = { id: r.id, name: r.name, zones, categories: [...(e?.categories ?? [])] };
       if (r.level > 0) hit.level = r.level;

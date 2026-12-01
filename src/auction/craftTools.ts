@@ -140,7 +140,21 @@ export async function planProfessionLeveling(deps: AuctionDeps, args: LevelingAr
   }
 
   const reagentIds = new Set<number>();
+  const knownReagents = new Set<number>();
+  for (const r of [...st.recipes, ...conversions]) for (const x of r.reagents) knownReagents.add(x.itemId);
   for (const r of [...st.recipes, ...conversions, ...candidates]) for (const x of r.reagents) reagentIds.add(x.itemId);
+  // Which candidate reagents vendors really sell (EverlookDB's item table): only those may be costed at a vendor estimate.
+  const vendorSold = new Set<number>();
+  if (candidates.length) {
+    try {
+      const wanted = new Set([...reagentIds].filter((id) => !knownReagents.has(id)));
+      for (const row of (await deps.fanDb?.table("items")) ?? []) {
+        if (wanted.has(row.id) && /\bvendor\b/.test(String(row.source ?? ""))) vendorSold.add(row.id);
+      }
+    } catch {
+      /* without the item table, candidates need AH-listed reagents */
+    }
+  }
   const ladders = new Map<number, LadderStep[]>();
   const fallbackPrices = new Map<number, number>();
   const current = store.ladders(house.id, [...reagentIds].map(String)); // the current sources, looked up once
@@ -150,11 +164,16 @@ export async function planProfessionLeveling(deps: AuctionDeps, args: LevelingAr
       ladders.set(id, ladder);
       continue;
     }
+    if (!knownReagents.has(id) && !vendorSold.has(id)) continue; // a candidate reagent no vendor sells: no estimate
     const v = await items.vendorPrice(id);
     if (v !== undefined && v > 0) fallbackPrices.set(id, v);
   }
 
-  const learning = planWithLearning({ skill: st.skill, maxSkill: st.maxSkill, target, recipes: st.recipes, ladders, conversions, fallbackPrices }, candidates);
+  const learning = planWithLearning(
+    { skill: st.skill, maxSkill: st.maxSkill, target, recipes: st.recipes, ladders, conversions, fallbackPrices },
+    candidates,
+    { vendorSold },
+  );
   const route = learning.route;
   const learnedById = new Map(learning.learned.map((r) => [r.recipeId, r]));
   const viaText = (r: Recipe) => (r.learn?.via === "ah" ? "AH" : "trainer");
