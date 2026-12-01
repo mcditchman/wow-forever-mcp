@@ -13,6 +13,12 @@ const row = (r: Partial<SpellRow> & Pick<SpellRow, "id" | "name" | "skill">): Sp
   green: 2,
   gray: 3,
   creates: 0,
+  source: "trainer",
+  train_cost: 0,
+  recipe: 0,
+  reagent_ids: "",
+  reagents: "",
+  yield: 1,
   ...r,
 });
 

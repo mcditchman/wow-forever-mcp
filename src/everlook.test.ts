@@ -298,3 +298,32 @@ test("same-site redirects are followed with the key; other sites are refused", (
       assert.ok(!calls.some((c) => c.url.startsWith("https://elsewhere.example")));
     },
   ));
+
+// ---------- extras: more tables, server status ----------
+
+test("table accepts npcs, quests and enchants", () =>
+  withFetch(
+    () => json({ build: "x", data: [{ id: 1, name: "A" }] }),
+    async (calls) => {
+      const db = new EverlookDb(tmp());
+      assert.deepEqual(await db.table("npcs"), [{ id: 1, name: "A" }]);
+      assert.deepEqual(await db.table("quests"), [{ id: 1, name: "A" }]);
+      assert.deepEqual(await db.table("enchants"), [{ id: 1, name: "A" }]);
+      assert.deepEqual(
+        calls.map((c) => c.url),
+        ["npcs", "quests", "enchants"].map((n) => `https://everlookdb.com/downloads/${n}.json`),
+      );
+    },
+  ));
+
+test("status fetches /api/v1/status without caching", () =>
+  withFetch(
+    (_u, i) => (i < 2 ? json({ pill: { kind: "up" }, regions: [] }) : new Response("", { status: 503 })),
+    async (calls) => {
+      const db = new EverlookDb(tmp());
+      assert.deepEqual(await db.status(), { pill: { kind: "up" }, regions: [] });
+      await db.status();
+      assert.deepEqual(calls.map((c) => c.url), ["https://everlookdb.com/api/v1/status", "https://everlookdb.com/api/v1/status"]);
+      await assert.rejects(db.status(), (e: EverlookHttpError) => e.message === "EverlookDB returned 503 for server status.");
+    },
+  ));
