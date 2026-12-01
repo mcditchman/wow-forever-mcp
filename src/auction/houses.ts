@@ -8,9 +8,25 @@ export interface HouseInfo {
   name: string;
   faction: Faction;
   set: number;
+  /** The ruleset this set is confirmed to belong to, or null if unconfirmed. */
+  ruleset: string | null;
 }
 
 const FACTIONS: Faction[] = ["alliance", "horde", "blackwater"];
+
+/**
+ * Sets whose ruleset has been confirmed, by ruleset id. The API can't tell: every ruleset lists all
+ * 15 houses and the ruleset in the URL is ignored. Confirm another by posting an item at an odd
+ * price on that ruleset's auction house and finding which house lists it after the next snapshot.
+ */
+export const CONFIRMED_SETS: Record<number, { set: number; ruleset: string; evidence: string }> = {
+  2: { set: 2, ruleset: "Normal", evidence: "a marker auction posted on Normal Horde turned up in house 114 on 2026-11-15" },
+};
+
+/** Any ruleset id works in auction URLs: Blizzard ignores it and returns the same houses and listings. */
+export const URL_RULESET = 2;
+
+const rulesetOfSet = (set: number): string | null => Object.values(CONFIRMED_SETS).find((c) => c.set === set)?.ruleset ?? null;
 
 function factionOf(name: string): Faction | undefined {
   const n = name.toLowerCase();
@@ -27,7 +43,7 @@ export function parseHouseIndex(index: { auctions: { id: number; name: string }[
   }
   const out: HouseInfo[] = [];
   for (const [faction, list] of byFaction) {
-    list.sort((a, b) => a.id - b.id).forEach((a, i) => out.push({ id: a.id, name: a.name, faction, set: i + 1 }));
+    list.sort((a, b) => a.id - b.id).forEach((a, i) => out.push({ id: a.id, name: a.name, faction, set: i + 1, ruleset: rulesetOfSet(i + 1) }));
   }
   return out.sort((a, b) => a.id - b.id);
 }
@@ -37,8 +53,9 @@ export function autoHouses(
   faction: "alliance" | "horde" | undefined,
   listingCounts: Map<number, number>,
   factionError?: string,
+  excludeSets: number[] = [],
 ): { ids: number[]; set: number; reason: string } {
-  const sets = [...new Set(houses.map((h) => h.set))].sort((a, b) => a - b);
+  const sets = [...new Set(houses.map((h) => h.set))].filter((s) => !excludeSets.includes(s)).sort((a, b) => a - b);
   if (sets.length === 0) throw new Error("No auction houses found.");
   const count = (h: HouseInfo) => listingCounts.get(h.id) ?? 0;
   let best = sets[0];
@@ -60,24 +77,35 @@ export function autoHouses(
     : factionError
       ? `the default character's faction could not be looked up (${factionError}), so chosen by most total listings (${bestScore})`
       : `no default character, so chosen by most total listings (${bestScore})`;
-  const reason = `set ${best} (houses ${ids.join(", ")}): ${why}; the set-to-ruleset mapping is unconfirmed`;
+  const reason = `set ${best} (houses ${ids.join(", ")}): ${why}; which ruleset this set belongs to is unconfirmed`;
   return { ids, set: best, reason };
 }
 
-const factionCache = new Map<string, "alliance" | "horde">();
+export interface CharacterMarket {
+  faction: "alliance" | "horde";
+  ruleset?: { id: number; name: string };
+}
+const characterCache = new Map<string, CharacterMarket>();
 
-export async function characterFaction(
-  api: Pick<BlizzardClient, "get">,
-  character: { name: string; surname: string },
-): Promise<"alliance" | "horde"> {
+/** A character's faction and, when the profile has it, ruleset. */
+export async function characterMarket(api: Pick<BlizzardClient, "get">, character: { name: string; surname: string }): Promise<CharacterMarket> {
   const key = `${character.name}-${character.surname}`.toLowerCase();
-  const cached = factionCache.get(key);
+  const cached = characterCache.get(key);
   if (cached) return cached;
   const p = await api.get(`/profile/wow/character/${characterSlug(character.name, character.surname)}`, "profile");
   const type = String(p?.faction?.type ?? "").toLowerCase();
   if (type !== "alliance" && type !== "horde") throw new Error(`Could not determine the faction of ${character.name} ${character.surname}.`);
-  factionCache.set(key, type);
-  return type;
+  const id = Number(p?.ruleset?.id);
+  const market: CharacterMarket = {
+    faction: type,
+    ...(p?.ruleset && Number.isInteger(id) ? { ruleset: { id, name: String(p.ruleset.name ?? `ruleset ${id}`) } } : {}),
+  };
+  characterCache.set(key, market);
+  return market;
+}
+
+export async function characterFaction(api: Pick<BlizzardClient, "get">, character: { name: string; surname: string }): Promise<"alliance" | "horde"> {
+  return (await characterMarket(api, character)).faction;
 }
 
 export type HouseStore = Pick<AuctionStore, "houseListingCounts" | "lastSnapshot" | "getMeta" | "setMeta" | "changeStamp">;
@@ -93,6 +121,7 @@ let resolveCache = new WeakMap<object, Map<string, { at: number; stamp: string; 
 /** Test hook: forget cached house resolutions. */
 export function clearHouseCache(): void {
   resolveCache = new WeakMap();
+  characterCache.clear();
 }
 
 /**
@@ -125,9 +154,32 @@ async function computeHouses(
   defaultCharacter: { name: string; surname: string } | undefined,
   nowMs: number,
 ): Promise<ResolvedHouses> {
-  const index = await api.get("/data/wow/ruleset/1/auctions/index", "dynamic");
+  const index = await api.get(`/data/wow/ruleset/${URL_RULESET}/auctions/index`, "dynamic");
   const all = parseHouseIndex(index);
   if (Array.isArray(cfg.houses)) return { ids: cfg.houses, reason: "AH_HOUSES list", all };
+  const members = (set: number) => all.filter((h) => h.set === set).map((h) => h.id).sort((a, b) => a - b);
+
+  let faction: "alliance" | "horde" | undefined;
+  let ruleset: { id: number; name: string } | undefined;
+  let factionError: string | undefined;
+  if (cfg.houses === "auto" && defaultCharacter) {
+    try {
+      ({ faction, ruleset } = await characterMarket(api, defaultCharacter));
+    } catch (e) {
+      factionError = e instanceof Error ? e.message : String(e);
+    }
+  }
+  // The default character's ruleset has confirmed houses: use them, with no guessing and no first run.
+  const confirmed = ruleset ? CONFIRMED_SETS[ruleset.id] : undefined;
+  if (ruleset && confirmed && members(confirmed.set).length > 0) {
+    const ids = members(confirmed.set);
+    const reason = `${confirmed.ruleset} ruleset (the default character's): houses ${ids.join(", ")}, confirmed (${confirmed.evidence})`;
+    store.setMeta("auto_set", String(confirmed.set));
+    store.setMeta("auto_faction", `${faction}@${ruleset.id}`);
+    store.setMeta("auto_reason", reason);
+    return { ids, reason, all };
+  }
+
   const counts = store.houseListingCounts();
   if (counts.size === 0) {
     return { ids: all.map((h) => h.id), reason: "first run: collecting every house once to find the active market", all };
@@ -140,22 +192,12 @@ async function computeHouses(
     const ids = all.filter((h) => (counts.get(h.id) ?? 1) > 0 || stale(h.id)).map((h) => h.id);
     return { ids, reason: "AH_HOUSES=all: every house with listings; empty houses are skipped and rechecked daily", all };
   }
-  let faction: "alliance" | "horde" | undefined;
-  let factionError: string | undefined;
-  if (defaultCharacter) {
-    try {
-      faction = await characterFaction(api, defaultCharacter);
-    } catch (e) {
-      factionError = e instanceof Error ? e.message : String(e);
-    }
-  }
   // The set is decided once (right after the first run) and kept, so near-equal sets can't flap.
   // It is re-evaluated only when the faction changes: "none" = no default character, "unknown" = the
   // lookup failed (a later successful lookup re-evaluates); a failing lookup never discards a choice.
-  const tag = faction ?? (defaultCharacter ? "unknown" : "none");
+  const tag = faction ? (ruleset ? `${faction}@${ruleset.id}` : faction) : defaultCharacter ? "unknown" : "none";
   const storedSet = Number(store.getMeta("auto_set"));
   const storedTag = store.getMeta("auto_faction");
-  const members = (set: number) => all.filter((h) => h.set === set).map((h) => h.id).sort((a, b) => a - b);
   const valid = storedTag !== undefined && Number.isInteger(storedSet) && members(storedSet).length > 0;
   if (valid && (storedTag === tag || factionError !== undefined)) {
     let reason = store.getMeta("auto_reason") ?? `set ${storedSet}; ${KEPT}`;
@@ -166,8 +208,11 @@ async function computeHouses(
   if (all.some((h) => !counts.has(h.id))) {
     return { ids: all.map((h) => h.id), reason: "first run still in progress: collecting every house once to find the active market", all };
   }
-  const auto = autoHouses(all, faction, counts, factionError);
-  const reason = `${auto.reason}; ${KEPT}`;
+  // A character on an unconfirmed ruleset must not land on houses confirmed for another ruleset.
+  const otherRulesets = ruleset ? Object.entries(CONFIRMED_SETS).filter(([id]) => Number(id) !== ruleset.id).map(([, c]) => c.set) : [];
+  const auto = autoHouses(all, faction, counts, factionError, otherRulesets);
+  const guessed = ruleset ? `${ruleset.name} ruleset (the default character's) has no confirmed houses yet, so guessed: ` : "";
+  const reason = `${guessed}${auto.reason}; ${KEPT}`;
   store.setMeta("auto_set", String(auto.set));
   store.setMeta("auto_faction", tag);
   store.setMeta("auto_reason", reason);

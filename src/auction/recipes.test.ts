@@ -1,43 +1,49 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FanDbHttpError } from "../fandb.js";
-import { parseSkillLevels, parseSpellSitemap, slugify, RecipeBook } from "./recipes.js";
+import type { SpellRow } from "../everlook.js";
+import { matchSpell, RecipeBook } from "./recipes.js";
 
-test("parseSkillLevels prefers the Forever line", () => {
-  const t = "CHANGED Changed in Forever: skill levels 100 / 112 / 125 (Era: 125 / 137 / 150).";
-  assert.deepEqual(parseSkillLevels(t), { yellow: 100, green: 112, gray: 125 });
+const row = (r: Partial<SpellRow> & Pick<SpellRow, "id" | "name" | "skill">): SpellRow => ({
+  skilltype: "profession",
+  skillrank: 1,
+  yellow: 1,
+  green: 2,
+  gray: 3,
+  creates: 0,
+  ...r,
 });
 
-test("parseSkillLevels falls back to the recipe-table pattern", () => {
-  assert.deepEqual(parseSkillLevels("BlacksmithingReagents100 / 112 / 125Heavy Grinding Stone"), { yellow: 100, green: 112, gray: 125 });
+const SPELLS: SpellRow[] = [
+  row({ id: 3337, name: "Heavy Grinding Stone", skill: "Blacksmithing", skillrank: 100, yellow: 100, green: 112, gray: 125, creates: 3486 }),
+  row({ id: 2659, name: "Smelt Bronze", skill: "Mining", skillrank: 65, yellow: 65, green: 90, gray: 115, creates: 2841 }),
+];
+
+test("matchSpell is case-insensitive on name and profession", () => {
+  assert.equal(matchSpell(SPELLS, "heavy grinding stone", "blacksmithing")?.id, 3337);
+  assert.equal(matchSpell(SPELLS, "Smelt Bronze", "Blacksmithing"), undefined);
 });
 
-test("parseSkillLevels returns undefined without levels or when not ascending", () => {
-  assert.equal(parseSkillLevels("nothing to see"), undefined);
-  assert.equal(parseSkillLevels("125 / 112 / 100"), undefined);
+test("collision prefers creates === craftedItemId, else the lowest id", () => {
+  const rows = [row({ id: 11, name: "Thing", skill: "Tailoring", creates: 6 }), row({ id: 10, name: "Thing", skill: "Tailoring", creates: 5 })];
+  assert.equal(matchSpell(rows, "Thing", "Tailoring", 6)?.id, 11);
+  assert.equal(matchSpell(rows, "Thing", "Tailoring")?.id, 10);
+  assert.equal(matchSpell(rows, "Thing", "Tailoring", 999)?.id, 10);
 });
 
-test("slugify", () => {
-  assert.equal(slugify("Veteran's Silvered Chain Helm"), "veterans-silvered-chain-helm");
-  assert.equal(slugify("  Smelt Bronze!! "), "smelt-bronze");
+test("rows with missing names or professions are skipped, not a crash", () => {
+  const bad = { ...row({ id: 1, name: "x", skill: "y" }), name: null, skill: null } as unknown as SpellRow;
+  assert.equal(matchSpell([bad, ...SPELLS], "Heavy Grinding Stone", "Blacksmithing")?.id, 3337);
 });
 
-test("parseSpellSitemap maps slug to all ids ascending", () => {
-  const xml = `<urlset>
-<url><loc>https://zugzugdb.com/spell/9000/heavy-grinding-stone</loc></url>
-<url><loc>https://zugzugdb.com/spell/3337/heavy-grinding-stone</loc></url>
-<url><loc>https://zugzugdb.com/spell/2659/smelt-bronze</loc></url></urlset>`;
-  const m = parseSpellSitemap(xml);
-  assert.equal(m.get("heavy-grinding-stone")?.[0], 3337);
-  assert.deepEqual(m.get("heavy-grinding-stone"), [3337, 9000]);
-  assert.deepEqual(m.get("smelt-bronze"), [2659]);
+test("rows without yellow > 0 don't match", () => {
+  assert.equal(matchSpell([row({ id: 1, name: "Thing", skill: "Tailoring", yellow: 0 })], "Thing", "Tailoring"), undefined);
 });
 
 function setup() {
-  const calls = { api: [] as string[], pages: [] as number[], sitemaps: [] as string[] };
+  const calls = { api: [] as string[], tables: 0 };
   const api = {
     async get(path: string): Promise<any> {
       calls.api.push(path);
@@ -55,25 +61,21 @@ function setup() {
       throw new Error(`unexpected ${path}`);
     },
   };
-  const fanDb = {
-    async sitemap(url: string) {
-      calls.sitemaps.push(url);
-      if (url.endsWith("sitemap-index.xml")) return "<sitemapindex><loc>https://zugzugdb.com/sitemap-spell-1.xml</loc></sitemapindex>";
-      return `<urlset><loc>https://zugzugdb.com/spell/3337/heavy-grinding-stone</loc><loc>https://zugzugdb.com/spell/2659/smelt-bronze</loc></urlset>`;
-    },
-    async page(_t: string, id: number): Promise<any> {
-      calls.pages.push(id);
-      return { text: id === 3337 ? "Changed in Forever: skill levels 100 / 112 / 125 (Era: 1 / 2 / 3)." : "no levels here" };
+  const spells = {
+    async table(_name: "spells"): Promise<SpellRow[]> {
+      calls.tables++;
+      return SPELLS;
     },
   };
-  return { api, fanDb, calls, dir: mkdtempSync(join(tmpdir(), "recipes-")) };
+  return { api, spells, calls, dir: mkdtempSync(join(tmpdir(), "recipes-")) };
 }
+const who = { name: "Test", surname: "Char" };
 
 test("RecipeBook.profession resolves recipes, reports missingSkill, and caches", async () => {
-  const { api, fanDb, calls, dir } = setup();
-  const book = new RecipeBook(api, fanDb, dir);
+  const { api, spells, calls, dir } = setup();
+  const book = new RecipeBook(api, spells, dir);
   const progress: [number, number][] = [];
-  const s = await book.profession({ name: "Test", surname: "Char" }, "blacksmithing", (d, t) => progress.push([d, t]));
+  const s = await book.profession(who, "blacksmithing", (d, t) => progress.push([d, t]));
   assert.equal(s.professionId, 164);
   assert.equal(s.name, "Blacksmithing");
   assert.equal(s.skill, 135);
@@ -85,101 +87,77 @@ test("RecipeBook.profession resolves recipes, reports missingSkill, and caches",
   assert.equal(hgs.craftedItemId, 3486);
   assert.deepEqual(hgs.reagents, [{ itemId: 2838, name: "Heavy Stone", quantity: 3 }]);
   assert.equal(s.recipes.find((r) => r.recipeId === 1600)!.craftedQty, 2);
+  // Smelt Bronze is a Mining spell, so it has no Blacksmithing skill levels.
   assert.deepEqual([...s.missingSkill].sort(), ["Mystery Thing", "Smelt Bronze"]);
   assert.deepEqual(progress, [[1, 3], [2, 3], [3, 3]]);
+  assert.equal(calls.tables, 1); // the table is loaded once per book
 
-  const apiBefore = calls.api.filter((p) => p.includes("/recipe/")).length;
-  const pagesBefore = calls.pages.length;
-  const s2 = await book.profession({ name: "Test", surname: "Char" }, "Blacksmithing");
+  const recipeCalls = () => calls.api.filter((p) => p.includes("/recipe/")).length;
+  const before = recipeCalls();
+  const s2 = await book.profession(who, "Blacksmithing");
   assert.equal(s2.recipes.length, 3);
-  assert.equal(calls.api.filter((p) => p.includes("/recipe/")).length, apiBefore);
-  assert.equal(calls.pages.length, pagesBefore);
+  // Heavy Grinding Stone has skill levels, so it comes from the cache; the two without are looked up again.
+  assert.equal(recipeCalls() - before, 2);
 });
 
-test("RecipeBook retries a 429 from ZugZugDB", async () => {
-  const { api, fanDb, dir } = setup();
-  let first = true;
-  const flaky = {
-    sitemap: fanDb.sitemap,
-    async page(t: "spell", id: number): Promise<any> {
-      if (first) {
-        first = false;
-        throw new FanDbHttpError("ZugZugDB returned 429 for spell 3337.", 429);
-      }
-      return fanDb.page(t, id);
-    },
-  };
-  const s = await new RecipeBook(api, flaky, dir, 1).profession({ name: "Test", surname: "Char" }, "Blacksmithing");
+test("cached recipe without skill is re-resolved", async () => {
+  const { api, spells, dir } = setup();
+  mkdirSync(join(dir, "recipes"), { recursive: true });
+  writeFileSync(join(dir, "recipes", "1868.json"), JSON.stringify({ recipeId: 1868, name: "Heavy Grinding Stone", craftedQty: 1, reagents: [] }));
+  const s = await new RecipeBook(api, spells, dir).profession(who, "Blacksmithing");
   assert.deepEqual(s.recipes.find((r) => r.recipeId === 1868)!.skill, { yellow: 100, green: 112, gray: 125 });
 });
 
-function flakyBook(errFor: (id: number, n: number) => Error | undefined, backoff = 1) {
-  const { api, fanDb, dir } = setup();
-  const attempts = new Map<number, number>();
+test("a failed spells download is retried by the next call", async () => {
+  const { api, dir } = setup();
+  let n = 0;
   const flaky = {
-    sitemap: fanDb.sitemap,
-    async page(t: "spell", id: number): Promise<any> {
-      const n = (attempts.get(id) ?? 0) + 1;
-      attempts.set(id, n);
-      const e = errFor(id, n);
-      if (e) throw e;
-      return fanDb.page(t, id);
+    async table(): Promise<SpellRow[]> {
+      if (++n === 1) throw new Error("EverlookDB returned 503 for the spells table.");
+      return SPELLS;
     },
   };
-  return { book: new RecipeBook(api, flaky, dir, backoff), attempts };
-}
-const who = { name: "Test", surname: "Char" };
-
-test("a 429 with retryAfterMs waits at least that long", async () => {
-  const { book } = flakyBook((id, n) => (id === 3337 && n === 1 ? new FanDbHttpError("429", 429, 60) : undefined));
-  const t0 = Date.now();
-  await book.profession(who, "Blacksmithing");
-  assert.ok(Date.now() - t0 >= 55, `elapsed ${Date.now() - t0}`);
-});
-
-test("a 500 whose message mentions 429 is not retried", async () => {
-  const { book, attempts } = flakyBook((id) => (id === 3337 ? new FanDbHttpError("ZugZugDB returned 500 for spell 3337 (not 429).", 500) : undefined));
-  await assert.rejects(book.profession(who, "Blacksmithing"), /500/);
-  assert.equal(attempts.get(3337), 1);
-});
-
-test("exhausted 429 retries rethrow", async () => {
-  const { book, attempts } = flakyBook((id) => (id === 3337 ? new FanDbHttpError("ZugZugDB returned 429", 429) : undefined));
-  await assert.rejects(book.profession(who, "Blacksmithing"), /429/);
-  assert.equal(attempts.get(3337), 5);
-});
-
-test("a 404 on the first spell candidate falls through to the next", async () => {
-  const { api, fanDb, dir } = setup();
-  const book = new RecipeBook(
-    api,
-    {
-      sitemap: async (url: string) =>
-        url.endsWith("sitemap-index.xml")
-          ? fanDb.sitemap(url)
-          : `<urlset><loc>https://zugzugdb.com/spell/3000/heavy-grinding-stone</loc><loc>https://zugzugdb.com/spell/3337/heavy-grinding-stone</loc></urlset>`,
-      page: async (t: "spell", id: number): Promise<any> => {
-        if (id === 3000) throw new FanDbHttpError("ZugZugDB has no spell 3000.", 404);
-        return fanDb.page(t, id);
-      },
-    },
-    dir,
-    1,
-  );
+  const book = new RecipeBook(api, flaky, dir);
+  await assert.rejects(book.profession(who, "Blacksmithing"), /503/);
   const s = await book.profession(who, "Blacksmithing");
   assert.equal(s.recipes.find((r) => r.recipeId === 1868)!.spellId, 3337);
 });
 
-test("a 404 on every candidate lands in missingSkill", async () => {
-  const { book } = flakyBook((id) => (id === 3337 ? new FanDbHttpError("ZugZugDB has no spell 3337.", 404) : undefined));
-  const s = await book.profession(who, "Blacksmithing");
-  assert.ok(s.missingSkill.includes("Heavy Grinding Stone"));
+test("RecipeBook.profession rejects unknown professions", async () => {
+  const { api, spells, dir } = setup();
+  await assert.rejects(new RecipeBook(api, spells, dir).profession(who, "Alchemy"), /Test Char doesn't know Alchemy\. Known: Blacksmithing, Cooking/);
 });
 
-test("RecipeBook.profession rejects unknown professions", async () => {
-  const { api, fanDb, dir } = setup();
-  await assert.rejects(
-    new RecipeBook(api, fanDb, dir).profession({ name: "Test", surname: "Char" }, "Alchemy"),
-    /Test Char doesn't know Alchemy\. Known: Blacksmithing, Cooking/,
-  );
+test("allKnown reads every profession", async () => {
+  const { api, spells, calls, dir } = setup();
+  const twoTiers = {
+    async get(path: string): Promise<any> {
+      if (!path.endsWith("/professions")) return api.get(path);
+      calls.api.push(path);
+      return {
+        primaries: [
+          {
+            profession: { id: 164, name: "Blacksmithing" },
+            tiers: [
+              { tier: { id: 1 }, known_recipes: [{ id: 1868, name: "Heavy Grinding Stone" }] },
+              { tier: { id: 2 }, known_recipes: [{ id: 1600, name: "Smelt Bronze" }, { id: 1868, name: "Heavy Grinding Stone" }] },
+            ],
+          },
+          { profession: { id: 186, name: "Mining" }, tiers: [{ tier: { id: 3 } }] },
+        ],
+        secondaries: [{ profession: { id: 185, name: "Cooking" }, tiers: [{ tier: { id: 4 }, known_recipes: [{ id: 1, name: "Mystery Thing" }] }] }],
+      };
+    },
+  };
+  const book = new RecipeBook(twoTiers, spells, dir);
+  const all = await book.allKnown(who);
+  assert.deepEqual(all.map((r) => r.recipeId), [1868, 1600, 1]);
+  assert.equal(all.find((r) => r.recipeId === 1600)!.craftedQty, 2);
+  assert.equal(all.find((r) => r.recipeId === 1600)!.craftedItemId, 2841);
+  assert.equal(calls.tables, 0); // Blizzard only: no EverlookDB lookups
+  assert.equal(existsSync(join(dir, "recipes")), false); // never writes the cache
+  // So a later profession() still looks up skill levels.
+  const s = await book.profession(who, "Blacksmithing");
+  assert.deepEqual(s.recipes.find((r) => r.recipeId === 1868)!.skill, { yellow: 100, green: 112, gray: 125 });
+  assert.equal(calls.tables, 1);
 });

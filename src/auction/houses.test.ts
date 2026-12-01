@@ -69,6 +69,7 @@ const cfg = (houses: AuctionConfig["houses"]): AuctionConfig => ({
   dailyDays: 0,
   pollMinutes: 15,
   collect: true,
+  wowDir: "",
 });
 const fakeApi = {
   async get(path: string) {
@@ -235,4 +236,51 @@ test("resolveHouses auto: no set is picked or kept until every house has a snaps
   const done = await resolveHouses(factionApi("ALLIANCE") as any, store as any, cfg("auto"), who);
   assert.deepEqual(done.ids, [110, 113, 116]);
   assert.equal(store.meta.get("auto_set"), "1");
+});
+
+/** A profile API for a character on a given faction and ruleset. */
+const rulesetApi = (faction: string, ruleset: { id: number; name: string }) => ({
+  async get(path: string) {
+    if (path.includes("/auctions/index")) return INDEX;
+    return { faction: { type: faction }, ruleset };
+  },
+});
+const NORMAL = { id: 2, name: "Normal" };
+const PVP = { id: 1, name: "PvP" };
+
+test("parseHouseIndex names the ruleset of confirmed sets only (Normal = 111, 114, 117)", () => {
+  const houses = parseHouseIndex(INDEX);
+  for (const id of [111, 114, 117]) assert.equal(houses.find((h) => h.id === id)?.ruleset, "Normal");
+  for (const id of [110, 113, 116, 112, 119, 123]) assert.equal(houses.find((h) => h.id === id)?.ruleset, null);
+});
+
+test("resolveHouses auto: a character on a confirmed ruleset gets that ruleset's houses, replacing a guessed set", async () => {
+  clearHouseCache();
+  const store = fakeStore(full([[113, 196_112], [114, 180_000]])); // set 1 is busier for horde
+  store.meta.set("auto_set", "1");
+  store.meta.set("auto_faction", "horde");
+  store.meta.set("auto_reason", "set 1 (guessed)");
+  const r = await resolveHouses(rulesetApi("HORDE", NORMAL) as any, store as any, cfg("auto"), { name: "Not", surname: "Prot" });
+  assert.deepEqual(r.ids, [111, 114, 117]);
+  assert.match(r.reason, /Normal ruleset .*confirmed/);
+  assert.equal(store.meta.get("auto_set"), "2");
+});
+
+test("resolveHouses auto: a confirmed ruleset needs no first run of every house", async () => {
+  clearHouseCache();
+  const r = await resolveHouses(rulesetApi("ALLIANCE", NORMAL) as any, fakeStore(new Map()) as any, cfg("auto"), { name: "First", surname: "Run" });
+  assert.deepEqual(r.ids, [111, 114, 117]);
+});
+
+test("resolveHouses auto: a character on an unconfirmed ruleset never gets another ruleset's confirmed houses", async () => {
+  clearHouseCache();
+  const store = fakeStore(full([[113, 100], [114, 900], [120, 50]])); // Normal's horde house is the busiest
+  const r = await resolveHouses(rulesetApi("HORDE", PVP) as any, store as any, cfg("auto"), { name: "Pvp", surname: "Char" });
+  assert.deepEqual(r.ids, [110, 113, 116]);
+  assert.match(r.reason, /PvP.*unconfirmed/);
+});
+
+test("autoHouses skips excluded sets", () => {
+  const counts = new Map([[113, 100], [114, 900]]);
+  assert.deepEqual(autoHouses(parseHouseIndex(INDEX), "horde", counts, undefined, [2]).ids, [110, 113, 116]);
 });

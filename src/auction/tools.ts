@@ -1,31 +1,193 @@
 import { z } from "zod";
 import type { BlizzardClient } from "../blizzard.js";
-import type { FanDb } from "../fandb.js";
+import type { EverlookDb } from "../everlook.js";
 import * as fmt from "../format.js";
 import type { ToolFn } from "../toolkit.js";
 import type { AuctionConfig } from "./config.js";
-import { characterFaction, houseArg, resolveHouses } from "./houses.js";
+import { characterFaction, characterMarket, houseArg, resolveHouses, type CharacterMarket } from "./houses.js";
 import { findDeals } from "./deals.js";
 import { registerCraftTools } from "./craftTools.js";
+import { registerSalesTools, sellsFor, SELLS_DESCRIPTION, SELLS_NOTE } from "./salesTools.js";
 import type { ItemNames } from "./items.js";
 import type { RecipeBook } from "./recipes.js";
-import type { AuctionStore } from "./store.js";
-import { noteToolUse, scheduleStatus } from "./schedule.js";
+import { LAST_SKIPS, changedSaveFiles, findSaveFiles, importGameScans } from "./gameImport.js";
+import type { AuctionStore, CheapestOverlay, PriceSource } from "./store.js";
+import { LEFT_LABEL } from "./leftAh.js";
+import {
+  bonusSetsMatching,
+  keysWithSuffix,
+  loadSuffixes,
+  splitSuffix,
+  suffixNames,
+  suffixStats,
+  variantLabel,
+  type SuffixTable,
+} from "./suffixes.js";
+import { noteToolUse } from "./schedule.js";
+import { backgroundJobStatus, nextPricesExpected } from "./tray.js";
 
 export interface AuctionDeps {
   api: BlizzardClient;
   store: AuctionStore;
   cfg: AuctionConfig;
-  fanDb: FanDb;
+  fanDb: EverlookDb;
   cacheDir: string;
   items: ItemNames;
   recipes: RecipeBook;
   /** Test hook: how long a recipe lookup may take before the tools answer "loading" (default 45 s). */
   guardMs?: number;
   defaultCharacter?: { name: string; surname: string };
+  /** The user's characters (WOW_CHARACTERS plus the default), default first. */
+  characters?: Who[];
+  /** Which background job get_auction_houses describes (default: this OS). */
+  platform?: NodeJS.Platform;
+  /**
+   * Imports new in-game scans; the tool wrapper awaits it before each auction tool runs. Never throws
+   * (see gameImporter). Resolves to the number of save files found, when it got that far.
+   */
+  importGame?: () => Promise<GameImportStatus | void>;
+  /** Where the tool wrapper logs import errors (default: stderr with the server's prefix). */
+  log?: (m: string) => void;
+}
+
+export interface GameImportStatus {
+  saveFiles: number;
+}
+
+/** get_auction_houses' left-the-AH status: how much the comparison has seen, and how the bucket rule is holding up. */
+function leftStatus(store: AuctionStore) {
+  const c = store.leftCheck();
+  return {
+    label: LEFT_LABEL,
+    since: c.since === null ? null : new Date(c.since).toISOString(),
+    intervals: c.intervals,
+    skipped_long_gaps: c.longGaps,
+    bucket_check: {
+      checked: c.checked,
+      inconsistent: c.inconsistent,
+      by_transition: Object.fromEntries(Object.entries(c.byTransition).filter(([, [, bad]]) => bad > 0)),
+    },
+  };
+}
+
+const stderr = (m: string) => console.error(`[wow-forever-mcp] ${m}`);
+const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** A logger that writes each distinct message once, so an error that repeats on every call doesn't flood stderr. */
+function onceLogger(log: (m: string) => void): (m: string) => void {
+  const seen = new Set<string>();
+  return (m) => {
+    if (seen.has(m)) return;
+    seen.add(m);
+    log(m);
+  };
+}
+
+export interface GameImporterOptions {
+  api: Pick<BlizzardClient, "get">;
+  store: AuctionStore;
+  cfg: AuctionConfig;
+  region: string;
+  defaultCharacter?: Who;
+  /** Default: stderr with the server's prefix. */
+  log?: (m: string) => void;
+}
+
+/**
+ * `AuctionDeps.importGame`: imports new scans from the addon's save files. It stats each save file
+ * once, and resolves houses (which may ask Blizzard for the house index) only when one changed since
+ * the last import; the house list then comes from resolveHouses' cache, which pickHouse reuses.
+ * Never throws: an error (a busy DB, a failed house lookup) is logged once per distinct message.
+ */
+export function gameImporter(o: GameImporterOptions): () => Promise<GameImportStatus | void> {
+  const log = o.log ?? stderr;
+  const logError = onceLogger(log);
+  return async () => {
+    try {
+      const wowDir = o.cfg.wowDir;
+      if (!wowDir) return { saveFiles: 0 };
+      const { count, changed } = changedSaveFiles(o.store, wowDir);
+      if (changed.length > 0) {
+        const { all } = await resolveHouses(o.api, o.store, o.cfg, o.defaultCharacter);
+        importGameScans({
+          store: o.store,
+          houses: all,
+          wowDir,
+          files: changed,
+          region: o.region,
+          hourlyDays: o.cfg.hourlyDays,
+          dailyDays: o.cfg.dailyDays,
+          log,
+        });
+      }
+      return { saveFiles: count };
+    } catch (e) {
+      logError(`in-game scan import failed: ${errorText(e)}`);
+    }
+  };
+}
+
+/**
+ * Where the house's current prices come from, with their age in whole minutes. When one endpoint's
+ * current source is an in-game scan and the other's a Blizzard snapshot, both, per endpoint; otherwise
+ * the newer source. "no data yet" when there is none (the tools answer "no data yet" before asking).
+ * Prefixed with the newest capture when an overlay applied for the house (`overlay`: the house's
+ * `cheapestOverlay`, when the tool call already has it); only a full read names a scan as the source.
+ */
+export function pricesFrom(store: AuctionStore, houseId: number, nowMs: number, overlay?: CheapestOverlay): string {
+  const label = (s: PriceSource) => {
+    const n = Math.max(0, Math.floor((nowMs - s.at) / 60_000));
+    return s.kind === "game" ? `in-game scan by ${s.character}, ${n} min ago` : `Blizzard snapshot, ${n} min ago`;
+  };
+  const main = store.currentSource(houseId, "main");
+  const commodities = store.currentSource(houseId, "commodities");
+  const newer = main && commodities ? (commodities.at > main.at ? commodities : main) : (main ?? commodities);
+  if (!newer) return "no data yet";
+  const base =
+    main && commodities && main.kind !== commodities.kind
+      ? `${label(main)} (gear and other items); ${label(commodities)} (materials and other stackables)`
+      : label(newer);
+  const cap = store.lastCheapestCapture(houseId);
+  if (!cap) return base;
+  // The overlay holds only rows newer than each key's own base time, so any row (or unlisted key) means it applied.
+  const o = overlay ?? store.cheapestOverlay(houseId);
+  if (o.rows.size > 0 || o.unlisted.size > 0) {
+    const full = cap.coverage === "full";
+    const who = full && cap.fullSource === "self" ? "in-game scan by" : full && cap.fullSource === "other" ? "another addon's AH scan seen by" : "searches by";
+    const n = Math.max(0, Math.floor((nowMs - cap.endedMs) / 60_000));
+    return `cheapest prices from ${who} ${cap.character}, ${n} min ago; other prices from ${base}`;
+  }
+  return base;
+}
+
+/**
+ * When Blizzard's next snapshot for the house is due (about an hour after its newest one), as an ISO
+ * time; null when there is none yet or it is overdue (due any minute).
+ */
+export function nextBlizzardPrices(store: AuctionStore, houseId: number, nowMs: number): string | null {
+  const next = nextPricesExpected(store.lastSnapshot(houseId), nowMs);
+  return next === undefined ? null : new Date(next).toISOString();
+}
+
+/** The recently skipped in-game scans (meta written by importGameScans), read defensively. */
+function recentSkips(store: AuctionStore): { scan_id: string; reason: string; at: string | null }[] {
+  let v: unknown;
+  try {
+    v = JSON.parse(store.getMeta(LAST_SKIPS) ?? "[]");
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(v)) return [];
+  return v.flatMap((x) => {
+    if (!x || typeof x !== "object" || typeof x.reason !== "string") return [];
+    const atMs = Number(x.atMs);
+    return [{ scan_id: String(x.scanId ?? ""), reason: x.reason, at: Number.isFinite(atMs) ? iso(atMs) : null }];
+  });
 }
 
 const DAY = 86_400_000;
+/** Snapshots come hourly, so a day of them gives a usable 7-day median baseline. */
+const DEAL_MIN_HOURS = 24;
 
 export interface HouseArgs {
   house?: string | number;
@@ -77,23 +239,40 @@ export async function pickHouse(
 }
 
 type ItemInput = number | string;
-type Resolved = { id: number } | { input: ItemInput };
+/** `suffix`: the input named a gear version ('Jazeraint Chestguard of the Defender'), lower-case. */
+type Resolved = { id: number; suffix?: string } | { input: ItemInput };
 
-async function resolveItems(deps: AuctionDeps, inputs: ItemInput[]): Promise<Resolved[]> {
+export async function resolveItems(deps: AuctionDeps, inputs: ItemInput[], suffixes?: SuffixTable): Promise<Resolved[]> {
   const out: Resolved[] = [];
   for (const input of inputs) {
     if (typeof input === "number") out.push({ id: input });
     else if (/^\d+$/.test(input.trim())) out.push({ id: Number(input.trim()) });
     else {
       const found = await deps.items.find(input, 1);
-      out.push(found.length ? { id: found[0].id } : { input });
+      if (found.length) {
+        out.push({ id: found[0].id });
+        continue;
+      }
+      // No item has that name: it may be a base name plus a known suffix.
+      const split = suffixes && splitSuffix(input, suffixes);
+      const base = split && split.base ? await deps.items.find(split.base, 1) : [];
+      out.push(split && base.length ? { id: base[0].id, suffix: split.suffix } : { input });
     }
   }
   return out;
 }
 
-const variantLabel = (key: string) => (key.includes(":") ? `bonus ${key.slice(key.indexOf(":") + 1)}` : "base");
-const pct = (now: number, then: number | undefined) =>
+/**
+ * An item's keys, narrowed to the asked-for suffix when there is one. When no version with that suffix
+ * has been seen, all keys come back with a note saying so.
+ */
+function keysFor(keys: string[], r: { suffix?: string }, suffixes: SuffixTable): { keys: string[]; note?: string } {
+  if (!r.suffix) return { keys };
+  const narrowed = keysWithSuffix(keys, r.suffix, suffixes);
+  if (narrowed.length) return { keys: narrowed };
+  return { keys, note: `no "${r.suffix}" version of this item has been seen; showing every version` };
+}
+export const pct = (now: number, then: number | undefined) =>
   then ? `${now >= then ? "+" : ""}${Math.round(((now - then) / then) * 100)}%` : undefined;
 const iso = (ms: number) => new Date(ms).toISOString();
 
@@ -110,18 +289,30 @@ export async function getItemPrices(deps: AuctionDeps, args: ItemPricesArgs): Pr
   if (inputs.length === 0) throw new Error("Provide items (or item).");
   const houseOut = { id: house.id, name: house.name };
   const first = store.firstSnapshot(house.id);
-  if (store.lastSnapshot(house.id) === undefined) {
+  if (store.lastObservation(house.id) === undefined) {
     return { house: houseOut, status: "no data yet", collecting_since: null, items: [] };
   }
   const now = Date.now();
+  const source = pricesFrom(store, house.id, now);
   const results: unknown[] = [];
-  for (const r of await resolveItems(deps, inputs)) {
+  const suffixes = loadSuffixes(store);
+  const label = (k: string) => variantLabel(k, suffixes);
+  const resolvedItems = await resolveItems(deps, inputs, suffixes);
+  const perItem = resolvedItems.map((r) => ("id" in r ? { id: r.id, ...keysFor(store.itemKeysForItem(house.id, r.id), r, suffixes) } : undefined));
+  const sells = await sellsFor(
+    deps,
+    house.id,
+    perItem.flatMap((p) => (p ? p.keys.map((k) => ({ itemId: p.id, itemKey: k })) : [])),
+    now,
+  );
+  for (const [n, r] of resolvedItems.entries()) {
     if (!("id" in r)) {
       results.push({ input: r.input, status: "not_found" });
       continue;
     }
     const name = await items.name(r.id);
-    const keys = store.itemKeysForItem(house.id, r.id);
+    const { keys, note } = perItem[n]!;
+    const noted = note ? { note } : {};
     const latest = store.latest(house.id, keys);
     if (latest.size === 0) {
       results.push({
@@ -129,6 +320,7 @@ export async function getItemPrices(deps: AuctionDeps, args: ItemPricesArgs): Pr
         id: r.id,
         status: "no data yet for this item",
         collecting_since: first === undefined ? null : iso(first),
+        ...noted,
       });
       continue;
     }
@@ -137,25 +329,27 @@ export async function getItemPrices(deps: AuctionDeps, args: ItemPricesArgs): Pr
     // A row whose snapshot is older than its endpoint's newest one is no longer listed:
     // show its last-seen price and time instead of passing it off as current.
     const rows = [...latest.values()].map((l) => ({
-      variant: variantLabel(l.itemKey),
+      variant: label(l.itemKey),
       ...(l.listedNow ? {} : { status: "not listed now" }),
+      sells: sells.get(l.itemKey) ?? null,
       low: fmt.money(l.low),
       median: fmt.money(l.median),
-      quantity: l.quantity,
+      quantity: l.cheapest ? `unknown at ${fmt.money(l.low)}; ${l.quantity} listed in all` : l.quantity,
       median_7d: m7.has(l.itemKey) ? fmt.money(m7.get(l.itemKey)!.median) : null,
       median_30d: m30.has(l.itemKey) ? fmt.money(m30.get(l.itemKey)!.median) : null,
       vs_7d: (l.listedNow ? pct(l.median, m7.get(l.itemKey)?.median) : undefined) ?? null,
       ...(l.listedNow ? { as_of: iso(l.at) } : { last_seen: iso(l.at) }),
     }));
     if (rows.length === 1) {
-      const { variant: _v, ...flat } = rows[0];
-      results.push({ name, id: r.id, ...flat });
+      const { variant, ...flat } = rows[0];
+      // One row of a gear version (a suffix asked for, or the only version listed) still says which.
+      results.push({ name, id: r.id, ...(variant !== "base" ? { variant } : {}), ...flat, ...noted });
     } else {
       const listed = [...latest.values()].filter((l) => l.listedNow).map((l) => l.low);
-      results.push({ name, id: r.id, variants: rows, all_variants: { low: listed.length ? fmt.money(Math.min(...listed)) : null } });
+      results.push({ name, id: r.id, ...noted, variants: rows, all_variants: { low: listed.length ? fmt.money(Math.min(...listed)) : null } });
     }
   }
-  return { house: houseOut, items: results };
+  return { house: houseOut, prices_from: source, next_blizzard_prices: nextBlizzardPrices(store, house.id, now), items: results };
 }
 
 export interface PriceHistoryArgs extends HouseArgs {
@@ -169,7 +363,9 @@ export async function getPriceHistory(deps: AuctionDeps, args: PriceHistoryArgs)
   if ("error" in house) return house;
   const { store, items, cfg } = deps;
   const houseOut = { id: house.id, name: house.name };
-  const [r] = await resolveItems(deps, [args.item]);
+  const suffixes = loadSuffixes(store);
+  const label = (k: string) => variantLabel(k, suffixes);
+  const [r] = await resolveItems(deps, [args.item], suffixes);
   if (!("id" in r)) return { house: houseOut, input: r.input, status: "not_found" };
   const name = await items.name(r.id);
   const days = args.days ?? 7;
@@ -181,16 +377,18 @@ export async function getPriceHistory(deps: AuctionDeps, args: PriceHistoryArgs)
       house: houseOut,
       name,
       id: r.id,
-      status: first === undefined ? "no data yet" : "no data yet for this item",
+      status: store.lastObservation(house.id) === undefined ? "no data yet" : "no data yet for this item",
       collecting_since: first === undefined ? null : iso(first),
     };
   }
-  const key = keys.includes(String(r.id)) ? String(r.id) : keys[0];
+  const wanted = keysFor(keys, r, suffixes);
+  const key = wanted.keys.includes(String(r.id)) ? String(r.id) : wanted.keys[0];
   const pts = store.history(house.id, key, Date.now() - days * DAY, granularity);
   const notes: string[] = [];
+  if (wanted.note) notes.push(wanted.note);
   if (cfg.hourlyDays > 0 && days > cfg.hourlyDays) notes.push(`hourly data is kept for ${cfg.hourlyDays} days`);
   if (keys.length > 1) {
-    notes.push(`showing variant "${variantLabel(key)}"; other variants: ${keys.filter((k) => k !== key).map(variantLabel).join(", ")}`);
+    notes.push(`showing variant "${label(key)}"; other variants: ${keys.filter((k) => k !== key).map(label).join(", ")}`);
   }
   const out: Record<string, unknown> = { house: houseOut, name, id: r.id, granularity, days };
   if (pts.length === 0) {
@@ -209,7 +407,7 @@ export async function getPriceHistory(deps: AuctionDeps, args: PriceHistoryArgs)
 
 export interface DealsArgs extends HouseArgs {
   threshold?: number;
-  min_days?: number;
+  min_hours?: number;
   max_price_copper?: number;
   flip?: boolean;
   limit?: number;
@@ -220,45 +418,54 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
   if ("error" in house) return house;
   const { store, items } = deps;
   const houseOut = { id: house.id, name: house.name };
-  const last = store.lastSnapshot(house.id);
+  const last = store.lastObservation(house.id);
   if (last === undefined) return { house: houseOut, status: "no data yet" };
+  const now = Date.now();
   const threshold = args.threshold ?? 0.3;
-  const minDays = args.min_days ?? 3;
+  const minHours = args.min_hours ?? DEAL_MIN_HOURS;
   const limit = args.limit ?? 20;
   const flip = args.flip ?? false;
-  const from = Date.now() - 7 * DAY;
-  const ladders = store.allLadders(house.id);
+  const from = now - 7 * DAY;
+  const suffixes = loadSuffixes(store);
+  const overlay = store.cheapestOverlay(house.id); // once per call: the ladders, listed-in-all counts and prices_from
+  const ladders = store.allLadders(house.id, overlay);
   const medians = store.allMediansSince(house.id, from);
   const stability = flip ? store.hourlyMedianCV(house.id, from) : undefined;
   let skipped = 0;
   for (const key of ladders.keys()) {
     const m = medians.get(key);
-    if (!m || m.days < minDays) skipped++;
+    if (!m || m.hours < minHours) skipped++;
   }
   const deals = findDeals(ladders, medians, {
     threshold,
-    minDays,
+    minHours,
     maxPrice: args.max_price_copper,
     flip,
     stability,
+    listedInAll: new Map([...overlay.rows].map(([k, r]) => [k, r.totalQty])),
   });
   const top = deals.slice(0, limit);
   const names = await items.names([...new Set(top.map((d) => d.itemId))]);
+  const sells = await sellsFor(deps, house.id, top.map((d) => ({ itemId: d.itemId, itemKey: d.itemKey })), now);
   const out: Record<string, unknown> = {
     house: houseOut,
     as_of: iso(last),
+    prices_from: pricesFrom(store, house.id, now, overlay),
+    next_blizzard_prices: nextBlizzardPrices(store, house.id, now),
     threshold,
     deals: top.map((d) => {
       const row: Record<string, unknown> = {
         name: names.get(d.itemId) ?? `item ${d.itemId}`,
         id: d.itemId,
       };
-      if (d.itemKey.includes(":")) row.variant = variantLabel(d.itemKey);
+      if (d.itemKey.includes(":")) row.variant = variantLabel(d.itemKey, suffixes);
       row.price = fmt.money(d.price);
-      row.quantity_at_price = d.quantityAtPrice;
+      row.quantity_at_price = d.quantityUnknown ? "unknown" : d.quantityAtPrice;
+      if (d.listedInAll !== undefined) row.listed_in_all = d.listedInAll;
       row.deeper_steps = d.deeperSteps;
       row.median_7d = fmt.money(d.median7d);
       row.discount = `-${Math.round(d.discount * 100)}%`;
+      row.sells = sells.get(d.itemKey) ?? null;
       if (d.flip) {
         row.flip = {
           resale: fmt.money(d.flip.resale),
@@ -272,35 +479,123 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
     skipped_short_history: skipped,
   };
   const notes: string[] = [];
-  if (flip) notes.push("Blizzard provides no sales data; resale speed is unknown.");
+  if (flip) notes.push(SELLS_NOTE);
   if (deals.length === 0 && ladders.size > 0 && skipped === ladders.size) {
-    notes.push(`not enough history yet (need ${minDays} days)`);
+    notes.push(`not enough history yet (need ${minHours} hours)`);
   }
   if (notes.length) out.note = flip && notes.length === 1 ? notes[0] : notes.join(" ");
   return out;
 }
 
+export interface GearSearchArgs extends HouseArgs {
+  suffix?: string;
+  stat?: string;
+  max_price_copper?: number;
+  limit?: number;
+}
+
+/**
+ * The cheapest listed gear versions, across all items, whose suffix is `suffix` and/or adds `stat`: one row per
+ * version (item + bonus set) at its lowest current price, cheapest first. Reads the house's current ladders with
+ * the capture overlay, like find_auction_deals.
+ */
+export async function findGearBySuffix(deps: AuctionDeps, args: GearSearchArgs): Promise<unknown> {
+  const suffix = args.suffix?.trim() || undefined;
+  const stat = args.stat?.trim() || undefined;
+  if (!suffix && !stat) return { error: "Provide suffix (e.g. 'of the Defender'), stat (e.g. 'Defense'), or both." };
+  const house = await pickHouse(deps, args);
+  if ("error" in house) return house;
+  const { store, items } = deps;
+  const houseOut = { id: house.id, name: house.name };
+  const suffixes = loadSuffixes(store);
+  if (suffixes.size === 0) {
+    return {
+      house: houseOut,
+      status: "no suffix names learned yet",
+      note: "The addon learns them in game, from a full AH scan or /wf suffixes; the next tool call imports them.",
+    };
+  }
+  const sets = bonusSetsMatching(suffixes, { suffix, stat });
+  if (sets.size === 0) {
+    return {
+      house: houseOut,
+      status: `no known suffix${suffix ? ` named "${suffix}"` : ""}${stat ? ` adds ${stat}` : ""}`,
+      ...(suffix ? { known_suffixes: suffixNames(suffixes) } : {}),
+      ...(stat ? { known_stats: suffixStats(suffixes) } : {}),
+    };
+  }
+  const last = store.lastObservation(house.id);
+  if (last === undefined) return { house: houseOut, status: "no data yet" };
+  const now = Date.now();
+  const limit = args.limit ?? 20;
+  const overlay = store.cheapestOverlay(house.id); // once per call: the ladders, listed-in-all counts and prices_from
+  const hits: { key: string; itemId: number; price: number; quantity: number | "unknown" }[] = [];
+  for (const [key, ladder] of store.allLadders(house.id, overlay)) {
+    const at = key.indexOf(":");
+    if (at < 0 || ladder.length === 0 || !sets.has(key.slice(at + 1))) continue;
+    const step = ladder[0];
+    if (args.max_price_copper !== undefined && step.price > args.max_price_copper) continue;
+    hits.push({ key, itemId: Number(key.slice(0, at)), price: step.price, quantity: step.unknown ? "unknown" : step.quantity });
+  }
+  hits.sort((a, b) => a.price - b.price || a.key.localeCompare(b.key));
+  const top = hits.slice(0, limit);
+  const names = await items.names([...new Set(top.map((h) => h.itemId))]);
+  const out: Record<string, unknown> = {
+    house: houseOut,
+    as_of: iso(last),
+    prices_from: pricesFrom(store, house.id, now, overlay),
+    next_blizzard_prices: nextBlizzardPrices(store, house.id, now),
+    suffixes: [...new Set([...sets].map((s) => suffixes.get(s)!.name || `bonus ${s}`))].sort(),
+    listed_versions: hits.length,
+    results: top.map((h) => {
+      const listedInAll = overlay.rows.get(h.key)?.totalQty;
+      return {
+        name: names.get(h.itemId) ?? `item ${h.itemId}`,
+        id: h.itemId,
+        variant: variantLabel(h.key, suffixes),
+        price: fmt.money(h.price),
+        quantity_at_price: h.quantity,
+        ...(listedInAll !== undefined ? { listed_in_all: listedInAll } : {}),
+      };
+    }),
+  };
+  if (hits.length === 0) out.note = args.max_price_copper === undefined ? "none of these versions is listed now" : "none of these versions is listed at or below max_price_copper";
+  return out;
+}
+
+export const houseShape = {
+  house: z
+    .union([z.string(), z.number()])
+    .optional()
+    .describe('House id, or "alliance"/"horde"/"blackwater" (default: the default character\'s faction)'),
+  name: z.string().optional().describe("Character first name, to use that character's faction house; give it together with surname"),
+  surname: z.string().optional().describe("Character surname; give it together with name"),
+};
+
 export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void {
   const { api, store, cfg, defaultCharacter } = deps;
+  /** Errors that escape `importGame` (it shouldn't throw, but the tool must answer anyway), once each. */
+  const logImportError = onceLogger(deps.log ?? stderr);
+  /** Save files counted by the latest call's import, for get_auction_houses. */
+  let saveFiles: number | undefined;
   // Every auction tool call counts as use; the scheduled job switches itself off after IDLE_DAYS without one.
   const tool = (<S extends z.ZodRawShape>(name: string, description: string, shape: S, run: (a: z.infer<z.ZodObject<S>>) => Promise<unknown>) =>
     untracked(name, description, shape, async (a) => {
       noteToolUse(store);
+      // Scans sent from the game since the last call count before the tool answers.
+      try {
+        saveFiles = (await deps.importGame?.())?.saveFiles;
+      } catch (e) {
+        saveFiles = undefined;
+        logImportError(`in-game scan import failed: ${errorText(e)}`);
+      }
       return run(a);
     })) as ToolFn;
-  const houseShape = {
-    house: z
-      .union([z.string(), z.number()])
-      .optional()
-      .describe('House id, or "alliance"/"horde"/"blackwater" (default: the default character\'s faction)'),
-    name: z.string().optional().describe("Character first name, to use that character's faction house; give it together with surname"),
-    surname: z.string().optional().describe("Character surname; give it together with name"),
-  };
   const itemInput = z.union([z.number().int(), z.string()]);
 
   tool(
     "get_item_prices",
-    "Current auction price for items from the collected price history: lowest price, median, quantity, 7-day and 30-day medians, and the current median versus the 7-day median. Items are ids or names. Variants (e.g. random-enchant suffixes) are reported separately.",
+    "Current auction price for items from the collected price history: lowest price, median, quantity, 7-day and 30-day medians, and the current median versus the 7-day median. Items are ids or names; a gear version can be named with its suffix ('Jazeraint Chestguard of the Defender'). Variants (random-suffix gear) are reported separately, named by suffix and stats once the addon has learned them. " + SELLS_DESCRIPTION,
     {
       items: z.array(itemInput).optional().describe("Item ids or names"),
       item: itemInput.optional().describe("A single item id or name"),
@@ -311,7 +606,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
 
   tool(
     "get_price_history",
-    "Price history for one item: points (low, median, quantity) with min, max and the change from first to last. Hourly granularity by default for up to 14 days, otherwise daily.",
+    "Price history for one item: points (low, median, quantity) with min, max and the change from first to last. Hourly granularity by default for up to 14 days, otherwise daily. Name a gear version with its suffix ('... of the Bear') to see that version.",
     {
       item: itemInput.describe("Item id or name"),
       days: z.number().int().min(1).optional().describe("Days back (default 7)"),
@@ -323,10 +618,10 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
 
   tool(
     "find_auction_deals",
-    "Find items currently listed well below their 7-day median price. Each item shows its cheapest qualifying step (price, quantity at that price, how many deeper steps also qualify). With flip=true, also shows resale value after the 5% cut, profit each, supply below resale, and price stability. Items with too little history are skipped.",
+    "Find items currently listed well below their 7-day median price. Each item shows its cheapest qualifying step (price, quantity at that price, how many deeper steps also qualify). With flip=true, also shows resale value after the 5% cut, profit each, supply below resale, and price stability. Items with too little history are skipped. " + SELLS_DESCRIPTION,
     {
       threshold: z.number().min(0).max(1).optional().describe("Minimum discount vs the 7-day median (default 0.30)"),
-      min_days: z.number().int().min(0).optional().describe("Minimum days of history (default 3)"),
+      min_hours: z.number().int().min(0).optional().describe(`Minimum hours of price history, one per hourly snapshot (default ${DEAL_MIN_HOURS}, about a day)`),
       max_price_copper: z.number().int().min(0).optional().describe("Per-unit price cap in copper"),
       flip: z.boolean().optional().describe("Show resale profit after the auction house cut"),
       limit: z.number().int().min(1).optional().describe("Max deals (default 20)"),
@@ -336,47 +631,75 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
   );
 
   tool(
+    "find_gear_by_suffix",
+    "Cheapest gear listed now with a given suffix ('of the Defender') or a suffix that adds a given stat ('Defense'), across all items: name, version (suffix and its stats), price, quantity at that price, cheapest first. Stat amounts depend on the item, so a version shows amounts only on the item the addon read them on. Suffix names and stats are those the addon has learned. Can't filter by armor type or slot yet.",
+    {
+      suffix: z.string().optional().describe("Suffix name, e.g. 'of the Defender' (or just 'Defender')"),
+      stat: z.string().optional().describe("A stat the suffix adds, e.g. 'Defense', 'Spell Power', 'Fire Resistance'"),
+      max_price_copper: z.number().int().min(0).optional().describe("Price cap in copper"),
+      limit: z.number().int().min(1).optional().describe("Max rows (default 20)"),
+      ...houseShape,
+    },
+    async (a) => findGearBySuffix(deps, a),
+  );
+
+  tool(
     "get_auction_houses",
-    "List every auction house (id, name, faction, set, latest listing count, whether it is being collected, last snapshot time, days of history), why the collected houses were chosen, the price-history DB size, how the collector runs, and whether a scheduled background job is collecting (last run, and the date it switches itself off after 14 days without an auction tool being used).",
+    "List every auction house (id, name, faction, set, ruleset where confirmed, latest listing count, whether it is being collected, last snapshot time, days of history, last in-game scan), why the collected houses were chosen, the price-history DB size, how the collector runs, and whether a scheduled background job is collecting (last run, and the date it switches itself off after 14 days without an auction tool being used), and the in-game scan save files found with recently skipped scans.",
     {},
     async () => {
       const resolved = await resolveHouses(api, store, cfg, defaultCharacter);
       const counts = store.houseListingCounts();
       const now = Date.now();
-      let characterFactionName: string | undefined;
+      let market: CharacterMarket | undefined;
       if (defaultCharacter) {
         try {
-          characterFactionName = await characterFaction(api, defaultCharacter);
+          market = await characterMarket(api, defaultCharacter);
         } catch {
-          /* faction is informational only */
+          /* faction and ruleset are informational only */
         }
       }
       return {
         houses: resolved.all.map((h) => {
           const last = store.lastSnapshot(h.id);
           const first = store.firstSnapshot(h.id);
+          const game = store.lastGameScan(h.id);
+          const cap = store.lastCheapestCapture(h.id);
           return {
             id: h.id,
             name: h.name,
             faction: h.faction,
             set: h.set,
+            ruleset: h.ruleset ?? "unconfirmed",
             listings: counts.get(h.id) ?? null,
             collected: resolved.ids.includes(h.id),
             last_snapshot: last === undefined ? null : new Date(last).toISOString(),
             history_days: first === undefined ? null : Math.floor((now - first) / DAY),
+            last_game_scan: game ? { at: iso(game.atMs), character: game.character, auctions: game.auctions } : null,
+            last_cheapest_capture: cap ? { at: iso(cap.endedMs), character: cap.character, coverage: cap.coverage, items: cap.items } : null,
           };
         }),
         collected_houses: resolved.ids,
         selection: resolved.reason,
-        default_character_faction: characterFactionName ?? null,
+        default_character_faction: market?.faction ?? null,
+        default_character_ruleset: market?.ruleset?.name ?? null,
+        rulesets_note:
+          "The API lists the same 15 houses under every ruleset, so which houses belong to which ruleset is known only where it was confirmed (see each house's ruleset).",
         db_size_mb: Math.round((store.sizeBytes() / 1_048_576) * 10) / 10,
         collector: cfg.collect
           ? `collects every ${cfg.pollMinutes} min while this server runs`
           : "disabled in this server (AH_COLLECT=off)",
-        background_job: scheduleStatus(store, now),
+        background_job: backgroundJobStatus(deps.platform ?? process.platform, store, now),
+        left_ah_estimate: leftStatus(store),
+        game_scans: {
+          wow_dir: cfg.wowDir || null,
+          save_files: saveFiles ?? (cfg.wowDir ? findSaveFiles(cfg.wowDir).length : 0),
+          recent_skips: recentSkips(store),
+        },
       };
     },
   );
 
   registerCraftTools(tool, deps);
+  registerSalesTools(tool, deps);
 }

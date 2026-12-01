@@ -1,17 +1,27 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { join, resolve } from "node:path";
-import { loadAuctionConfig } from "./config.js";
+import { loadAuctionConfig, parseCharacters, surnameFor } from "./config.js";
 
 test("defaults", () => {
-  assert.deepEqual(loadAuctionConfig({}, "/p"), {
+  assert.deepEqual(loadAuctionConfig({}, "/p", "linux"), {
     dbPath: join("/p", ".cache", "auction.db"),
     houses: "auto",
     hourlyDays: 14,
     dailyDays: 0,
     pollMinutes: 15,
     collect: true,
+    wowDir: "",
   });
+});
+
+test("WOW_DIR: set, or the per-platform default", () => {
+  assert.equal(loadAuctionConfig({ WOW_DIR: "D:\\Games\\WoW" }, "/p").wowDir, "D:\\Games\\WoW");
+  assert.equal(loadAuctionConfig({ WOW_DIR: " D:\\Games\\WoW " }, "/p", "linux").wowDir, "D:\\Games\\WoW");
+  assert.equal(loadAuctionConfig({ WOW_DIR: "  " }, "/p", "win32").wowDir, "C:\\Program Files (x86)\\World of Warcraft");
+  assert.equal(loadAuctionConfig({}, "/p", "win32").wowDir, "C:\\Program Files (x86)\\World of Warcraft");
+  assert.equal(loadAuctionConfig({}, "/p", "darwin").wowDir, "/Applications/World of Warcraft");
+  assert.equal(loadAuctionConfig({}, "/p", "linux").wowDir, "");
 });
 
 test("AH_COLLECT parsing", () => {
@@ -52,4 +62,35 @@ test("numeric vars validated", () => {
   assert.throws(() => loadAuctionConfig({ AH_DAILY_DAYS: "1.5" }, "/p"), /AH_DAILY_DAYS/);
   assert.throws(() => loadAuctionConfig({ AH_POLL_MINUTES: "0" }, "/p"), /AH_POLL_MINUTES/);
   assert.throws(() => loadAuctionConfig({ AH_POLL_MINUTES: "x" }, "/p"), /AH_POLL_MINUTES/);
+});
+
+const DEF = { name: "Aria", surname: "Stone" };
+
+test("parseCharacters: empty gives the default or nothing", () => {
+  assert.deepEqual(parseCharacters(undefined), []);
+  assert.deepEqual(parseCharacters("  ", DEF), [DEF]);
+});
+
+test("parseCharacters: default first, then the listed names", () => {
+  assert.deepEqual(parseCharacters("Bob Smith, Cy Jones", DEF), [DEF, { name: "Bob", surname: "Smith" }, { name: "Cy", surname: "Jones" }]);
+});
+
+test("parseCharacters: duplicates are removed ignoring case", () => {
+  assert.deepEqual(parseCharacters("aria stone, Bob Smith, BOB SMITH", DEF), [DEF, { name: "Bob", surname: "Smith" }]);
+});
+
+test("parseCharacters: an entry that is not exactly two words throws", () => {
+  for (const raw of ["Bob", "Bob Smith Jr", "Bob Smith,,Cy Jones", "Bob Smith,"]) {
+    assert.throws(() => parseCharacters(raw, DEF), new Error(`WOW_CHARACTERS must be "Name Surname, Name Surname", got "${raw}"`));
+  }
+});
+
+test("surnameFor: seen wins; else exactly one configured match", () => {
+  const seen = [{ account: "A", name: "Bob", surname: "Seen" }];
+  const configured = [{ name: "Bob", surname: "Smith" }, { name: "Cy", surname: "Jones" }];
+  assert.equal(surnameFor("A", "Bob", configured, seen), "Seen");
+  assert.equal(surnameFor("B", "Bob", configured, seen), "Smith");
+  assert.equal(surnameFor("B", "cy", configured, []), "Jones");
+  assert.equal(surnameFor("B", "Zed", configured, []), undefined);
+  assert.equal(surnameFor("B", "Bob", [...configured, { name: "Bob", surname: "Other" }], []), undefined);
 });

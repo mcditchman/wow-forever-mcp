@@ -4,13 +4,14 @@ import type { ToolFn } from "../toolkit.js";
 import { AH_CUT } from "./config.js";
 import type { ProfessionState, Recipe } from "./recipes.js";
 import { planRoute } from "./route.js";
+import { sellsFor, SELLS_DESCRIPTION, SELLS_NOTE } from "./salesTools.js";
 import type { LadderStep } from "./summarize.js";
-import { characterArg, pickHouse, type AuctionDeps, type HouseArgs, type Who } from "./tools.js";
+import { characterArg, nextBlizzardPrices, pickHouse, pricesFrom, type AuctionDeps, type HouseArgs, type Who } from "./tools.js";
 
 const DAY = 86_400_000;
 const GUARD_MS = 45_000;
 const KEEP_MS = 10 * 60_000;
-const SECONDS_PER_RECIPE = 5;
+const SECONDS_PER_RECIPE = 1;
 
 const inflight = new Map<string, Promise<ProfessionState>>();
 const progress = new Map<string, { done: number; total: number }>();
@@ -65,7 +66,7 @@ async function loadProfession(deps: AuctionDeps, who: Who, profession: string): 
           status: "loading",
           fetched: done,
           total,
-          message: `First run fetches recipe data from ZugZugDB (about 2-5 s per recipe). Ask again in about ${wait} seconds.`,
+          message: `First run fetches recipe data from Blizzard (about 1 s per recipe). Ask again in about ${wait} seconds.`,
         },
       };
     }
@@ -100,7 +101,7 @@ export async function planProfessionLeveling(deps: AuctionDeps, args: LevelingAr
   if ("error" in house) return house;
   const { store, items, recipes } = deps;
   const houseOut = { id: house.id, name: house.name };
-  const last = store.lastSnapshot(house.id);
+  const last = store.lastObservation(house.id);
   if (last === undefined) return { house: houseOut, status: "no data yet" };
 
   const loaded = await loadProfession(deps, who, args.profession);
@@ -120,9 +121,10 @@ export async function planProfessionLeveling(deps: AuctionDeps, args: LevelingAr
   for (const r of [...st.recipes, ...conversions]) for (const x of r.reagents) reagentIds.add(x.itemId);
   const ladders = new Map<number, LadderStep[]>();
   const fallbackPrices = new Map<number, number>();
+  const current = store.ladders(house.id, [...reagentIds].map(String)); // the current sources, looked up once
   for (const id of reagentIds) {
-    const ladder = store.ladder(house.id, String(id));
-    if (ladder.length) {
+    const ladder = current.get(String(id));
+    if (ladder) {
       ladders.set(id, ladder);
       continue;
     }
@@ -142,6 +144,8 @@ export async function planProfessionLeveling(deps: AuctionDeps, args: LevelingAr
     skill: `${st.skill}/${st.maxSkill}`,
     target,
     as_of: iso(last),
+    prices_from: pricesFrom(store, house.id, Date.now()),
+    next_blizzard_prices: nextBlizzardPrices(store, house.id, Date.now()),
     steps: route.steps.map((s) => ({
       range: `${s.from}→${s.to}`,
       recipe: s.name,
@@ -203,7 +207,7 @@ export async function findCraftingProfit(deps: AuctionDeps, args: ProfitArgs): P
   if ("error" in house) return house;
   const { store, items } = deps;
   const houseOut = { id: house.id, name: house.name };
-  const last = store.lastSnapshot(house.id);
+  const last = store.lastObservation(house.id);
   if (last === undefined) return { house: houseOut, status: "no data yet" };
 
   const loaded = await loadProfession(deps, who, args.profession);
@@ -221,7 +225,7 @@ export async function findCraftingProfit(deps: AuctionDeps, args: ProfitArgs): P
   const latest = new Map([...store.latest(house.id, [...keys])].filter(([, l]) => l.listedNow));
   const m7 = store.medianSince(house.id, [...keys], Date.now() - 7 * DAY);
 
-  const rows: { recipe: string; profit: number | null; row: Record<string, unknown> }[] = [];
+  const rows: { recipe: string; profit: number | null; productId: number; row: Record<string, unknown> }[] = [];
   for (const r of crafts) {
     const unpriced: string[] = [];
     const vendor: string[] = [];
@@ -253,24 +257,33 @@ export async function findCraftingProfit(deps: AuctionDeps, args: ProfitArgs): P
     if (!product) row.note = "product not listed on the AH";
     if (unpriced.length || !product) {
       row.profit = null;
-      rows.push({ recipe: r.name, profit: null, row });
+      rows.push({ recipe: r.name, profit: null, productId: r.craftedItemId!, row });
     } else {
       const profit = Math.round(product.low * (1 - AH_CUT) * r.craftedQty - cost);
       row.profit = fmt.money(profit);
       row.profit_copper = profit;
-      rows.push({ recipe: r.name, profit, row });
+      rows.push({ recipe: r.name, profit, productId: r.craftedItemId!, row });
     }
   }
   const priced = rows.filter((x) => x.profit !== null).sort((a, b) => b.profit! - a.profit!);
   const unknown = rows.filter((x) => x.profit === null);
   const limit = args.limit ?? 20;
+  const shown = [...priced, ...unknown].slice(0, limit);
+  const sells = await sellsFor(
+    deps,
+    house.id,
+    shown.map((x) => ({ itemId: x.productId, itemKey: String(x.productId) })),
+    Date.now(),
+  );
   return {
     house: houseOut,
     character: `${who.name} ${who.surname}`,
     profession: st.name,
     as_of: iso(last),
-    recipes: [...priced, ...unknown].slice(0, limit).map((x) => x.row),
-    note: "profit = product low x (1 - 5% AH cut) x crafted quantity - cheapest current reagent lows (base item key). Blizzard provides no sales data; resale speed is unknown.",
+    prices_from: pricesFrom(store, house.id, Date.now()),
+    next_blizzard_prices: nextBlizzardPrices(store, house.id, Date.now()),
+    recipes: shown.map((x) => ({ ...x.row, sells: sells.get(String(x.productId)) ?? null })),
+    note: "profit = product low x (1 - 5% AH cut) x crafted quantity - cheapest current reagent lows (base item key). " + SELLS_NOTE,
   };
 }
 
@@ -282,7 +295,7 @@ export function registerCraftTools(tool: ToolFn, deps: AuctionDeps): void {
   };
   tool(
     "plan_profession_leveling",
-    "Plan the cheapest route to level a profession from the character's current skill to a target using current auction prices: crafting steps, a shopping list, total cost, where the route stops and why, reagents not on the AH, and the best recipes right now. The first run for a profession fetches recipe data from ZugZugDB and can take minutes; it then returns status 'loading' with a retry hint.",
+    "Plan the cheapest route to level a profession from the character's current skill to a target using current auction prices: crafting steps, a shopping list, total cost, where the route stops and why, reagents not on the AH, and the best recipes right now. The first run for a profession fetches recipe data and can take a minute; it then returns status 'loading' with a retry hint.",
     {
       profession: z.string().describe('Profession name, e.g. "Blacksmithing"'),
       target: z.number().int().min(1).optional().describe("Target skill (default: the current maximum)"),
@@ -292,7 +305,7 @@ export function registerCraftTools(tool: ToolFn, deps: AuctionDeps): void {
   );
   tool(
     "find_crafting_profit",
-    "Rank the character's known recipes by crafting profit: product low x (1 - 5% AH cut) x crafted quantity minus the cheapest current reagent prices. Shows product low and 7-day median. Recipes with unpriced reagents are listed last with profit null. The first run for a profession can return status 'loading'.",
+    "Rank the character's known recipes by crafting profit: product low x (1 - 5% AH cut) x crafted quantity minus the cheapest current reagent prices. Shows product low and 7-day median. Recipes with unpriced reagents are listed last with profit null. The first run for a profession can return status 'loading'. " + SELLS_DESCRIPTION,
     {
       profession: z.string().describe('Profession name, e.g. "Blacksmithing"'),
       limit: z.number().int().min(1).optional().describe("Max recipes (default 20)"),

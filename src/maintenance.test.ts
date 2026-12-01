@@ -3,7 +3,27 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { classifyCrontabRead, classifySchtasksDelete, crontabWith, crontabWithout, dataFiles, isInside, planReset, scheduleCommands, unscheduleCommands } from "./maintenance.js";
+import {
+  addonTarget,
+  classifyCrontabRead,
+  classifySchtasksDelete,
+  crontabWith,
+  crontabWithout,
+  dataFiles,
+  isInside,
+  planAddonInstall,
+  planReset,
+  savedVariablesGlob,
+  quitTrayCommand,
+  scheduleCommands,
+  startupCommands,
+  trayLaunchArgs,
+  trayLauncher,
+  trayStartCommand,
+  trayShortcutPath,
+  uninstallNote,
+  unscheduleCommands,
+} from "./maintenance.js";
 
 const TAG = "# wow-forever-collect";
 const L = `*/15 * * * * cd "/p" && "/n" "/p/dist/collect.js" ${TAG}`;
@@ -25,29 +45,75 @@ test("crontabWithout removes only the tagged line", () => {
   assert.equal(crontabWithout(""), "");
 });
 
-test("scheduleCommands win32 builds schtasks args, then adds a description (ignoring failure)", () => {
-  const [c, d] = scheduleCommands("win32", "C:\\Program Files\\nodejs\\node.exe", "C:\\My Games\\wow\\dist\\collect.js", "C:\\My Games\\wow", "C:\\Users\\u", 15);
-  assert.equal(c.cmd, "schtasks");
-  const i = c.args.indexOf("/TN");
-  assert.equal(c.args[i + 1], "wow-forever-collect");
-  assert.equal(c.args[c.args.indexOf("/MO") + 1], "15");
+const W = String.raw;
+
+test("trayShortcutPath and trayLaunchArgs", () => {
   assert.equal(
-    c.args[c.args.indexOf("/TR") + 1],
-    '"C:\\Program Files\\nodejs\\node.exe" --disable-warning=ExperimentalWarning "C:\\My Games\\wow\\dist\\collect.js" --scheduled',
+    trayShortcutPath(W`C:\Users\u\AppData\Roaming`),
+    W`C:\Users\u\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\WoW Forever prices.lnk`,
   );
-  assert.equal(d.cmd, "powershell");
-  assert.equal(d.ignoreFailure, true);
-  const ps = d.args[d.args.length - 1];
-  assert.ok(ps.includes("Get-ScheduledTask -TaskName 'wow-forever-collect'"));
-  assert.ok(ps.includes("switches itself off after 14 days"));
-  assert.ok(ps.includes("npm run unschedule in C:\\My Games\\wow'"));
-  assert.ok(!ps.includes('"'), "no double quotes inside the PowerShell command");
+  const a = trayLaunchArgs(W`C:\Program Files\nodejs\node.exe`, W`C:\My Games\wow`);
+  assert.deepEqual(a.slice(0, 6), ["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File"]);
+  assert.equal(a[6], W`C:\My Games\wow\tray\tray.ps1`);
+  assert.deepEqual(a.slice(7), ["-Node", W`C:\Program Files\nodejs\node.exe`, "-Root", W`C:\My Games\wow`]);
 });
 
-test("the Windows task description escapes single quotes for PowerShell", () => {
-  const [, d] = scheduleCommands("win32", "n", "c", "C:\\Bob's Games", "h", 15);
-  assert.ok(d.args[d.args.length - 1].includes("C:\\Bob''s Games'"));
+test("startupCommands escapes an apostrophe path and removes on off", () => {
+  const [on] = startupCommands(true, W`C:\A`, W`C:\n\node.exe`, W`C:\Bob's Games\wow`);
+  const ps = on.args[on.args.length - 1];
+  assert.equal(on.cmd, "powershell");
+  assert.ok(!ps.includes("Bob's"), "every apostrophe is doubled");
+  assert.ok(ps.includes(W`"C:\Bob''s Games\wow\tray\tray.ps1"`), "each launch argument is double-quoted");
+  assert.ok(ps.includes(W`'C:\Bob''s Games\wow'`), "working directory");
+  assert.ok(ps.includes("WScript.Shell"));
+  assert.ok(ps.includes(W`$s.TargetPath = 'C:\Windows\System32\conhost.exe'`), "headless conhost, so no console or Terminal window opens");
+  assert.ok(ps.includes(W`"--headless" "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" "-NoProfile"`));
+  const [off] = startupCommands(false, W`C:\A`, "n", "p");
+  assert.ok(off.args[off.args.length - 1].includes(W`Remove-Item -LiteralPath 'C:\A\Microsoft\Windows\Start Menu\Programs\Startup\WoW Forever prices.lnk'`));
+  // A missing shortcut is fine: Remove-Item on it would make PowerShell exit 1 even with SilentlyContinue.
+  assert.ok(off.args[off.args.length - 1].includes("if (Test-Path -LiteralPath "), "only removes a shortcut that exists");
 });
+
+test("trayLauncher runs PowerShell inside headless conhost", () => {
+  const l = trayLauncher(W`D:\Win`, W`C:\n\node.exe`, W`C:\wow`);
+  assert.equal(l.file, W`D:\Win\System32\conhost.exe`);
+  assert.deepEqual(l.args.slice(0, 2), ["--headless", W`D:\Win\System32\WindowsPowerShell\v1.0\powershell.exe`]);
+  assert.deepEqual(l.args.slice(2), trayLaunchArgs(W`C:\n\node.exe`, W`C:\wow`));
+});
+
+test("trayStartCommand creates the tray through WMI, outside the caller's job, falling back to Start-Process", () => {
+  const c = trayStartCommand(W`C:\Windows`, W`C:\n\node.exe`, W`C:\Bob's Games\wow`);
+  const ps = c.args[c.args.length - 1];
+  assert.equal(c.cmd, "powershell");
+  // A process the MCP server starts directly shares Claude's job and could be closed along with it.
+  assert.ok(ps.includes("Invoke-CimMethod -ClassName Win32_Process -MethodName Create"), ps);
+  assert.ok(ps.includes(W`'"C:\Windows\System32\conhost.exe" "--headless" "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"`), ps);
+  assert.ok(ps.includes(W`"C:\Bob''s Games\wow\tray\tray.ps1"`), ps);
+  assert.ok(ps.includes(W`CurrentDirectory = 'C:\Bob''s Games\wow'`), ps);
+  // Start-Process, not a detached spawn: a spawn from Node gives PowerShell no console and it exits at once.
+  assert.ok(ps.includes(W`catch { Start-Process -FilePath 'C:\Windows\System32\conhost.exe' -WindowStyle Hidden -ArgumentList '"--headless"',`), ps);
+  assert.ok(!ps.includes("Bob's"));
+});
+
+test("quitTrayCommand signals the named event and tolerates no tray", () => {
+  const c = quitTrayCommand();
+  assert.equal(c.ignoreFailure, true);
+  assert.match(c.args[c.args.length - 1], /; try \{ .*\} catch \{ \}$/, "no error record when no tray is running");
+  assert.ok(c.args[c.args.length - 1].includes(W`Local\WoWForeverTrayQuit`));
+});
+
+test("uninstallNote names what is left to the user", () => {
+  const n = uninstallNote(W`C:\wow`);
+  for (const s of [W`C:\wow`, "claude mcp remove wow-forever", "claude_desktop_config.json"]) assert.ok(n.includes(s), s);
+});
+
+test("uninstallNote says the addon was removed and the saved scans stay", () => {
+  const n = uninstallNote(W`C:\wow`, W`C:\Games\WoW`);
+  for (const s of ["WoWForeverMCP", "SavedVariables"]) assert.ok(n.includes(s), s);
+  assert.ok(!uninstallNote(W`C:\wow`).includes("SavedVariables"), "no wowDir, no addon lines");
+});
+
+test("scheduleCommands has no win32 branch any more", () => assert.throws(() => scheduleCommands("win32", "n", "c", "p", "h", 15), /tray/));
 
 test("scheduleCommands darwin unloads any old job (ignoring failure), then writes a plist and loads it", () => {
   const cmds = scheduleCommands("darwin", "/usr/bin/node", "/proj/dist/collect.js", "/proj", "/Users/u", 15);
@@ -80,7 +146,11 @@ test("scheduleCommands linux writes a tagged crontab line", () => {
 });
 
 test("unscheduleCommands per platform", () => {
-  assert.deepEqual(unscheduleCommands("win32", "C:\\u")[0].args, ["/Delete", "/F", "/TN", "wow-forever-collect"]);
+  // Windows asks first, so "not found" doesn't depend on the (localized) wording of schtasks' error.
+  const [query, del] = unscheduleCommands("win32", "C:\\u");
+  assert.deepEqual(query.args, ["/Query", "/TN", "wow-forever-collect"]);
+  assert.equal(query.probe, true);
+  assert.deepEqual(del.args, ["/Delete", "/F", "/TN", "wow-forever-collect"]);
   assert.ok(unscheduleCommands("darwin", "/h")[0].args.includes("unload"));
   assert.equal(unscheduleCommands("linux", "/h")[0].cronRemove, true);
 });
@@ -141,4 +211,26 @@ test("planReset refuses a directory as DB path and never recurses on db files", 
   assert.equal(ok.deletes.find((d) => d.path === join(cache, "recipes"))?.recursive, true);
   const outside = planReset(join(root, "elsewhere.db"), cache, false);
   assert.deepEqual(outside.deletes, []);
+});
+
+test("addonTarget and savedVariablesGlob live under _forever_", () => {
+  assert.equal(addonTarget("C:\\WoW"), join("C:\\WoW", "_forever_", "Interface", "AddOns", "WoWForeverMCP"));
+  assert.equal(
+    savedVariablesGlob("C:\\WoW"),
+    join("C:\\WoW", "_forever_", "WTF", "Account", "*", "SavedVariables", "WoWForeverMCP.lua"),
+  );
+});
+
+test("planAddonInstall needs <wowDir>/_forever_ and names WOW_DIR when it is missing", () => {
+  const seen: string[] = [];
+  const missing = planAddonInstall("C:\\WoW", (p) => (seen.push(p), false));
+  assert.equal(missing.ok, false);
+  assert.ok(!missing.ok && /WOW_DIR/.test(missing.message) && missing.message.includes(join("C:\\WoW", "_forever_")));
+  assert.deepEqual(seen, [join("C:\\WoW", "_forever_")]);
+
+  const unset = planAddonInstall("", () => true);
+  assert.ok(!unset.ok && /WOW_DIR/.test(unset.message));
+
+  const found = planAddonInstall("C:\\WoW", (p) => p === join("C:\\WoW", "_forever_"));
+  assert.deepEqual(found, { ok: true, target: addonTarget("C:\\WoW") });
 });

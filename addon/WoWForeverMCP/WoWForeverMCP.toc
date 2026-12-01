@@ -1,0 +1,18 @@
+## Interface: 16001
+## Title: WoW Forever MCP
+## Notes: Scans the auction house so Claude (wow-forever-mcp) sees prices from moments ago. /wf
+## Version: 0.1.0
+## AllowLoadGameType: forever
+## SavedVariables: WOWFOREVERMCP_DB
+## X-License: MIT
+## X-Website: https://github.com/mcditchman/wow-forever-mcp
+
+Encode.lua
+Settings.lua
+Cheapest.lua
+Sales.lua
+Core.lua
+Spike.lua
+Window.lua
+Minimap.lua
+Options.lua

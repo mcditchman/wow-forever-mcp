@@ -70,7 +70,7 @@ test("guard returns loading when the lookup outlasts it, and the next call reuse
   assert.equal(first.status, "loading");
   assert.equal(first.fetched, 3);
   assert.equal(first.total, 10);
-  assert.match(first.message, /Ask again in about 35 seconds/);
+  assert.match(first.message, /fetches recipe data from Blizzard \(about 1 s per recipe\)\. Ask again in about 10 seconds/);
   await sleep(100);
   const second: any = await planProfessionLeveling(deps, { profession: "Blacksmithing", name: "Load", surname: "Test", house: 113 });
   assert.ok(second.steps.length > 0);
@@ -112,6 +112,41 @@ test("plan_profession_leveling prices the route from the ladder", async () => {
   assert.equal(r.shopping[0].quantity, 2);
   assert.equal(r.resale_fyi[0].total, "0g 20s 0c");
   assert.equal(r.top_choices_now[0].cost_per_point, "0g 1s 0c");
+  assert.equal(r.prices_from, "Blizzard snapshot, 1 min ago");
+  assert.equal(r.next_blizzard_prices, new Date(store.lastSnapshot(113)! + 3_600_000).toISOString());
+});
+
+test("plan_profession_leveling prices reagents from a newer in-game scan's ladder", async () => {
+  resetProfessionGuard();
+  const book = { profession: async () => state([recipe()], 10, 75), recipesOnly: async () => undefined };
+  const { deps, store } = setup(book);
+  snap(store, { 500: 100, 900: 1000 }, { 500: [{ price: 100, quantity: 100 }] });
+  const at = Math.floor((Date.now() - 30_000) / 1000) * 1000;
+  store.saveGameScan(
+    { scanId: "g1", house: 113, atMs: at, character: "Zug", auctions: 10 },
+    { items: [item(500, 40)], ladders: new Map([["500", [{ price: 40, quantity: 100 }]]]) },
+    new Map([["500", "i" as const]]),
+  );
+  const r: any = await planProfessionLeveling(deps, { profession: "Blacksmithing", target: 12, house: 113 });
+  assert.equal(r.total, "0g 0s 80c");
+  assert.equal(r.prices_from, "in-game scan by Zug, 0 min ago");
+  assert.equal(r.as_of, new Date(at).toISOString());
+});
+
+test("plan_profession_leveling prices a reagent from a cheapest-capture overlay step", async () => {
+  resetProfessionGuard();
+  const book = { profession: async () => state([recipe()], 10, 75), recipesOnly: async () => undefined };
+  const { deps, store } = setup(book);
+  snap(store, { 500: 100, 900: 1000 }, { 500: [{ price: 100, quantity: 100 }] });
+  const at = Math.floor((Date.now() - 30_000) / 1000) * 1000;
+  store.saveCheapestCapture(
+    { captureId: "c1", house: 113, startedMs: at - 10_000, endedMs: at, coverage: "partial", character: "Not", items: 1, setAside: 0 },
+    [{ itemKey: "500", minPrice: 40, totalQty: 60, atMs: at }],
+    Date.now(),
+  );
+  const r: any = await planProfessionLeveling(deps, { profession: "Blacksmithing", target: 12, house: 113 });
+  // Two crafts: the overlay step (40, one unit) then Blizzard's 100.
+  assert.equal(r.total, "0g 1s 40c");
 });
 
 test("plan_profession_leveling with no house data says so", async () => {
@@ -131,6 +166,8 @@ test("find_crafting_profit: 1000 product, 500 reagents, 5% cut gives 450", async
   assert.equal(r.recipes[0].material_cost, "0g 5s 0c");
   assert.equal(r.recipes[0].profit, "0g 4s 50c");
   assert.equal(r.recipes[0].profit_copper, 450);
+  assert.equal(r.prices_from, "Blizzard snapshot, 1 min ago");
+  assert.equal(r.next_blizzard_prices, new Date(store.lastSnapshot(113)! + 3_600_000).toISOString());
 });
 
 test("find_crafting_profit lists an unpriced reagent as profit null, last", async () => {
@@ -195,4 +232,27 @@ test("find_crafting_profit estimates an off-AH reagent from its vendor price", a
   const r: any = await findCraftingProfit(deps, { profession: "Blacksmithing", house: 113 });
   assert.equal(r.recipes[0].profit_copper, 850);
   assert.deepEqual(r.recipes[0].vendor_estimated, ["Flux"]);
+});
+
+test("find_crafting_profit keeps its order and shows sells beside profit", async () => {
+  resetProfessionGuard();
+  const book = {
+    profession: async () =>
+      state([recipe({ recipeId: 1, name: "Cheap", craftedItemId: 900 }), recipe({ recipeId: 2, name: "Rich", craftedItemId: 901 })]),
+    recipesOnly: async () => undefined,
+  };
+  const { store, deps } = setup(book);
+  snap(store, { 500: 100, 900: 1000, 901: 5000 });
+  const before: any = await findCraftingProfit(deps, { profession: "Blacksmithing", house: 113 });
+  (store as any).leftEstimate = () => ({
+    covered: { main: { seconds: 7 * 86400, days: 7 }, commodities: { seconds: 0, days: 0 } },
+    keys: new Map([["900", { endpoint: "main", earlyQty: 7, earlyCheapQty: 0, partialQty: 0, earlyListings: 1, lateListings: 1, prevQty: 0 }]]),
+  });
+  const r: any = await findCraftingProfit(deps, { profession: "Blacksmithing", house: 113 });
+  assert.deepEqual(r.recipes.map((x: any) => x.recipe), before.recipes.map((x: any) => x.recipe));
+  assert.deepEqual(r.recipes.map((x: any) => x.recipe), ["Rich", "Cheap"]);
+  assert.equal(r.recipes[1].sells.per_day, 1);
+  assert.equal(r.recipes[1].sells.source, "market");
+  assert.equal(r.recipes[0].sells, null);
+  assert.match(r.note, /sells: yours = your own AH record; market = left the AH: an estimate\. Cancels count in it, and listings bought within an hour of posting don't\.$/);
 });

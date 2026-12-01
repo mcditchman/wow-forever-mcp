@@ -11,6 +11,7 @@ export interface RawListing {
   bid?: number;
   unit_price?: number;
   quantity: number;
+  time_left?: string;
 }
 
 export interface ItemSummary {
@@ -26,6 +27,8 @@ export interface ItemSummary {
 export interface LadderStep {
   price: number;
   quantity: number;
+  /** Overlay step from a cheapest-price capture: real quantity unknown, cost walks count 1 unit. */
+  unknown?: true;
 }
 
 export interface SnapshotSummary {
@@ -65,6 +68,28 @@ function weightedPercentile(steps: LadderStep[], total: number, p: number): numb
   return steps[steps.length - 1].price;
 }
 
+/** Builds a summary from ladders that are already ascending with equal prices merged. */
+export function summarizeLadders(
+  entries: { itemKey: string; itemId: number; ladder: LadderStep[]; listings: number }[],
+): SnapshotSummary {
+  const items: ItemSummary[] = [];
+  const ladders = new Map<string, LadderStep[]>();
+  for (const e of entries) {
+    if (e.ladder.length === 0) continue;
+    const total = e.ladder.reduce((n, s) => n + s.quantity, 0);
+    ladders.set(e.itemKey, e.ladder);
+    items.push({
+      itemKey: e.itemKey,
+      itemId: e.itemId,
+      low: e.ladder[0].price,
+      median: weightedPercentile(e.ladder, total, 0.5),
+      quantity: total,
+      listings: e.listings,
+    });
+  }
+  return { items, ladders };
+}
+
 export function summarize(auctions: RawListing[] | undefined): SnapshotSummary {
   const groups = new Map<string, Group>();
   for (const a of auctions ?? []) {
@@ -81,27 +106,16 @@ export function summarize(auctions: RawListing[] | undefined): SnapshotSummary {
     g.prices.push({ price: Math.round(raw), quantity });
   }
 
-  const items: ItemSummary[] = [];
-  const ladders = new Map<string, LadderStep[]>();
+  const entries: { itemKey: string; itemId: number; ladder: LadderStep[]; listings: number }[] = [];
   for (const [itemKey, g] of groups) {
     g.prices.sort((a, b) => a.price - b.price);
     const ladder: LadderStep[] = [];
-    let total = 0;
     for (const p of g.prices) {
-      total += p.quantity;
       const last = ladder[ladder.length - 1];
       if (last && last.price === p.price) last.quantity += p.quantity;
       else ladder.push({ price: p.price, quantity: p.quantity });
     }
-    ladders.set(itemKey, ladder);
-    items.push({
-      itemKey,
-      itemId: g.itemId,
-      low: ladder[0].price,
-      median: weightedPercentile(ladder, total, 0.5),
-      quantity: total,
-      listings: g.listings,
-    });
+    entries.push({ itemKey, itemId: g.itemId, ladder, listings: g.listings });
   }
-  return { items, ladders };
+  return summarizeLadders(entries);
 }

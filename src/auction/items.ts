@@ -1,41 +1,23 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BlizzardClient } from "../blizzard.js";
+import type { ItemRow } from "../everlook.js";
 
-const SITEMAP_INDEX = "https://zugzugdb.com/sitemap-index.xml";
-
-export interface SitemapSource {
-  sitemap(url: string): Promise<string>;
+export interface ItemTable {
+  table(name: "items"): Promise<ItemRow[]>;
 }
-
-/** `<loc>https://zugzugdb.com/item/<id>/<slug></loc>` lines to id → slug. */
-export function parseItemSitemap(xml: string): Map<number, string> {
-  const out = new Map<number, string>();
-  for (const m of xml.matchAll(/<loc>\s*https:\/\/zugzugdb\.com\/item\/(\d+)\/([^<\s/]+)\s*<\/loc>/g)) {
-    out.set(Number(m[1]), m[2]);
-  }
-  return out;
-}
-
-const titleCase = (slug: string) =>
-  slug
-    .split("-")
-    .filter(Boolean)
-    .map((w) => w[0].toUpperCase() + w.slice(1))
-    .join(" ");
 
 export class ItemNames {
   private mem = new Map<number, string>();
   private disk: Record<string, string | { name: string; purchasePrice?: number }> | undefined;
   private prices = new Map<number, number>();
-  private slugs: Map<number, string> | undefined;
-  private slugsLoading: Promise<Map<number, string>> | undefined;
+  private tableNames: Promise<Map<number, string>> | undefined;
   private file: string;
 
   constructor(
     private api: Pick<BlizzardClient, "get">,
     private cacheDir: string,
-    private sitemaps: SitemapSource,
+    private items: ItemTable,
     private locale = "en_US",
   ) {
     this.file = join(cacheDir, "item-names.json");
@@ -68,21 +50,16 @@ export class ItemNames {
     }
   }
 
-  private loadSlugs(): Promise<Map<number, string>> {
-    if (this.slugs) return Promise.resolve(this.slugs);
-    this.slugsLoading ??= (async () => {
-      const index = await this.sitemaps.sitemap(SITEMAP_INDEX);
-      const urls = [...index.matchAll(/<loc>\s*(https:\/\/zugzugdb\.com\/sitemap-item(?:-priced)?-\d+\.xml)\s*<\/loc>/g)].map((m) => m[1]);
-      const all = new Map<number, string>();
-      for (const u of urls) {
-        for (const [id, slug] of parseItemSitemap(await this.sitemaps.sitemap(u))) all.set(id, slug);
-      }
-      this.slugs = all;
-      return all;
-    })().finally(() => {
-      this.slugsLoading = undefined;
-    });
-    return this.slugsLoading;
+  /** EverlookDB's item names, id → name, loaded once; a failed load is retried by the next call. */
+  private loadTable(): Promise<Map<number, string>> {
+    this.tableNames ??= this.items.table("items").then(
+      (rows) => new Map(rows.filter((r) => typeof r?.id === "number" && r.name).map((r) => [r.id, r.name])),
+      (e) => {
+        this.tableNames = undefined;
+        throw e;
+      },
+    );
+    return this.tableNames;
   }
 
   async name(itemId: number): Promise<string> {
@@ -102,17 +79,16 @@ export class ItemNames {
         return n;
       }
     } catch {
-      /* fall back to the sitemap slug */
+      /* fall back to the items table */
     }
     try {
-      const slug = (await this.loadSlugs()).get(itemId);
-      if (slug) {
-        const n = titleCase(slug);
+      const n = (await this.loadTable()).get(itemId);
+      if (n) {
         this.mem.set(itemId, n);
         return n;
       }
     } catch {
-      /* sitemap unavailable */
+      /* items table unavailable */
     }
     return `item ${itemId}`;
   }
@@ -152,9 +128,9 @@ export class ItemNames {
     if (!q) return [];
     const names = new Map<number, string>();
     try {
-      for (const [id, slug] of await this.loadSlugs()) names.set(id, titleCase(slug));
+      for (const [id, n] of await this.loadTable()) names.set(id, n);
     } catch {
-      /* sitemap unavailable: Blizzard search below */
+      /* items table unavailable: Blizzard search below */
     }
     const isExact = () => [...names.values()].some((n) => n.toLowerCase() === q);
     if (!isExact()) {
@@ -168,7 +144,7 @@ export class ItemNames {
           if (typeof x?.data?.id === "number" && n) names.set(x.data.id, n);
         }
       } catch {
-        /* sitemap results still apply */
+        /* items-table results still apply */
       }
     }
     const exact: number[] = [];

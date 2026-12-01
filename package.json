@@ -19,7 +19,9 @@
     "schedule": "node --disable-warning=ExperimentalWarning dist/maintenance.js schedule",
     "unschedule": "node --disable-warning=ExperimentalWarning dist/maintenance.js unschedule",
     "reset-data": "node --disable-warning=ExperimentalWarning dist/maintenance.js reset-data",
-    "probe": "node --env-file=.env scripts/probe.mjs"
+    "probe": "node --env-file=.env scripts/probe.mjs",
+    "tray": "node --disable-warning=ExperimentalWarning dist/maintenance.js tray",
+    "install-addon": "node --disable-warning=ExperimentalWarning dist/maintenance.js install-addon"
   },
   "author": "",
   "license": "MIT",
@@ -33,6 +35,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
+    "fengari": "0.1.5",
     "typescript": "^7.0.2"
   },
   "bin": {

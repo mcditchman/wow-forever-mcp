@@ -7,13 +7,15 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { BlizzardApiError, BlizzardClient, characterSlug, type Region } from "./blizzard.js";
 import * as fmt from "./format.js";
-import { FAN_DB_TYPES, FanDb } from "./fandb.js";
+import { EVERLOOK_TYPES, EverlookDb } from "./everlook.js";
+import { zoneFanPage } from "./zoneGuide.js";
 import { QuestIndex } from "./questIndex.js";
-import { loadAuctionConfig, type AuctionConfig } from "./auction/config.js";
+import { loadAuctionConfig, parseCharacters, type AuctionConfig } from "./auction/config.js";
 import { spawnCollectorWorker, startCollector, WorkerCollector } from "./auction/collector.js";
+import { startWindowsCollection, withTrayStandDown } from "./auction/tray.js";
 import { ItemNames } from "./auction/items.js";
 import { RecipeBook } from "./auction/recipes.js";
-import { registerAuctionTools } from "./auction/tools.js";
+import { gameImporter, registerAuctionTools } from "./auction/tools.js";
 import { createTool } from "./toolkit.js";
 // The auction store (node:sqlite) is imported dynamically below, so the character tools still work on Node < 22.13.
 
@@ -37,7 +39,7 @@ const DEFAULT_SURNAME = process.env.WOW_CHARACTER_SURNAME?.trim();
 
 const api = new BlizzardClient(BLIZZARD_CLIENT_ID, BLIZZARD_CLIENT_SECRET, REGION, LOCALE);
 const CACHE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", ".cache");
-const fanDb = new FanDb(resolve(CACHE_DIR, "zugzugdb"));
+const fanDb = new EverlookDb(resolve(CACHE_DIR, "everlook"), process.env.EVERLOOK_API_KEY?.trim() || undefined);
 const questIndex = new QuestIndex(api, CACHE_DIR);
 
 const server = new McpServer({ name: "wow-forever", version: "0.1.0" });
@@ -250,10 +252,10 @@ tool(
 
 tool(
   "get_item",
-  "Item details by item id: quality, item level, required level, slot, armor/weapon stats, effects, set, prices (Blizzard API). Set include_sources for where it comes from (drops with rates, quest rewards, vendors) via the ZugZugDB fan database. If Blizzard has no record (common in Forever right now), falls back to the fan database.",
+  "Item details by item id: quality, item level, required level, slot, armor/weapon stats, effects, set, prices (Blizzard API). Set include_sources for where it comes from (drops with rates, quest rewards, vendors) via the EverlookDB fan database. If Blizzard has no record (common in Forever right now), falls back to the fan database.",
   {
     item_id: z.number().int().describe("Item id (equipment, quest rewards and search_items results include ids)"),
-    include_sources: z.boolean().optional().describe("Add drop sources / quest rewards / vendors from ZugZugDB (default false)"),
+    include_sources: z.boolean().optional().describe("Add drop sources / quest rewards / vendors from EverlookDB (default false)"),
     max_chars: z.number().int().optional().describe("Fan-database text limit (default 3000)"),
     region: regionArg,
   },
@@ -282,7 +284,7 @@ tool(
 
 tool(
   "get_zone",
-  "Zone guide: level range, faction territory, flight masters, innkeepers, trainers, vendors and notable NPCs (ZugZugDB), plus the zone's full quest list (Blizzard API).",
+  "Zone guide: level range, faction territory, flight masters, innkeepers, trainers, vendors and notable NPCs (EverlookDB), plus the zone's full quest list (Blizzard API).",
   {
     zone: z.string().describe("Zone name or id"),
     include_quests: z.boolean().optional().describe("Include the zone's quest list (default true)"),
@@ -302,7 +304,7 @@ tool(
             .get(`/data/wow/quest/area/${zone.id}`, "static", { region: a.region })
             .then((r) => (r.quests ?? []).map((q: any) => `${q.name} #${q.id}`))
             .catch(() => undefined),
-      fanDb.page("zone", zone.id, a.max_chars ?? 6000).catch((e) => ({ error: (e as Error).message })),
+      zoneFanPage(fanDb, zone.name, a.max_chars ?? 6000),
     ]);
     return { zone, quest_count: quests?.length, quests_name_and_id: quests, fan_db: fan };
   },
@@ -322,10 +324,10 @@ tool(
 
 tool(
   "get_quest",
-  "Full quest details by id: Blizzard data (zone, type, story text, XP, money, item and reputation rewards) plus ZugZugDB's quest level, minimum level, objectives, quest giver/turn-in NPCs with map coordinates, and quest chain. Quest ids come from get_character_quests, find_quest or get_zone.",
+  "Full quest details by id: Blizzard data (zone, type, story text, XP, money, item and reputation rewards) plus EverlookDB's quest level, minimum level, objectives, quest giver/turn-in NPCs with map coordinates, and quest chain. Quest ids come from get_character_quests, find_quest or get_zone.",
   {
     quest_id: z.number().int(),
-    include_fan_db: z.boolean().optional().describe("Include ZugZugDB details (default true)"),
+    include_fan_db: z.boolean().optional().describe("Include EverlookDB details (default true)"),
     max_chars: z.number().int().optional().describe("Fan-database text limit (default 4000)"),
     region: regionArg,
   },
@@ -345,7 +347,7 @@ tool(
 
 tool(
   "get_npc",
-  "NPC / creature details from ZugZugDB: level, type, hostility, zone and map coordinates, drops with drop chances, skinning loot, quests it starts or ends. NPC ids come from quest, zone and item results (related links).",
+  "NPC / creature details from EverlookDB: level, type, hostility, zone and map coordinates, drops with drop chances, skinning loot, quests it starts or ends. NPC ids come from quest, zone and item results (related links).",
   {
     npc_id: z.number().int(),
     max_chars: z.number().int().optional().describe("Text limit (default 4000)"),
@@ -355,9 +357,9 @@ tool(
 
 tool(
   "lookup_fan_db",
-  `Read one record page from ZugZugDB, the community WoW Forever database, by type and id (${FAN_DB_TYPES.join(", ")}). Use it for objects (herb/ore nodes, chests), spells and item sets, or for more text than the other tools show. One page per call. It is not a search, so get ids from other tools' results.`,
+  `Read one record from EverlookDB, a community WoW Forever database, by type and id (${EVERLOOK_TYPES.join(", ")}). Use it for objects (herb/ore nodes, chests) and spells, or for more text than the other tools show. One record per call. It is not a search, so get ids from other tools' results.`,
   {
-    type: z.enum(FAN_DB_TYPES),
+    type: z.enum(EVERLOOK_TYPES),
     id: z.number().int(),
     max_chars: z.number().int().optional().describe("Text limit (default 5000)"),
   },
@@ -452,14 +454,28 @@ tool(
 
 const defaultCharacter = DEFAULT_NAME && DEFAULT_SURNAME ? { name: DEFAULT_NAME, surname: DEFAULT_SURNAME } : undefined;
 let auctionCfg: AuctionConfig | undefined;
+let auctionStore: import("./auction/store.js").AuctionStore | undefined;
 let registered = false;
 try {
   const cfg = loadAuctionConfig(process.env, resolve(CACHE_DIR, ".."));
+  const characters = parseCharacters(process.env.WOW_CHARACTERS, defaultCharacter);
   const { AuctionStore } = await import("./auction/store.js");
   const store = new AuctionStore(cfg.dbPath);
   registered = true;
-  registerAuctionTools(tool, { api, store, cfg, fanDb, cacheDir: CACHE_DIR, items: new ItemNames(api, CACHE_DIR, fanDb), recipes: new RecipeBook(api, fanDb, CACHE_DIR), defaultCharacter });
+  registerAuctionTools(tool, {
+    api,
+    store,
+    cfg,
+    fanDb,
+    cacheDir: CACHE_DIR,
+    items: new ItemNames(api, CACHE_DIR, fanDb),
+    recipes: new RecipeBook(api, fanDb, CACHE_DIR),
+    defaultCharacter,
+    characters,
+    importGame: gameImporter({ api, store, cfg, region: REGION, defaultCharacter }),
+  });
   auctionCfg = cfg;
+  auctionStore = store;
 } catch (e) {
   const message = e instanceof Error ? e.message : String(e);
   console.error("[wow-forever-mcp] auction tools disabled:", message);
@@ -486,11 +502,23 @@ console.error(`[wow-forever-mcp] ready (region ${REGION}${DEFAULT_NAME ? `, defa
 
 // Auction collection runs in a worker thread with its own DB connection, so fetching, parsing and
 // saving never block this process's stdio loop. A crashed worker is replaced on the next tick.
-if (auctionCfg?.collect) {
+if (auctionCfg?.collect && auctionStore) {
   const cfg = auctionCfg;
+  const store = auctionStore;
   const collector = new WorkerCollector(() =>
     spawnCollectorWorker({ clientId: BLIZZARD_CLIENT_ID, clientSecret: BLIZZARD_CLIENT_SECRET, region: REGION, locale: LOCALE, cfg, defaultCharacter }),
   );
-  startCollector(() => collector.run(), cfg.pollMinutes);
-  console.error(`[wow-forever-mcp] auction collector started (every ${cfg.pollMinutes} min, db ${cfg.dbPath})`);
+  const log = (m: string) => console.error(`[wow-forever-mcp] ${m}`);
+  const collectHere = () => {
+    // While the Windows tray app is collecting, this server leaves it to the tray (see auction/tray.ts).
+    startCollector(withTrayStandDown(store, () => collector.run(), log), cfg.pollMinutes);
+    log(`auction collector started (every ${cfg.pollMinutes} min, db ${cfg.dbPath})`);
+  };
+  if (process.platform === "win32") {
+    // On Windows collecting is always visible: the tray app does it, and quitting the tray stops it.
+    const { startTrayAsync } = await import("./maintenance.js");
+    void startWindowsCollection(() => startTrayAsync(resolve(dirname(fileURLToPath(import.meta.url)), "..")), collectHere, log);
+  } else {
+    collectHere();
+  }
 }

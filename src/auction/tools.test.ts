@@ -1,15 +1,27 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AuctionStore } from "./store.js";
-import { characterArg, findAuctionDeals, getItemPrices, getPriceHistory, registerAuctionTools, type AuctionDeps } from "./tools.js";
+import * as fmt from "../format.js";
+import { clearHouseCache } from "./houses.js";
+import { LEFT_LABEL } from "./leftAh.js";
+import { AuctionStore, type CaptureMeta } from "./store.js";
+import {
+  characterArg,
+  findAuctionDeals,
+  findGearBySuffix,
+  gameImporter,
+  getItemPrices,
+  getPriceHistory,
+  pricesFrom,
+  registerAuctionTools,
+  type AuctionDeps,
+} from "./tools.js";
 import { ItemNames } from "./items.js";
 
+const SELLS_NOTE = "sells: yours = your own AH record; market = left the AH: an estimate. Cancels count in it, and listings bought within an hour of posting don't.";
 const INDEX = { auctions: [{ id: 113, name: "Horde Auction House" }, { id: 110, name: "Alliance Auction House" }] };
-const IDX = "<sitemapindex><loc>https://zugzugdb.com/sitemap-item-1.xml</loc></sitemapindex>";
-const ITEMS = "<urlset><loc>https://zugzugdb.com/item/2840/copper-bar</loc></urlset>";
 function setup(hourlyDays = 14) {
   const dir = mkdtempSync(join(tmpdir(), "tools-"));
   const store = new AuctionStore(join(dir, "a.db"));
@@ -20,7 +32,7 @@ function setup(hourlyDays = 14) {
     },
   } as any;
   const cfg = { dbPath: "", houses: [113], hourlyDays, dailyDays: 0, pollMinutes: 30, collect: false } as any;
-  const items = new ItemNames(api, dir, { sitemap: async (u) => (u.endsWith("index.xml") ? IDX : ITEMS) });
+  const items = new ItemNames(api, dir, { table: async () => [{ id: 2840, name: "Copper Bar" }] });
   const deps = { api, store, cfg, cacheDir: dir, items } as unknown as AuctionDeps;
   return { store, deps };
 }
@@ -154,7 +166,7 @@ test("get_price_history retention note and default granularity follow cfg.hourly
   assert.equal(short.notes, undefined);
 });
 
-test("find_auction_deals skips short history and says so, then finds a deal with min_days 0", async () => {
+test("find_auction_deals skips short history and says so, then finds a deal with min_hours 0", async () => {
   const { deps, store } = setup();
   const now = Date.now();
   const mk = (low: number) => ({
@@ -167,12 +179,13 @@ test("find_auction_deals skips short history and says so, then finds a deal with
   const r: any = await findAuctionDeals(deps, { house: 113 });
   assert.equal(r.skipped_short_history, 1);
   assert.deepEqual(r.deals, []);
-  assert.match(r.note, /not enough history yet \(need 3 days\)/);
-  const r2: any = await findAuctionDeals(deps, { house: 113, min_days: 0, flip: true });
+  assert.match(r.note, /not enough history yet \(need 24 hours\)/);
+  const r2: any = await findAuctionDeals(deps, { house: 113, min_hours: 0, flip: true });
   assert.equal(r2.deals.length, 1);
   assert.equal(r2.deals[0].name, "Copper Bar");
   assert.equal(r2.deals[0].discount, "-50%");
-  assert.equal(r2.note, "Blizzard provides no sales data; resale speed is unknown.");
+  assert.equal(r2.note, SELLS_NOTE);
+  assert.equal(r2.deals[0].sells, null);
   assert.ok(r2.deals[0].flip.profit_each);
   const empty: any = await findAuctionDeals(setup().deps, { house: 113 });
   assert.equal(empty.status, "no data yet");
@@ -182,8 +195,8 @@ test("find_auction_deals skips short history and says so, then finds a deal with
 test("every registered auction tool records its use; get_auction_houses reports the background job", async () => {
   const { deps, store } = setup();
   const handlers = new Map<string, (a: any) => Promise<unknown>>();
-  registerAuctionTools(((name: string, _d: string, _s: unknown, run: (a: any) => Promise<unknown>) => void handlers.set(name, run)) as any, deps);
-  for (const name of ["get_item_prices", "get_price_history", "find_auction_deals", "get_auction_houses", "plan_profession_leveling", "find_crafting_profit"]) {
+  registerAuctionTools(((name: string, _d: string, _s: unknown, run: (a: any) => Promise<unknown>) => void handlers.set(name, run)) as any, { ...deps, platform: "linux" });
+  for (const name of ["get_item_prices", "get_price_history", "find_auction_deals", "find_gear_by_suffix", "get_auction_houses", "plan_profession_leveling", "find_crafting_profit", "get_sales_record"]) {
     assert.ok(handlers.has(name), name);
   }
   assert.equal(store.getMeta("last_tool_use"), undefined);
@@ -191,4 +204,669 @@ test("every registered auction tool records its use; get_auction_houses reports 
   assert.ok(Number(store.getMeta("last_tool_use")) > Date.now() - 60_000);
   assert.equal(r.background_job.status, "off");
   assert.match(r.background_job.note, /^Not scheduled/);
+});
+
+test("on Windows get_auction_houses reports the tray app", async () => {
+  const { deps } = setup();
+  const handlers = new Map<string, (a: any) => Promise<unknown>>();
+  registerAuctionTools(((name: string, _d: string, _s: unknown, run: (a: any) => Promise<unknown>) => void handlers.set(name, run)) as any, { ...deps, platform: "win32" });
+  const r: any = await handlers.get("get_auction_houses")!({});
+  assert.equal(r.background_job.status, "off");
+  assert.match(r.background_job.note, /npm run tray/);
+});
+
+test("get_auction_houses names each house's ruleset where it is confirmed", async () => {
+  const { deps } = setup();
+  const horde = { auctions: [{ id: 113, name: "Horde Auction House" }, { id: 114, name: "Horde Auction House" }] };
+  const api = { get: async (path: string) => (path.includes("auctions/index") ? horde : { name: "Copper Bar" }) } as any;
+  const handlers = new Map<string, (a: any) => Promise<unknown>>();
+  registerAuctionTools(((name: string, _d: string, _s: unknown, run: (a: any) => Promise<unknown>) => void handlers.set(name, run)) as any, { ...deps, api, platform: "linux" });
+  const r: any = await handlers.get("get_auction_houses")!({});
+  const house = (id: number) => r.houses.find((h: any) => h.id === id);
+  assert.equal(house(114)?.ruleset, "Normal");
+  assert.equal(house(113)?.ruleset, "unconfirmed");
+});
+
+test("find_auction_deals needs only a day of hourly snapshots by default", async () => {
+  const { deps, store } = setup();
+  const now = Date.now();
+  const mk = (low: number) => ({
+    items: [{ itemKey: "2840", itemId: 2840, low, median: low, quantity: 5, listings: 1 }],
+    ladders: new Map([["2840", [{ price: low, quantity: 5 }]]]),
+  });
+  for (let h = 24; h >= 2; h--) store.saveSnapshot(113, "commodities", now - h * 3_600_000, mk(1000));
+  store.saveSnapshot(113, "commodities", now - 3_600_000, mk(500));
+  const r: any = await findAuctionDeals(deps, { house: 113 });
+  assert.equal(r.skipped_short_history, 0);
+  assert.equal(r.deals.length, 1);
+  assert.equal(r.deals[0].discount, "-50%");
+});
+
+const MIN = 60_000;
+const HOUR = 3_600_000;
+/** An in-game scan of house 113 ending at `atMs` (stored as whole seconds), with a ladder per item; new keys are commodities unless `kinds` says "i". */
+function gameScan(store: AuctionStore, id: string, atMs: number, lows: Record<string, number>, character = "Zug", kinds: Record<string, "c" | "i"> = {}) {
+  const keys = Object.keys(lows);
+  store.saveGameScan(
+    { scanId: id, house: 113, atMs, character, auctions: 1234 },
+    {
+      items: keys.map((k) => ({ itemKey: k, itemId: parseInt(k, 10), low: lows[k], median: lows[k], quantity: 5, listings: 1 })),
+      ladders: new Map(keys.map((k) => [k, [{ price: lows[k], quantity: 5 }]])),
+    },
+    new Map(keys.map((k) => [k, kinds[k] ?? "c"])),
+  );
+}
+
+function handlersFor(deps: AuctionDeps) {
+  const handlers = new Map<string, (a: any) => Promise<unknown>>();
+  registerAuctionTools(((name: string, _d: string, _s: unknown, run: (a: any) => Promise<unknown>) => void handlers.set(name, run)) as any, { platform: "linux", ...deps });
+  return (name: string, a: any = {}) => handlers.get(name)!(a) as Promise<any>;
+}
+
+test("get_item_prices names an in-game scan as the source", async () => {
+  const { deps, store } = setup();
+  const now = Date.now();
+  const T = Math.floor((now - HOUR) / 1000) * 1000;
+  snap(store, T, [["2840", 900, 900]]);
+  gameScan(store, "g1", Math.floor((now - 2 * MIN) / 1000) * 1000, { "2840": 700 });
+  const r: any = await getItemPrices(deps, { items: [2840], house: 113 });
+  assert.equal(r.prices_from, "in-game scan by Zug, 2 min ago");
+  assert.equal(r.items[0].low, "0g 7s 0c");
+});
+
+test("get_item_prices says a Blizzard snapshot is the source, in whole minutes", async () => {
+  const { deps, store } = setup();
+  const at = Date.now() - 41 * MIN - 30_000;
+  snap(store, at, [["2840", 900, 900]]);
+  const r: any = await getItemPrices(deps, { items: [2840], house: 113 });
+  assert.equal(r.prices_from, "Blizzard snapshot, 41 min ago");
+  assert.equal(r.next_blizzard_prices, new Date(at + HOUR).toISOString());
+});
+
+test("pricesFrom names the newer source, or both when the endpoints' sources differ", () => {
+  const { store } = setup();
+  const now = Date.UTC(2026, 10, 15, 12);
+  assert.equal(pricesFrom(store, 113, now), "no data yet");
+  store.saveSnapshot(113, "main", now - 50 * MIN, { items: [], ladders: new Map() });
+  store.saveSnapshot(113, "commodities", now - 10 * MIN, { items: [], ladders: new Map() });
+  assert.equal(pricesFrom(store, 113, now), "Blizzard snapshot, 10 min ago");
+  gameScan(store, "g1", now - 20 * MIN, { "4417": 5 }, "Zug", { "4417": "i" }); // newer than main's snapshot only
+  assert.equal(
+    pricesFrom(store, 113, now),
+    "in-game scan by Zug, 20 min ago (gear and other items); Blizzard snapshot, 10 min ago (materials and other stackables)",
+  );
+  gameScan(store, "g2", now - 3 * MIN - 59_000, { "4417": 5, "2840": 5 }, "Thrall", { "4417": "i" });
+  assert.equal(pricesFrom(store, 113, now), "in-game scan by Thrall, 3 min ago");
+});
+
+test("get_item_prices finds an item seen only in an in-game scan", async () => {
+  const { deps, store } = setup();
+  const now = Date.now();
+  snap(store, now - HOUR, [["5", 1, 1]]);
+  gameScan(store, "g1", Math.floor((now - 2 * MIN) / 1000) * 1000, { "2840": 700 });
+  const r: any = await getItemPrices(deps, { items: [2840], house: 113 });
+  assert.equal(r.items[0].low, "0g 7s 0c");
+  assert.equal(r.items[0].status, undefined);
+  const h: any = await getPriceHistory(deps, { item: 2840, house: 113, days: 1 });
+  assert.equal(h.points.length, 1);
+});
+
+test("a house with only an in-game scan has data", async () => {
+  const { deps, store } = setup();
+  const at = Math.floor((Date.now() - 2 * MIN) / 1000) * 1000;
+  gameScan(store, "g1", at, { "2840": 700 });
+  const r: any = await getItemPrices(deps, { items: [2840], house: 113 });
+  assert.equal(r.status, undefined);
+  assert.equal(r.prices_from, "in-game scan by Zug, 2 min ago");
+  const d: any = await findAuctionDeals(deps, { house: 113, min_hours: 0 });
+  assert.equal(d.status, undefined);
+  assert.equal(d.as_of, new Date(at).toISOString());
+});
+
+test("find_auction_deals finds a deal from the game scan", async () => {
+  const { deps, store } = setup();
+  const now = Date.now();
+  const mk = (low: number) => ({
+    items: [{ itemKey: "2840", itemId: 2840, low, median: low, quantity: 5, listings: 1 }],
+    ladders: new Map([["2840", [{ price: low, quantity: 5 }]]]),
+  });
+  for (let h = 24; h >= 1; h--) store.saveSnapshot(113, "commodities", now - h * HOUR, mk(100));
+  const at = Math.floor((now - 2 * MIN) / 1000) * 1000;
+  gameScan(store, "g1", at, { "2840": 40 });
+  const r: any = await findAuctionDeals(deps, { house: 113 });
+  assert.equal(r.deals.length, 1);
+  assert.equal(r.deals[0].price, fmt.money(40));
+  assert.match(r.prices_from, /^in-game scan by /);
+  assert.equal(r.next_blizzard_prices, null, "the newest Blizzard snapshot is an hour old: due any minute");
+  assert.equal(r.as_of, new Date(at).toISOString());
+});
+
+test("find_auction_deals names both sources when main is from a game scan and commodities from Blizzard", async () => {
+  const { deps, store } = setup();
+  const now = Date.now();
+  snap(store, now - HOUR, [["4417", 900, 900]]); // main
+  gameScan(store, "g1", Math.floor((now - 10 * MIN) / 1000) * 1000, { "4417": 800, "2840": 40 });
+  store.saveSnapshot(113, "commodities", now - 2 * MIN, {
+    items: [{ itemKey: "2840", itemId: 2840, low: 50, median: 50, quantity: 5, listings: 1 }],
+    ladders: new Map([["2840", [{ price: 50, quantity: 5 }]]]),
+  });
+  const r: any = await findAuctionDeals(deps, { house: 113 });
+  assert.equal(r.next_blizzard_prices, new Date(now - 2 * MIN + HOUR).toISOString());
+  assert.equal(
+    r.prices_from,
+    "in-game scan by Zug, 10 min ago (gear and other items); Blizzard snapshot, 2 min ago (materials and other stackables)",
+  );
+});
+
+test("a failing importGame does not fail the tool, and its error is logged once", async () => {
+  const { deps, store } = setup();
+  snap(store, Date.now() - HOUR, [["2840", 900, 900]]);
+  let calls = 0;
+  const logs: string[] = [];
+  const call = handlersFor({
+    ...deps,
+    log: (m) => logs.push(m),
+    importGame: async () => {
+      calls++;
+      throw new Error("database is locked");
+    },
+  });
+  const r = await call("get_item_prices", { items: [2840], house: 113 });
+  assert.equal(r.items[0].low, "0g 9s 0c");
+  await call("get_item_prices", { items: [2840], house: 113 });
+  assert.equal(calls, 2);
+  assert.deepEqual(logs, ["in-game scan import failed: database is locked"]);
+});
+
+test("every auction tool imports in-game scans before it answers", async () => {
+  const { deps, store } = setup();
+  let calls = 0;
+  const call = handlersFor({
+    ...deps,
+    importGame: async () => {
+      calls++;
+      gameScan(store, `g${calls}`, Math.floor((Date.now() - 2 * MIN) / 1000) * 1000 - calls * 1000, { "2840": 700 });
+    },
+  });
+  const r = await call("get_item_prices", { items: [2840], house: 113 });
+  assert.equal(r.items[0].low, "0g 7s 0c");
+  await call("find_auction_deals", { house: 113 });
+  await call("get_price_history", { item: 2840, house: 113 });
+  await call("get_auction_houses");
+  assert.equal(calls, 4);
+});
+
+test("get_auction_houses reports each house's last in-game scan and the save files", async () => {
+  const { deps, store } = setup();
+  const dir = mkdtempSync(join(tmpdir(), "wow-"));
+  const sv = join(dir, "_forever_", "WTF", "Account", "ACC1", "SavedVariables");
+  mkdirSync(sv, { recursive: true });
+  writeFileSync(join(sv, "WoWForeverMCP.lua"), "WOWFOREVERMCP_DB = {}\n");
+  writeFileSync(join(sv, "WoWForeverMCP.lua.bak"), "WOWFOREVERMCP_DB = {}\n");
+  const at = Date.UTC(2026, 10, 15, 11, 58);
+  gameScan(store, "g1", at, { "2840": 700 });
+  store.setMeta("game_last_skips", JSON.stringify([{ scanId: "s9", reason: "scan cut short (12 read); not imported", atMs: at }, "junk", null]));
+  const call = handlersFor({ ...deps, cfg: { ...deps.cfg, wowDir: dir } });
+  const r = await call("get_auction_houses");
+  const house = (id: number) => r.houses.find((h: any) => h.id === id);
+  assert.deepEqual(house(113).last_game_scan, { at: new Date(at).toISOString(), character: "Zug", auctions: 1234 });
+  assert.equal(house(110).last_game_scan, null);
+  assert.deepEqual(r.game_scans, {
+    wow_dir: dir,
+    save_files: 1,
+    recent_skips: [{ scan_id: "s9", reason: "scan cut short (12 read); not imported", at: new Date(at).toISOString() }],
+  });
+  store.setMeta("game_last_skips", "{not json");
+  const bad = await handlersFor({ ...deps, cfg: { ...deps.cfg, wowDir: "" } })("get_auction_houses");
+  assert.deepEqual(bad.game_scans, { wow_dir: null, save_files: 0, recent_skips: [] });
+  // With an importer, the count comes from its stat of the save files rather than another one.
+  const counted = await handlersFor({ ...deps, cfg: { ...deps.cfg, wowDir: dir }, importGame: async () => ({ saveFiles: 7 }) })("get_auction_houses");
+  assert.equal(counted.game_scans.save_files, 7);
+});
+
+/** A SavedVariables file with one finished Horde scan on the Normal ruleset (see gameImport.test.ts). */
+function saveFile(dir: string, endedAtS: number): void {
+  const sv = join(dir, "_forever_", "WTF", "Account", "ACC1", "SavedVariables");
+  mkdirSync(sv, { recursive: true });
+  const fields: Record<string, string | number | boolean> = {
+    id: "e2e", startedAt: endedAtS - 60, endedAt: endedAtS, finished: true, auctions: 3, unloaded: 0,
+    region: "us", ruleset: "normal", character: "Zug", playerFaction: "Horde", ahFaction: "Horde",
+    zone: "Orgrimmar", subzone: "", mapID: 1454, interface: 11507, addon: "0.1.0", data: "2840|c|50:3:1",
+  };
+  const body = Object.entries(fields).map(([k, v]) => `\t\t\t["${k}"] = ${typeof v === "string" ? `"${v}"` : String(v)},`).join("\n");
+  writeFileSync(join(sv, "WoWForeverMCP.lua"), `WOWFOREVERMCP_DB = {\n\t["version"] = 1,\n\t["scans"] = {\n\t\t{\n${body}\n\t\t}, -- [1]\n\t},\n}\n`);
+}
+
+test("gameImporter imports a save file, and looks up houses only when a save file changed", async () => {
+  const { deps, store } = setup();
+  const horde = { auctions: [{ id: 113, name: "Horde Auction House" }, { id: 114, name: "Horde Auction House" }] };
+  let lookups = 0;
+  const api = { get: async (p: string) => (p.includes("auctions/index") ? (lookups++, horde) : {}) } as any;
+  const dir = mkdtempSync(join(tmpdir(), "wow-"));
+  const logs: string[] = [];
+  const run = gameImporter({ api, store, cfg: { ...deps.cfg, houses: [114], wowDir: dir }, region: "us", log: (m) => logs.push(m) });
+  assert.deepEqual(await run(), { saveFiles: 0 });
+  assert.equal(lookups, 0);
+  saveFile(dir, Math.floor(Date.now() / 1000) - 120);
+  assert.deepEqual(await run(), { saveFiles: 1 });
+  assert.equal(lookups, 1);
+  assert.equal(store.lastGameScan(114)?.character, "Zug");
+  // Nothing changed since: no house lookup, even with the house cache cleared.
+  clearHouseCache();
+  assert.deepEqual(await run(), { saveFiles: 1 });
+  assert.equal(lookups, 1);
+  saveFile(dir, Math.floor(Date.now() / 1000) - 60); // rewritten: looked up again
+  await run();
+  assert.equal(lookups, 2);
+  assert.equal(logs.length, 0, logs.join("; "));
+  await gameImporter({ api, store, cfg: { ...deps.cfg, wowDir: "" }, region: "us", log: (m) => logs.push(m) })();
+  assert.equal(logs.length, 0, logs.join("; "));
+});
+
+test("gameImporter never throws and logs each distinct error once", async () => {
+  const { deps, store } = setup();
+  const dir = mkdtempSync(join(tmpdir(), "wow-"));
+  saveFile(dir, Math.floor(Date.now() / 1000) - 120);
+  let message = "index unavailable";
+  const api = {
+    get: async () => {
+      throw new Error(message);
+    },
+  } as any;
+  const logs: string[] = [];
+  const run = gameImporter({ api, store, cfg: { ...deps.cfg, wowDir: dir }, region: "us", log: (m) => logs.push(m) });
+  await run();
+  await run();
+  message = "database is locked";
+  await run();
+  await run();
+  assert.equal(logs.length, 2);
+  assert.match(logs[0], /index unavailable/);
+  assert.match(logs[1], /database is locked/);
+});
+
+// ---- Cheapest-price captures ----
+
+/** A capture of house 113 ended `agoMin` minutes before `now`, with one row per `lows` entry [low, totalQty]. */
+function cheapestCapture(store: AuctionStore, now: number, agoMin: number, lows: Record<string, [number, number]>, over: Partial<CaptureMeta> = {}) {
+  const endedMs = Math.floor((now - agoMin * MIN) / 1000) * 1000;
+  store.saveCheapestCapture(
+    { captureId: "c1", house: 113, startedMs: endedMs - MIN, endedMs, coverage: "partial", character: "Not", items: Object.keys(lows).length, setAside: 0, ...over },
+    Object.entries(lows).map(([itemKey, [minPrice, totalQty]]) => ({ itemKey, minPrice, totalQty, atMs: endedMs - 1000 })),
+    now,
+  );
+  return endedMs;
+}
+
+test("pricesFrom prefixes the cheapest-price source by who saw the scan", () => {
+  const { store } = setup();
+  const now = Date.now();
+  snap(store, now - 38 * MIN, [["2840", 900, 900]]);
+  cheapestCapture(store, now, 2, { "2840": [700, 12] }, { coverage: "full", fullSource: "other", fullAtMs: now - 3 * MIN });
+  assert.equal(
+    pricesFrom(store, 113, now),
+    "cheapest prices from another addon's AH scan seen by Not, 2 min ago; other prices from Blizzard snapshot, 38 min ago",
+  );
+});
+
+test("pricesFrom names a partial capture's source as searches, whatever full read it once saw", () => {
+  const { store } = setup();
+  const now = Date.now();
+  snap(store, now - 38 * MIN, [["2840", 900, 900]]);
+  // A search that reached its last page (no blank full read): the addon recorded fullSource "other", fullBlank false.
+  cheapestCapture(store, now, 2, { "2840": [700, 12] }, { coverage: "partial", fullSource: "other", fullAtMs: now - 3 * MIN });
+  assert.equal(pricesFrom(store, 113, now), "cheapest prices from searches by Not, 2 min ago; other prices from Blizzard snapshot, 38 min ago");
+});
+
+test("pricesFrom prefixes a capture older than one endpoint's source when its rows still apply", () => {
+  const { store } = setup();
+  const now = Date.now();
+  store.saveSnapshot(113, "commodities", now - 50 * MIN, {
+    items: [{ itemKey: "2840", itemId: 2840, low: 900, median: 900, quantity: 9, listings: 1 }],
+    ladders: new Map([["2840", [{ price: 900, quantity: 9 }]]]),
+  });
+  store.saveSnapshot(113, "main", now - 10 * MIN, {
+    items: [{ itemKey: "4417", itemId: 4417, low: 9, median: 9, quantity: 9, listings: 1 }],
+    ladders: new Map([["4417", [{ price: 9, quantity: 9 }]]]),
+  });
+  cheapestCapture(store, now, 20, { "2840": [700, 12] });
+  assert.equal(pricesFrom(store, 113, now), "cheapest prices from searches by Not, 20 min ago; other prices from Blizzard snapshot, 10 min ago");
+});
+
+test("find_auction_deals and get_item_prices look up the whole-house overlay at most once", async () => {
+  const { deps, store } = setup();
+  const now = Date.now();
+  for (let h = 26; h >= 2; h--) {
+    store.saveSnapshot(113, "commodities", now - h * HOUR, {
+      items: [{ itemKey: "2840", itemId: 2840, low: 1000, median: 1000, quantity: 5, listings: 1 }],
+      ladders: new Map([["2840", [{ price: 1000, quantity: 5 }]]]),
+    });
+  }
+  cheapestCapture(store, now, 2, { "2840": [500, 23] });
+  const s = store as unknown as { overlay: (house: number, keys: string[] | undefined, sources: unknown) => unknown };
+  const orig = s.overlay;
+  let whole = 0;
+  s.overlay = function (this: unknown, house, keys, sources) {
+    if (keys === undefined) whole++;
+    return orig.call(this, house, keys, sources);
+  };
+  const deals: any = await findAuctionDeals(deps, { house: 113 });
+  assert.equal(deals.deals.length, 1);
+  assert.match(deals.prices_from, /^cheapest prices from searches by Not/);
+  assert.equal(whole, 1);
+  whole = 0;
+  const prices: any = await getItemPrices(deps, { items: [2840], house: 113 });
+  assert.match(prices.prices_from, /^cheapest prices from searches by Not/);
+  assert.equal(whole, 1);
+});
+
+test("pricesFrom labels a self scan and a plain search capture", () => {
+  const a = setup();
+  const now = Date.now();
+  snap(a.store, now - 38 * MIN, [["2840", 900, 900]]);
+  cheapestCapture(a.store, now, 2, { "2840": [700, 12] }, { coverage: "full", fullSource: "self", fullAtMs: now - 3 * MIN });
+  assert.equal(pricesFrom(a.store, 113, now), "cheapest prices from in-game scan by Not, 2 min ago; other prices from Blizzard snapshot, 38 min ago");
+  const b = setup();
+  snap(b.store, now - 38 * MIN, [["2840", 900, 900]]);
+  cheapestCapture(b.store, now, 2, { "2840": [700, 12] });
+  assert.equal(pricesFrom(b.store, 113, now), "cheapest prices from searches by Not, 2 min ago; other prices from Blizzard snapshot, 38 min ago");
+});
+
+test("pricesFrom ignores a capture older than the endpoint sources or with no overlay row", () => {
+  const { store } = setup();
+  const now = Date.now();
+  snap(store, now - 38 * MIN, [["2840", 900, 900]]);
+  cheapestCapture(store, now, 60, { "2840": [700, 12] });
+  assert.equal(pricesFrom(store, 113, now), "Blizzard snapshot, 38 min ago");
+});
+
+test("get_item_prices shows unknown quantity and the capture's time for a cheapest row", async () => {
+  const { deps, store } = setup();
+  const now = Date.now();
+  snap(store, now - 38 * MIN, [["2840", 900, 900]]);
+  const ended = cheapestCapture(store, now, 2, { "2840": [700, 12] }, { coverage: "full", fullSource: "other" });
+  const r: any = await getItemPrices(deps, { items: [2840], house: 113 });
+  assert.equal(r.prices_from, "cheapest prices from another addon's AH scan seen by Not, 2 min ago; other prices from Blizzard snapshot, 38 min ago");
+  assert.equal(r.items[0].low, "0g 7s 0c");
+  assert.equal(r.items[0].quantity, "unknown at 0g 7s 0c; 12 listed in all");
+  assert.equal(r.items[0].as_of, new Date(ended - 1000).toISOString());
+});
+
+test("find_auction_deals shows unknown quantity and the listed-in-all count", async () => {
+  const { deps, store } = setup();
+  const now = Date.now();
+  const mk = (low: number) => ({
+    items: [{ itemKey: "2840", itemId: 2840, low, median: low, quantity: 5, listings: 1 }],
+    ladders: new Map([["2840", [{ price: low, quantity: 5 }]]]),
+  });
+  for (let h = 26; h >= 2; h--) store.saveSnapshot(113, "commodities", now - h * HOUR, mk(1000));
+  cheapestCapture(store, now, 2, { "2840": [500, 23] });
+  const r: any = await findAuctionDeals(deps, { house: 113 });
+  assert.equal(r.deals.length, 1);
+  assert.equal(r.deals[0].quantity_at_price, "unknown");
+  assert.equal(r.deals[0].listed_in_all, 23);
+});
+
+test("get_auction_houses reports each house's last cheapest capture", async () => {
+  const { deps, store } = setup();
+  const now = Date.now();
+  const ended = cheapestCapture(store, now, 5, { "2840": [700, 12], "2589": [5, 1] }, { coverage: "full" });
+  const r = await handlersFor(deps)("get_auction_houses");
+  const house = (id: number) => r.houses.find((h: any) => h.id === id);
+  assert.deepEqual(house(113).last_cheapest_capture, { at: new Date(ended).toISOString(), character: "Not", coverage: "full", items: 2 });
+  assert.equal(house(110).last_cheapest_capture, null);
+});
+
+test("pricesFrom puts the cheapest prefix before the mixed-source label", () => {
+  const { store } = setup();
+  const now = Date.now();
+  store.saveSnapshot(113, "commodities", now - 10 * MIN, { items: [], ladders: new Map() });
+  gameScan(store, "g1", now - 20 * MIN, { "4417": 5 }, "Zug", { "4417": "i" });
+  snap(store, now - 50 * MIN, [["4417", 9, 9]]);
+  cheapestCapture(store, now, 2, { "2840": [700, 12] });
+  assert.equal(
+    pricesFrom(store, 113, now),
+    "cheapest prices from searches by Not, 2 min ago; other prices from in-game scan by Zug, 20 min ago (gear and other items); Blizzard snapshot, 10 min ago (materials and other stackables)",
+  );
+});
+
+test("pricesFrom has no prefix when a newer capture's rows apply to no key", () => {
+  const { store } = setup();
+  const now = Date.now();
+  snap(store, now - 38 * MIN, [["2840", 900, 900]]);
+  cheapestCapture(store, now, 2, {});
+  assert.equal(pricesFrom(store, 113, now), "Blizzard snapshot, 38 min ago");
+});
+
+test("get_auction_houses shows the left-the-AH status with the label", async () => {
+  const { deps, store } = setup();
+  const empty = await handlersFor(deps)("get_auction_houses");
+  assert.deepEqual(empty.left_ah_estimate, {
+    label: LEFT_LABEL,
+    since: null,
+    intervals: 0,
+    skipped_long_gaps: 0,
+    bucket_check: { checked: 0, inconsistent: 0, by_transition: {} },
+  });
+  store.setMeta("left_long_gaps", "2");
+  store.setMeta("left_bucket_check", JSON.stringify({ "LONG>MEDIUM": [10, 0], "VERY_LONG>LONG": [8, 2] }));
+  const r = await handlersFor(deps)("get_auction_houses");
+  assert.equal(r.left_ah_estimate.skipped_long_gaps, 2);
+  assert.deepEqual(r.left_ah_estimate.bucket_check, { checked: 20, inconsistent: 2, by_transition: { "VERY_LONG>LONG": [8, 2] } });
+});
+
+function priced(store: AuctionStore) {
+  const at = Math.floor((Date.now() - 3_600_000) / 1000) * 1000;
+  store.saveSnapshot(113, "commodities", at, {
+    items: [{ itemKey: "2840", itemId: 2840, low: 1234, median: 1500, quantity: 40, listings: 5 }],
+    ladders: new Map(),
+  });
+}
+const fakeEstimate = (keys: Map<string, any>) => () => ({
+  covered: { main: { seconds: 0, days: 0 }, commodities: { seconds: 7 * 86400, days: 7 } },
+  keys,
+});
+const counts = { endpoint: "commodities", earlyQty: 14, earlyCheapQty: 0, partialQty: 0, earlyListings: 2, lateListings: 2, prevQty: 0 };
+
+test("get_item_prices shows market sells with the label", async () => {
+  const { deps, store } = setup();
+  priced(store);
+  (store as any).leftEstimate = fakeEstimate(new Map([["2840", counts]]));
+  const r: any = await getItemPrices(deps, { items: [2840], house: 113 });
+  assert.deepEqual(r.items[0].sells, { source: "market", per_day: 2, share: 0.5, days: 7, note: LEFT_LABEL });
+});
+
+test("get_item_prices gives every variant row its own sells, null without covered hours", async () => {
+  const { deps, store } = setup();
+  const at = Math.floor((Date.now() - 3_600_000) / 1000) * 1000;
+  store.saveSnapshot(113, "main", at, {
+    items: [
+      { itemKey: "2840", itemId: 2840, low: 100, median: 100, quantity: 1, listings: 1 },
+      { itemKey: "2840:r5", itemId: 2840, low: 200, median: 200, quantity: 1, listings: 1 },
+    ],
+    ladders: new Map(),
+  });
+  let calls = 0;
+  (store as any).leftEstimate = (...a: unknown[]) => {
+    calls++;
+    return fakeEstimate(new Map([["2840", { ...counts, endpoint: "main" }], ["2840:r5", { ...counts, endpoint: "main" }]]))(...a as []);
+  };
+  const r: any = await getItemPrices(deps, { items: [2840], house: 113 });
+  assert.equal(calls, 1);
+  assert.equal(r.items[0].variants.length, 2);
+  for (const v of r.items[0].variants) assert.equal(v.sells, null); // main has no covered hours
+});
+
+test("three of your listings switch it to yours", async () => {
+  const { deps, store } = setup();
+  priced(store);
+  (store as any).leftEstimate = fakeEstimate(new Map([["2840", counts]]));
+  const now = Date.now();
+  store.sales.saveMailRead(
+    "acc",
+    [0, 1, 2].map((i) => ({
+      account: "acc", character: "Hero", kind: "sold" as const, itemName: "Copper Bar", count: 10, money: 950,
+      sentMs: Math.floor((now - 2 * 86_400_000 - i * 3_600_000) / 1000) * 1000, house: 113, itemId: 2840, link: null, other: null,
+      bid: null, buyout: 1000, deposit: null, cut: 50, invoice: true, firstSeenMs: now,
+    })),
+  );
+  const r: any = await getItemPrices(deps, { items: [2840], house: 113 });
+  assert.equal(r.items[0].sells.source, "yours");
+  assert.equal(r.items[0].sells.per_day, 10);
+  assert.equal(r.items[0].sells.share, 1);
+});
+
+test("a failing sales lookup still answers with sells null", async () => {
+  const { deps, store } = setup();
+  priced(store);
+  (store as any).leftEstimate = () => {
+    throw new Error("boom");
+  };
+  const r: any = await getItemPrices(deps, { items: [2840], house: 113 });
+  assert.equal(r.items[0].name, "Copper Bar");
+  assert.equal(r.items[0].sells, null);
+  (store.sales as any).posts = () => {
+    throw new Error("boom");
+  };
+  const again: any = await getItemPrices(deps, { items: [2840], house: 113 });
+  assert.equal(again.items[0].sells, null);
+});
+
+test("price tools name gear versions by suffix and take a suffixed item name", async () => {
+  const { deps, store } = setup();
+  const now = Date.now() - 1000;
+  snap(store, now, [["2840", 500, 600], ["2840:12742", 300, 900], ["2840:12743", 400, 800]]);
+  store.setMeta("suffix_names", JSON.stringify({
+    "12742": { name: "of the Bear", item: 2840, stats: { Strength: 4, Stamina: 4 } },
+    "12743": { name: "of the Owl", item: 9897, stats: { Intellect: 3 } },
+  }));
+  const r: any = await getItemPrices(deps, { items: ["Copper Bar"], house: 113 });
+  assert.deepEqual(r.items[0].variants.map((v: any) => v.variant).sort(), ["base", "of the Bear (Stamina +4, Strength +4)", "of the Owl (Intellect)"]);
+  const one: any = await getItemPrices(deps, { items: ["Copper Bar of the Bear"], house: 113 });
+  assert.equal(one.items[0].id, 2840);
+  assert.equal(one.items[0].variant, "of the Bear (Stamina +4, Strength +4)");
+  assert.equal(one.items[0].low, fmt.money(300));
+  const h: any = await getPriceHistory(deps, { item: "copper bar OF THE OWL", house: 113 });
+  assert.ok(h.notes.some((n: string) => n.startsWith('showing variant "of the Owl (Intellect)"')), JSON.stringify(h.notes));
+  const missing: any = await getItemPrices(deps, { items: ["Copper Bar of the Owl"], house: 113 });
+  assert.equal(missing.items[0].note, undefined); // of the Owl is listed
+  store.setMeta("suffix_names", JSON.stringify({ "12742": { name: "of the Bear", stats: {} }, "12799": { name: "of the Whale", stats: {} } }));
+  const none: any = await getItemPrices(deps, { items: ["Copper Bar of the Whale"], house: 113 });
+  assert.equal(none.items[0].note, 'no "of the Whale" version of this item has been seen; showing every version');
+  assert.equal(none.items[0].variants.length, 3);
+  const hNone: any = await getPriceHistory(deps, { item: "Copper Bar of the Whale", house: 113 });
+  assert.ok(hNone.notes.includes('no "of the Whale" version of this item has been seen; showing every version'), JSON.stringify(hNone.notes));
+});
+
+// ---- Gear by suffix ----
+
+const GEAR_SUFFIXES = {
+  "12754": { name: "of the Defender", item: 9897, stats: { Stamina: 12, Defense: 5, "Spell Power": 6 } },
+  "12760": { name: "of Defense", item: 9897, stats: { Defense: 7 } },
+  "12718": { name: "of the Eagle", item: 9897, stats: { Intellect: 11, Stamina: 11 } },
+  "12770": { name: "of Fire Protection", item: 9897, stats: { ITEM_MOD_FIRE_RESISTANCE_SHORT: 7 } },
+};
+
+/** A Blizzard main snapshot of house 113 at `at`, each key with a one-step ladder [price, quantity]. */
+function gearSnap(store: AuctionStore, at: number, steps: Record<string, [number, number]>) {
+  const keys = Object.keys(steps);
+  store.saveSnapshot(113, "main", at, {
+    items: keys.map((k) => ({ itemKey: k, itemId: parseInt(k, 10), low: steps[k][0], median: steps[k][0], quantity: steps[k][1], listings: 1 })),
+    ladders: new Map(keys.map((k) => [k, [{ price: steps[k][0], quantity: steps[k][1] }]])),
+  });
+}
+
+function gearSetup() {
+  const s = setup();
+  s.store.setMeta("suffix_names", JSON.stringify(GEAR_SUFFIXES));
+  gearSnap(s.store, Date.now() - 38 * MIN, {
+    "9897:12754": [50_000, 1],
+    "10058:12754": [30_000, 2],
+    "10058:12760": [20_000, 1],
+    "10058:12718": [1_000, 1],
+    "10059:12770": [4_000, 1],
+    "10060": [10, 1],
+  });
+  return s;
+}
+
+test("find_gear_by_suffix lists the cheapest versions with a suffix across items, cheapest first", async () => {
+  const { deps } = gearSetup();
+  const r: any = await findGearBySuffix(deps, { suffix: "of the Defender", house: 113 });
+  assert.deepEqual(r.house, { id: 113, name: "Horde Auction House" });
+  assert.deepEqual(r.suffixes, ["of the Defender"]);
+  assert.equal(r.listed_versions, 2);
+  assert.match(r.prices_from, /^Blizzard snapshot, 38 min ago$/);
+  assert.deepEqual(r.results, [
+    { name: "Copper Bar", id: 10058, variant: "of the Defender (Defense, Spell Power, Stamina)", price: fmt.money(30_000), quantity_at_price: 2 },
+    { name: "Copper Bar", id: 9897, variant: "of the Defender (Defense +5, Spell Power +6, Stamina +12)", price: fmt.money(50_000), quantity_at_price: 1 },
+  ]);
+  const bare: any = await findGearBySuffix(deps, { suffix: "defender", house: 113 });
+  assert.equal(bare.listed_versions, 2);
+});
+
+test("find_gear_by_suffix finds versions by a stat they add, with a price cap and a limit", async () => {
+  const { deps } = gearSetup();
+  const r: any = await findGearBySuffix(deps, { stat: "defense", house: 113 });
+  assert.deepEqual(r.suffixes, ["of Defense", "of the Defender"]);
+  assert.deepEqual(r.results.map((x: any) => [x.id, x.price]), [[10058, fmt.money(20_000)], [10058, fmt.money(30_000)], [9897, fmt.money(50_000)]]);
+  const capped: any = await findGearBySuffix(deps, { stat: "Defense", max_price_copper: 30_000, limit: 1, house: 113 });
+  assert.equal(capped.listed_versions, 2);
+  assert.deepEqual(capped.results.map((x: any) => x.variant), ["of Defense (Defense)"]);
+  const both: any = await findGearBySuffix(deps, { suffix: "of the Defender", stat: "Spell Power", house: 113 });
+  assert.deepEqual(both.results.map((x: any) => x.id), [10058, 9897]);
+  // A stat the game named only by its key is found by its name.
+  const fire: any = await findGearBySuffix(deps, { stat: "Fire Resistance", house: 113 });
+  assert.deepEqual(fire.results.map((x: any) => x.variant), ["of Fire Protection (Fire Resistance)"]);
+  const none: any = await findGearBySuffix(deps, { stat: "Defense", max_price_copper: 100, house: 113 });
+  assert.deepEqual(none.results, []);
+  assert.equal(none.note, "none of these versions is listed at or below max_price_copper");
+});
+
+test("find_gear_by_suffix uses the cheapest-price capture: unknown quantity and the listed-in-all count", async () => {
+  const { deps, store } = gearSetup();
+  const now = Date.now();
+  cheapestCapture(store, now, 2, { "9897:12754": [25_000, 3] });
+  const r: any = await findGearBySuffix(deps, { suffix: "of the Defender", house: 113 });
+  assert.match(r.prices_from, /^cheapest prices from searches by Not, 2 min ago/);
+  assert.deepEqual(r.results[0], {
+    name: "Copper Bar",
+    id: 9897,
+    variant: "of the Defender (Defense +5, Spell Power +6, Stamina +12)",
+    price: fmt.money(25_000),
+    quantity_at_price: "unknown",
+    listed_in_all: 3,
+  });
+  assert.equal(r.results[1].id, 10058);
+});
+
+test("find_gear_by_suffix explains a missing query, unknown names, an empty table and no data", async () => {
+  const { deps } = gearSetup();
+  assert.match(((await findGearBySuffix(deps, { house: 113 })) as any).error, /^Provide suffix/);
+  const unknown: any = await findGearBySuffix(deps, { suffix: "of the Banana", house: 113 });
+  assert.equal(unknown.status, 'no known suffix named "of the Banana"');
+  assert.deepEqual(unknown.known_suffixes, ["of Defense", "of Fire Protection", "of the Defender", "of the Eagle"]);
+  assert.equal(unknown.known_stats, undefined);
+  const stat: any = await findGearBySuffix(deps, { suffix: "of the Eagle", stat: "Defense", house: 113 });
+  assert.equal(stat.status, 'no known suffix named "of the Eagle" adds Defense');
+  assert.ok(stat.known_stats.includes("Fire Resistance"), JSON.stringify(stat.known_stats));
+  const empty: any = await findGearBySuffix(setup().deps, { suffix: "of the Defender", house: 113 });
+  assert.equal(empty.status, "no suffix names learned yet");
+  const fresh = setup();
+  fresh.store.setMeta("suffix_names", JSON.stringify(GEAR_SUFFIXES));
+  assert.equal(((await findGearBySuffix(fresh.deps, { suffix: "of the Defender", house: 113 })) as any).status, "no data yet");
+});
+
+test("find_gear_by_suffix is registered and looks up the whole-house overlay once", async () => {
+  const { deps, store } = gearSetup();
+  const s = store as unknown as { overlay: (house: number, keys: string[] | undefined, sources: unknown) => unknown };
+  const orig = s.overlay;
+  let whole = 0;
+  s.overlay = function (this: unknown, house, keys, sources) {
+    if (keys === undefined) whole++;
+    return orig.call(this, house, keys, sources);
+  };
+  const r = await handlersFor(deps)("find_gear_by_suffix", { suffix: "of the Defender", house: 113 });
+  assert.equal(r.listed_versions, 2);
+  assert.equal(whole, 1);
 });

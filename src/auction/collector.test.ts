@@ -9,7 +9,7 @@ import { AuctionStore } from "./store.js";
 import { collectOnce, startCollector, WorkerCollector } from "./collector.js";
 import type { AuctionConfig } from "./config.js";
 
-const cfg: AuctionConfig = { dbPath: "", houses: [110], hourlyDays: 14, dailyDays: 365, pollMinutes: 60, collect: true };
+const cfg: AuctionConfig = { dbPath: "", houses: [110], hourlyDays: 14, dailyDays: 365, pollMinutes: 60, collect: true, wowDir: "" };
 
 function withStore(fn: (store: AuctionStore) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "auction-collector-"));
@@ -151,3 +151,73 @@ test("startCollector with a WorkerCollector survives a crashing worker", async (
 test("the real worker entry is built next to the collector", () => {
   assert.ok(existsSync(fileURLToPath(new URL("./collectorWorker.js", import.meta.url))));
 });
+
+const vl = (id: number, itemId: number, buyout: number) => ({ id, item: { id: itemId }, buyout, quantity: 1, time_left: "VERY_LONG" });
+
+/** An API whose main endpoint serves each of `snaps` in turn (lastModified in ms); commodities stay unchanged. */
+function snapApi(snaps: { at: number; auctions: any[] }[]) {
+  let i = 0;
+  return {
+    getIfModified: async (path: string) => {
+      if (path.endsWith("/commodities")) return { notModified: true as const };
+      const s = snaps[i++];
+      return { notModified: false as const, data: { auctions: s.auctions }, lastModified: s.at };
+    },
+  } as any;
+}
+
+test("two snapshots an hour apart record an early leave", () =>
+  withStore(async (store) => {
+    const api = snapApi([
+      { at: 3_600_000, auctions: [vl(1, 5, 100), vl(2, 5, 120)] },
+      { at: 7_200_000, auctions: [vl(2, 5, 120)] },
+    ]);
+    await collectOnce(api, store, [110], cfg);
+    await collectOnce(api, store, [110], cfg);
+    assert.equal(store.leftEstimate(110, 0).keys.get("5")!.earlyListings, 1);
+  }));
+
+test("a throwing comparison keeps the status new and the prices saved", () =>
+  withStore(async (store) => {
+    store.saveLeftInterval = () => {
+      throw new Error("db busy");
+    };
+    let rolled = 0;
+    const rollup = store.rollupAndPrune.bind(store);
+    store.rollupAndPrune = (...a: Parameters<typeof rollup>) => {
+      rolled++;
+      return rollup(...a);
+    };
+    const lines: string[] = [];
+    const orig = console.error;
+    console.error = (m: unknown) => void lines.push(String(m));
+    try {
+      const r = await collectOnce(snapApi([{ at: 3_600_000, auctions: [vl(1, 5, 100)] }]), store, [110], cfg);
+      assert.equal(r[0].status, "new");
+    } finally {
+      console.error = orig;
+    }
+    assert.equal(store.lastModified(110, "main"), 3_600_000);
+    assert.equal(rolled, 1);
+    const hits = lines.filter((l) => l.includes("left-AH comparison"));
+    assert.equal(hits.length, 1);
+    assert.match(hits[0], /left-AH comparison for house 110 main failed: db busy/);
+  }));
+
+test("a duplicate snapshot runs no comparison", () =>
+  withStore(async (store) => {
+    const api = snapApi([
+      { at: 3_600_000, auctions: [vl(1, 5, 100)] },
+      { at: 3_600_000, auctions: [vl(1, 5, 100)] },
+    ]);
+    await collectOnce(api, store, [110], cfg);
+    let called = 0;
+    const orig = store.leftPrev.bind(store);
+    store.leftPrev = (...a: Parameters<typeof orig>) => {
+      called++;
+      return orig(...a);
+    };
+    const r = await collectOnce(api, store, [110], cfg);
+    assert.equal(r[0].status, "duplicate");
+    assert.equal(called, 0);
+  }));
