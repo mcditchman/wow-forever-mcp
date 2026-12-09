@@ -4,6 +4,7 @@ import { FLOOD_MIN_QUANTITY, recentMedian, trendStats, warningFor, type Trend, t
 import type { SeriesPoint } from "./store.js";
 
 const H = 3_600_000;
+const DAY = 24 * H;
 const ANCHOR = Date.UTC(2026, 11, 9, 12);
 /** `n` hourly points ending at ANCHOR; point i (oldest first) has median `med(i)` and quantity `qty(i)`. */
 const hourly = (n: number, med: (i: number) => number, qty: (i: number) => number = () => 20): SeriesPoint[] =>
@@ -61,4 +62,21 @@ test("warningFor: short_history, then falling, then supply_flooding", () => {
   assert.equal(warningFor({ ...base, supplyGrowth: 3, quantityLatest: 2 }, 10, th), undefined);
   assert.equal(warningFor({ ...base, supplyGrowth: null, quantityLatest: 6 }, 10, th), undefined);
   assert.equal(FLOOD_MIN_QUANTITY, 5);
+});
+
+test("warningFor is strict at the thresholds", () => {
+  assert.equal(warningFor({ ...base, change3d: -0.2 }, 10, th), undefined);
+  assert.equal(warningFor({ ...base, change5d: -0.2 }, 10, th), undefined);
+  assert.equal(warningFor({ ...base, supplyGrowth: 2, quantityLatest: 6 }, 10, th), undefined);
+  assert.equal(warningFor({ ...base, supplyGrowth: 3, quantityLatest: 5 }, 10, th), "supply_flooding");
+});
+
+test("change is null when a window median is zero or a window is empty", () => {
+  const zeroThen = trendStats(hourly(48, (i) => (i >= 24 ? 80 : 0)), ANCHOR);
+  assert.equal(zeroThen.change1d, null);
+  const zeroNow = trendStats(hourly(48, (i) => (i >= 24 ? 0 : 80)), ANCHOR);
+  assert.equal(zeroNow.change1d, null);
+  const stale = trendStats(hourly(48, () => 100), ANCHOR + 2 * DAY);
+  assert.equal(stale.change1d, null);
+  assert.equal(stale.supplyNow, null);
 });

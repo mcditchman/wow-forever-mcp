@@ -47,8 +47,8 @@ export function trendStats(series: SeriesPoint[], anchorMs: number): Trend {
   const qty = (daysAgo: number) => mean(window24(series, anchorMs - daysAgo * DAY).map((p) => p.quantity));
   const now = med(0);
   const change = (d: number) => {
-    const r = ratio(now, med(d));
-    return r === null ? null : r - 1;
+    const then = med(d);
+    return now === null || then === null || now <= 0 || then <= 0 ? null : now / then - 1;
   };
   const supplyNow = qty(0);
   const supply3dAgo = qty(3);
@@ -72,8 +72,8 @@ export function recentMedian(series: SeriesPoint[], anchorMs: number): number | 
 
 export function warningFor(t: Trend, historyDays: number, th: WarnThresholds): Warning | undefined {
   if (historyDays < th.minHistoryDays) return "short_history";
-  if ((t.change3d !== null && t.change3d <= -th.maxDrop3d) || (t.change5d !== null && t.change5d <= -th.maxDrop5d)) return "falling";
-  if (t.supplyGrowth !== null && t.supplyGrowth >= th.maxSupplyGrowth && (t.quantityLatest ?? 0) >= FLOOD_MIN_QUANTITY)
+  if ((t.change3d !== null && t.change3d < -th.maxDrop3d) || (t.change5d !== null && t.change5d < -th.maxDrop5d)) return "falling";
+  if (t.supplyGrowth !== null && t.supplyGrowth > th.maxSupplyGrowth && (t.quantityLatest ?? 0) >= FLOOD_MIN_QUANTITY)
     return "supply_flooding";
   return undefined;
 }
