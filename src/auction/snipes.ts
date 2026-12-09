@@ -12,9 +12,11 @@ export interface Snipe {
   cheapSteps: LadderStep[];
   /** The first price above the gap. */
   nextPrice: number;
-  /** 1 - dearest cheap price / nextPrice. */
+  /** Where to relist: nextPrice, capped at the 7-day median when the item has enough history. */
+  relistAt: number;
+  /** 1 - dearest cheap price / relistAt. */
   gap: number;
-  /** Relisting just under nextPrice: nextPrice after the AH cut minus the cheapest price. */
+  /** Relisting at relistAt: relistAt after the AH cut minus the cheapest price. */
   profitEach: number;
   /** Profit over every cheap step; a step of unknown quantity counts one unit. */
   groupProfit: number;
@@ -36,8 +38,9 @@ export interface SnipeOpts {
 const EPS = 1e-9;
 
 /**
- * Items whose cheapest 1..SNIPE_MAX_STEPS ladder steps sit at least `threshold` under the next price up. An item
- * with enough history whose cheapest price is not below its 7-day median is left out: its next listing is overpriced.
+ * Items whose cheapest 1..SNIPE_MAX_STEPS ladder steps sit at least `threshold` under the next price up. With enough
+ * history the relist price is capped at the 7-day median (an overpriced next listing is not a resale price), and the gap
+ * and profit are measured to that.
  */
 export function findSnipes(ladders: Map<string, LadderStep[]>, opts: SnipeOpts): Snipe[] {
   const out: Snipe[] = [];
@@ -57,18 +60,21 @@ export function findSnipes(ladders: Map<string, LadderStep[]>, opts: SnipeOpts):
     const cheapest = cheapSteps[0].price;
     const m = opts.medians.get(itemKey);
     const trusted = m !== undefined && m.hours >= opts.minHours && m.median > 0;
-    if (trusted && cheapest >= m.median) continue;
+    const relistAt = trusted ? Math.min(nextPrice, m.median) : nextPrice;
+    const gap = 1 - cheapSteps[gapAt].price / relistAt;
+    if (gap < opts.threshold - EPS) continue;
     if (opts.maxPrice !== undefined && cheapest > opts.maxPrice) continue;
-    const profitEach = nextPrice * keep - cheapest;
+    const profitEach = relistAt * keep - cheapest;
     if (opts.minProfit !== undefined && profitEach < opts.minProfit) continue;
     const snipe: Snipe = {
       itemKey,
       itemId: parseInt(itemKey, 10),
       cheapSteps,
       nextPrice,
-      gap: 1 - cheapSteps[gapAt].price / nextPrice,
+      relistAt,
+      gap,
       profitEach,
-      groupProfit: cheapSteps.reduce((a, s) => a + (nextPrice * keep - s.price) * (s.unknown ? 1 : s.quantity), 0),
+      groupProfit: cheapSteps.reduce((a, s) => a + (relistAt * keep - s.price) * (s.unknown ? 1 : s.quantity), 0),
     };
     if (trusted) snipe.median7d = m.median;
     out.push(snipe);

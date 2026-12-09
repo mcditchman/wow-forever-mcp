@@ -15,7 +15,7 @@ const run = (ladders: [string, LadderStep[]][], medians: [string, number | Retur
 const close = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-9, `${a} != ${b}`);
 
 test("a gap of at least threshold after the cheapest step is a snipe", () => {
-  const s = run([["2840", L([50, 2], [100, 5])]], [["2840", 90]]);
+  const s = run([["2840", L([50, 2], [100, 5])]], [["2840", 100]]);
   assert.equal(s.length, 1);
   assert.equal(s[0].itemId, 2840);
   assert.deepEqual(s[0].cheapSteps, L([50, 2]));
@@ -23,7 +23,8 @@ test("a gap of at least threshold after the cheapest step is a snipe", () => {
   close(s[0].gap, 0.5);
   close(s[0].profitEach, 45);
   close(s[0].groupProfit, 90);
-  assert.equal(s[0].median7d, 90);
+  assert.equal(s[0].relistAt, 100);
+  assert.equal(s[0].median7d, 100);
 });
 
 test("up to three cheap steps sit below the gap; a fourth means no snipe", () => {
@@ -65,4 +66,14 @@ test("maxPrice and minProfit filter; ranked by groupProfit then gap", () => {
 
 test("threshold boundary is inclusive", () => {
   assert.equal(run([["1", L([70, 1], [100, 1])]]).length, 1);
+});
+
+test("an overpriced next listing: relist at the 7-day median, with the gap and profit measured to it", () => {
+  assert.deepEqual(run([["2723", L([74, 79], [80, 1254], [85, 40], [290000, 1])]], [["2723", 86]]), []);
+  const s = run([["1", L([50, 2], [100, 5])]], [["1", 90]]);
+  assert.equal(s[0].nextPrice, 100);
+  assert.equal(s[0].relistAt, 90);
+  close(s[0].gap, 1 - 50 / 90);
+  close(s[0].profitEach, 90 * 0.95 - 50);
+  close(s[0].groupProfit, 2 * (90 * 0.95 - 50));
 });

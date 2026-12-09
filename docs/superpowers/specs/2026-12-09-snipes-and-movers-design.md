@@ -50,9 +50,10 @@ Per item key, from `store.allLadders(house, overlay)` (the same ladders as `find
   Steps with unknown quantity (cheapest-price capture overlay) can be in the group; their quantity shows as "unknown".
 - **Next price** = the first step above the gap. The gap is measured from the dearest step in the group.
 - **Profit each** (per cheap step) = next price × 0.95 − step price; group profit = sum over known quantities.
-- **Inflation guard.** When the item has ≥ `DEAL_MIN_HOURS` of history, drop it if the cheapest price is not below its
-  7-day median (Claude's call: then the "gap" is just an overpriced next listing). Without enough history it stays,
-  marked `history: "short"`.
+- **Inflation guard.** When the item has ≥ `DEAL_MIN_HOURS` of history, the relist price (`relist_at`) is the next price
+  capped at the 7-day median, and the gap and profit are measured to it (changed after the live check: whole markets
+  under one overpriced listing topped the list). Without enough history it relists at the next price, marked
+  `history: "short"`.
 - Filters: `max_price_copper` (cheapest step), `min_profit_copper` (best step's profit each).
 - **Rank** by group profit (known quantities; unknown counts as 1), then gap.
 
@@ -77,7 +78,8 @@ Per key and window W:
 - **Change** = now ÷ then − 1. Skip below `min_change` (in the asked direction) and when average quantity over the window
   is below `min_quantity`.
 - **Normal swing.** From the key's own 14-day series, take every pair of observations W apart (± 1 h); the typical move is
-  the median absolute log-change of those pairs (robust to the odd spike). `unusual` = |log(now/then)| ÷ typical move.
+  the 90th percentile of the absolute log-changes of those pairs, floored at 5% (changed after the live check: the
+  median is 0 for most items, whose median price holds for hours, which made every score a raw % move). `unusual` = |log(now/then)| ÷ typical move.
   Fewer than 24 pairs → `unusual: null` ("not enough history"). An item flagged **unusual** has a score ≥ 3
   (Claude's call; tunable later).
 - **Rank** by `unusual` (nulls last), then |change|. With `window: "all"`, each item appears once, under the window

@@ -211,6 +211,7 @@ test("find_auction_snipes finds a listing far below the next price, with profit 
   assert.equal(s.gap, "-60%");
   assert.deepEqual(s.cheap_steps, [{ price: fmt.money(400), quantity: 2 }]);
   assert.equal(s.next_price, fmt.money(1000));
+  assert.equal(s.relist_at, fmt.money(1000));
   assert.equal(s.profit_each, fmt.money(550));
   assert.equal(s.group_profit, fmt.money(1100));
   assert.equal(s.median_7d, fmt.money(1000));

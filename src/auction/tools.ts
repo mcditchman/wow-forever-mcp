@@ -8,7 +8,7 @@ import type { AuctionConfig } from "./config.js";
 import { characterFaction, characterMarket, houseArg, resolveHouses, type CharacterMarket } from "./houses.js";
 import { findDeals } from "./deals.js";
 import { findSnipes } from "./snipes.js";
-import { findMovers, WINDOW_HOURS, type MoverWindow } from "./movers.js";
+import { findMovers, moverCandidates, moverRanges, WINDOW_HOURS, type MoverOpts, type MoverWindow } from "./movers.js";
 import { registerCraftTools } from "./craftTools.js";
 import { registerSalesTools, sellsFor, SELLS_DESCRIPTION, SELLS_NOTE } from "./salesTools.js";
 import type { ItemNames } from "./items.js";
@@ -511,10 +511,14 @@ export async function findAuctionSnipes(deps: AuctionDeps, args: SnipesArgs): Pr
   const threshold = args.threshold ?? 0.3;
   const suffixes = loadSuffixes(store);
   const overlay = store.cheapestOverlay(house.id);
-  const snipes = findSnipes(store.allLadders(house.id, overlay), {
+  const ladders = store.allLadders(house.id, overlay);
+  // Medians only for items with a gap: the median of every key of a big house takes seconds. Without medians nothing
+  // is capped or filtered by profit, so these candidates hold every final snipe.
+  const candidates = findSnipes(ladders, { threshold, minHours: DEAL_MIN_HOURS, medians: new Map() }).map((s) => s.itemKey);
+  const snipes = findSnipes(new Map(candidates.map((k) => [k, ladders.get(k)!])), {
     threshold,
     minHours: DEAL_MIN_HOURS,
-    medians: store.allMediansSince(house.id, now - 7 * DAY),
+    medians: store.medianSince(house.id, candidates, now - 7 * DAY),
     maxPrice: args.max_price_copper,
     minProfit: args.min_profit_copper ?? 0,
   });
@@ -536,6 +540,7 @@ export async function findAuctionSnipes(deps: AuctionDeps, args: SnipesArgs): Pr
       row.price = money(s.cheapSteps[0].price);
       row.cheap_steps = s.cheapSteps.map((c) => ({ price: money(c.price), quantity: c.unknown ? "unknown" : c.quantity }));
       row.next_price = money(s.nextPrice);
+      row.relist_at = money(s.relistAt);
       row.gap = `-${Math.round(s.gap * 100)}%`;
       row.profit_each = money(s.profitEach);
       row.group_profit = money(s.groupProfit);
@@ -570,7 +575,7 @@ export async function findPriceMovers(deps: AuctionDeps, args: MoversArgs): Prom
   const now = Date.now();
   const all = !args.window || args.window === "all";
   const windows = all ? ALL_WINDOWS : [args.window as MoverWindow];
-  const movers = findMovers(store.baselineSeries(house.id, anchor - 14 * DAY), {
+  const opts: MoverOpts = {
     windows,
     direction: args.direction ?? "both",
     minChange: args.min_change ?? 0.2,
@@ -578,7 +583,11 @@ export async function findPriceMovers(deps: AuctionDeps, args: MoversArgs): Prom
     anchorMs: anchor,
     maxPrice: args.max_price_copper,
     unusualOnly: args.unusual_only ?? false,
-  });
+  };
+  // Every key's 14-day series is millions of rows on a big house: read the hours around now and each "then" first,
+  // and full history only for keys whose price changed enough with enough listed.
+  const ends = store.baselineSpans(house.id, moverRanges(windows, anchor));
+  const movers = findMovers(store.baselineSeriesFor(house.id, moverCandidates(ends, opts), anchor - 14 * DAY), opts);
   const top = movers.slice(0, args.limit ?? 20);
   const names = await items.names([...new Set(top.map((m) => m.itemId))]);
   const sells = await sellsFor(deps, house.id, top.map((m) => ({ itemId: m.itemId, itemKey: m.itemKey })), now);
@@ -801,7 +810,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
 
   tool(
     "find_auction_snipes",
-    "Find snipes: items whose cheapest listings (up to 3 price steps) sit well below the next price up (default 30% below), so they can be bought and relisted just under that price. Shows the cheap steps, the next price, the gap, profit each and for all of them after the 5% cut, and the 7-day median; an item whose cheapest price is not below its 7-day median is left out (its next listing is overpriced). " + SELLS_DESCRIPTION,
+    "Find snipes: items whose cheapest listings (up to 3 price steps) sit well below the next price up (default 30% below), so they can be bought and relisted. The relist price is the next price, capped at the 7-day median when the item has a day of history (an overpriced next listing is not a resale price); the gap and profit are measured to it. Shows the cheap steps, the next price, the relist price, the gap, profit each and for all of them after the 5% cut, and the 7-day median. " + SELLS_DESCRIPTION,
     {
       threshold: z.number().min(0).max(1).optional().describe("Minimum gap between the cheap listings and the next price up (default 0.30)"),
       max_price_copper: z.number().int().min(0).optional().describe("Cap on the cheapest price per unit, copper"),

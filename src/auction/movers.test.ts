@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { findMovers, windowMove, type MoverOpts } from "./movers.js";
+import { findMovers, moverCandidates, moverRanges, windowMove, WINDOW_HOURS, type MoverOpts } from "./movers.js";
 import type { SeriesPoint } from "./store.js";
 
 const H = 3_600_000;
@@ -44,10 +44,16 @@ test("unusual: a 50% jump on a calm item scores high, on a noisy item low", () =
   assert.ok(noisy.unusual! < 3, String(noisy.unusual));
 });
 
-test("flat history uses the 1% floor", () => {
+test("flat history uses the 5% floor", () => {
   const m = windowMove(patterned(DAYS14, [100], 3, 130), "1d", ANCHOR)!;
   assert.equal(m.typical, 0);
-  close(m.unusual!, Math.log(1.3) / 0.01);
+  close(m.unusual!, Math.log(1.3) / 0.05);
+});
+
+test("typical is the 90th percentile of pair moves, so an item that jumps now and then is not calm", () => {
+  const spiky = [...Array(17).fill(100), 200, 200, 200];
+  const m = windowMove(patterned(DAYS14, spiky, 3, 200), "1d", ANCHOR)!;
+  close(m.typical!, Math.log(2), 1e-6);
 });
 
 test("fewer than MIN_PAIRS pairs gives unusual null", () => {
@@ -74,8 +80,10 @@ test("all windows: each item once under its most unusual window, with others", (
   const s = hourly(n, (i) => Math.round(1000 * 1.001 ** i * (i >= n - 4 ? 1.3 : 1)));
   const movers = findMovers(new Map([["9", s]]), opts());
   assert.equal(movers.length, 1);
-  assert.equal(movers[0].window, "8h");
-  assert.deepEqual(Object.keys(movers[0].others).sort(), ["1d", "3d", "5d"]);
+  const scores = (["8h", "1d", "3d", "5d"] as const).map((w) => [w, windowMove(s, w, ANCHOR)!.unusual!] as const);
+  const best = scores.reduce((a, b) => (b[1] > a[1] ? b : a))[0];
+  assert.equal(movers[0].window, best);
+  assert.deepEqual(Object.keys(movers[0].others).sort(), ["8h", "1d", "3d", "5d"].filter((w) => w !== best).sort());
 });
 
 test("unusualOnly drops low and null scores", () => {
@@ -85,4 +93,29 @@ test("unusualOnly drops low and null scores", () => {
   ]);
   assert.ok(findMovers(series, opts({ windows: ["1d"], minChange: 0 })).length >= 1);
   assert.deepEqual(findMovers(series, opts({ windows: ["1d"], minChange: 0, unusualOnly: true })), []);
+});
+
+test("moverCandidates keeps keys whose change passes direction and min_change, with min_quantity reached at either end", () => {
+  const series = new Map([
+    ["1", patterned(30, [100], 3, 150).map((p) => ({ ...p, quantity: 1 }))],
+    ["2", patterned(30, [100], 3, 110)],
+    ["3", patterned(30, [100], 3, 70)],
+    ["4", patterned(30, [100], 3, 150)],
+  ]);
+  assert.deepEqual(moverCandidates(series, opts({ windows: ["1d"] })).sort(), ["3", "4"]);
+  assert.deepEqual(moverCandidates(series, opts({ windows: ["1d"], direction: "up" })), ["4"]);
+  assert.deepEqual(moverCandidates(series, opts({ windows: ["1d"], direction: "up", minQuantity: 0 })).sort(), ["1", "4"]);
+});
+
+test("moverRanges cover the now span and each then span; candidates from them match findMovers on the full series", () => {
+  const ranges = moverRanges(["8h", "1d"], ANCHOR);
+  assert.deepEqual(ranges[0], [ANCHOR - 3 * H, ANCHOR + 1000]);
+  assert.deepEqual(ranges[1], [ANCHOR - WINDOW_HOURS["8h"] * H - 1.5 * H, ANCHOR - WINDOW_HOURS["8h"] * H + 1.5 * H + 1000]);
+  const full = new Map([
+    ["a", patterned(DAYS14, [100, 102, 99, 101, 100], 3, 150)],
+    ["b", patterned(DAYS14, [100])],
+  ]);
+  const partial = new Map([...full].map(([k, pts]) => [k, pts.filter((p) => ranges.some(([f, t]) => p.at >= f && p.at < t))]));
+  const o = opts({ windows: ["8h", "1d"] });
+  assert.deepEqual(moverCandidates(partial, o), findMovers(full, o).map((m) => m.itemKey));
 });
