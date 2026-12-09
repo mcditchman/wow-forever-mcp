@@ -14,7 +14,7 @@ export interface Snipe {
   nextPrice: number;
   /** Where to relist: nextPrice, capped at the 7-day median when the item has enough history. */
   relistAt: number;
-  /** 1 - dearest cheap price / relistAt. */
+  /** 1 - dearest cheap price / relistAt (over the steps that still profit). */
   gap: number;
   /** Relisting at relistAt: relistAt after the AH cut minus the cheapest price. */
   profitEach: number;
@@ -64,17 +64,20 @@ export function findSnipes(ladders: Map<string, LadderStep[]>, opts: SnipeOpts):
     const gap = 1 - cheapSteps[gapAt].price / relistAt;
     if (gap < opts.threshold - EPS) continue;
     if (opts.maxPrice !== undefined && cheapest > opts.maxPrice) continue;
+    // Below a 5% threshold a dearer cheap step can lose money after the cut: it is not part of the snipe.
+    const profitable = cheapSteps.filter((s) => relistAt * keep - s.price > 0);
+    if (profitable.length === 0) continue;
     const profitEach = relistAt * keep - cheapest;
     if (opts.minProfit !== undefined && profitEach < opts.minProfit) continue;
     const snipe: Snipe = {
       itemKey,
       itemId: parseInt(itemKey, 10),
-      cheapSteps,
+      cheapSteps: profitable,
       nextPrice,
       relistAt,
-      gap,
+      gap: 1 - profitable[profitable.length - 1].price / relistAt,
       profitEach,
-      groupProfit: cheapSteps.reduce((a, s) => a + (relistAt * keep - s.price) * (s.unknown ? 1 : s.quantity), 0),
+      groupProfit: profitable.reduce((a, s) => a + (relistAt * keep - s.price) * (s.unknown ? 1 : s.quantity), 0),
     };
     if (trusted) snipe.median7d = m.median;
     out.push(snipe);

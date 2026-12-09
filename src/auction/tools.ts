@@ -8,7 +8,7 @@ import type { AuctionConfig } from "./config.js";
 import { characterFaction, characterMarket, houseArg, resolveHouses, type CharacterMarket } from "./houses.js";
 import { findDeals } from "./deals.js";
 import { findSnipes } from "./snipes.js";
-import { findMovers, moverCandidates, moverRanges, WINDOW_HOURS, type MoverOpts, type MoverWindow } from "./movers.js";
+import { findMovers, moverCandidates, moverRanges, TYPICAL_FLOOR, WINDOW_HOURS, type MoverOpts, type MoverWindow } from "./movers.js";
 import { registerCraftTools } from "./craftTools.js";
 import { registerSalesTools, sellsFor, SELLS_DESCRIPTION, SELLS_NOTE } from "./salesTools.js";
 import type { ItemNames } from "./items.js";
@@ -586,7 +586,13 @@ export async function findPriceMovers(deps: AuctionDeps, args: MoversArgs): Prom
   };
   // Every key's 14-day series is millions of rows on a big house: read the hours around now and each "then" first,
   // and full history only for keys whose price changed enough with enough listed.
-  const ends = store.baselineSpans(house.id, moverRanges(windows, anchor));
+  const spans = moverRanges(windows, anchor);
+  const ends = store.baselineSpans(house.id, spans);
+  // spans[0] is "now"; spans[i + 1] is the "then" of windows[i].
+  const noHistory = windows.filter((_, i) => {
+    const [from, to] = spans[i + 1];
+    return ![...ends.values()].some((pts) => pts.some((p) => p.at >= from && p.at < to));
+  });
   const movers = findMovers(store.baselineSeriesFor(house.id, moverCandidates(ends, opts), anchor - 14 * DAY), opts);
   const top = movers.slice(0, args.limit ?? 20);
   const names = await items.names([...new Set(top.map((m) => m.itemId))]);
@@ -597,10 +603,11 @@ export async function findPriceMovers(deps: AuctionDeps, args: MoversArgs): Prom
     SELLS_NOTE,
   ];
   if (cfg.hourlyDays > 0 && cfg.hourlyDays < 5) notes.push(`hourly data is kept for ${cfg.hourlyDays} days, so longer windows have no data`);
+  if (noHistory.length) notes.push(`no price history yet for the ${noHistory.join(", ")} window${noHistory.length > 1 ? "s" : ""}.`);
   return {
     house: houseOut,
     as_of: iso(anchor),
-    prices_from: pricesFrom(store, house.id, now),
+    prices_from: pricesFrom(store, house.id, now, { rows: new Map(), unlisted: new Set() }), // movers never read captures
     windows,
     movers: top.map((m) => {
       const row: Record<string, unknown> = { name: names.get(m.itemId) ?? `item ${m.itemId}`, id: m.itemId };
@@ -610,7 +617,8 @@ export async function findPriceMovers(deps: AuctionDeps, args: MoversArgs): Prom
       row.now = money(m.now);
       row.change = signed(m.change);
       row.unusual = m.unusual === null ? null : Math.round(m.unusual * 10) / 10;
-      row.typical_move = m.typical === null ? null : `±${Math.round((Math.exp(m.typical) - 1) * 100)}%`;
+      // What the score divides by: the typical move, at least the floor.
+      row.typical_move = m.typical === null ? null : `±${Math.round((Math.exp(Math.max(m.typical, TYPICAL_FLOOR)) - 1) * 100)}%`;
       row.low_now = money(m.lowNow);
       row.quantity_then = m.quantityThen;
       row.quantity_now = m.quantityNow;

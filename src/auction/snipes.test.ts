@@ -77,3 +77,9 @@ test("an overpriced next listing: relist at the 7-day median, with the gap and p
   close(s[0].profitEach, 90 * 0.95 - 50);
   close(s[0].groupProfit, 2 * (90 * 0.95 - 50));
 });
+
+test("a cheap step that would lose money after the cut is left out of the group", () => {
+  const s = run([["1", L([940, 1], [955, 1], [1000, 1])]], [], { threshold: 0.02 });
+  assert.deepEqual(s[0].cheapSteps, L([940, 1]));
+  close(s[0].groupProfit, 10);
+});

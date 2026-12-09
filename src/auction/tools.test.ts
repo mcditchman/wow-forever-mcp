@@ -238,6 +238,7 @@ test("find_price_movers reports a sharp rise with its window, anchored on the la
   assert.equal(m.then, fmt.money(1000));
   assert.equal(m.now, fmt.money(1500));
   assert.ok(m.unusual >= 3);
+  assert.equal(m.typical_move, "±5%"); // flat history: the 5% floor the score divides by, not ±0%
   assert.equal(Object.keys(m.other_windows).length, 3);
   const down: any = await findPriceMovers(deps, { house: 113, direction: "down" });
   assert.deepEqual(down.movers, []);
@@ -246,6 +247,28 @@ test("find_price_movers reports a sharp rise with its window, anchored on the la
   assert.equal(one.movers[0].other_windows, undefined);
   const empty: any = await findPriceMovers(setup().deps, { house: 113 });
   assert.equal(empty.status, "no data yet");
+});
+
+test("find_price_movers notes the windows with no price history yet", async () => {
+  const { deps, store } = setup();
+  const end = Date.now() - 3_600_000;
+  const mk = (median: number) => ({
+    items: [{ itemKey: "2840", itemId: 2840, low: median, median, quantity: 20, listings: 3 }],
+    ladders: new Map([["2840", [{ price: median, quantity: 20 }]]]),
+  });
+  for (let h = 29; h >= 0; h--) store.saveSnapshot(113, "commodities", end - h * 3_600_000, mk(h < 3 ? 1500 : 1000));
+  const r: any = await findPriceMovers(deps, { house: 113 });
+  assert.equal(r.movers.length, 1);
+  assert.match(r.note, /no price history yet for the 3d, 5d windows/);
+});
+
+test("find_price_movers prices_from leaves out cheapest-price captures, which movers never read", async () => {
+  const { deps, store } = setup();
+  const now = Date.now();
+  snap(store, now - 38 * MIN, [["2840", 900, 900]]);
+  cheapestCapture(store, now, 2, { "2840": [700, 12] });
+  const r: any = await findPriceMovers(deps, { house: 113 });
+  assert.equal(r.prices_from, "Blizzard snapshot, 38 min ago");
 });
 
 test("every registered auction tool records its use; get_auction_houses reports the background job", async () => {
