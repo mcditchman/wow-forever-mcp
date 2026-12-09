@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { AuctionStore, SCHEMA_VERSION, STORE_SQL, type CaptureMeta, type GameScanMeta } from "./store.js";
+import { AuctionStore, SCHEMA_VERSION, STORE_SQL, baselineSpansSql, type CaptureMeta, type GameScanMeta } from "./store.js";
 import type { MappedRow } from "./cheapest.js";
 import type { CommodityFlag } from "./gameFormat.js";
 import type { ItemSummary, SnapshotSummary } from "./summarize.js";
@@ -311,6 +311,9 @@ test("EXPLAIN QUERY PLAN: no hot query scans hourly or daily", () => {
     searches("lastGameScanCommodities", /SEARCH game_scans USING INDEX game_scans_house \(house=\?\)/);
     searches("latestGameHourly", /SEARCH game_hourly USING PRIMARY KEY \(key_id=\?\)/);
     searches("gameLadders", /SEARCH game_ladder USING PRIMARY KEY \(house=\? AND endpoint=\?\)/);
+    noFullScan("baselineSeries");
+    const spansPlan = plan(dbPath, baselineSpansSql(2));
+    assert.ok(!spansPlan.some((d) => /SCAN (hourly|game_hourly|daily|keys|k|kk)/.test(d)), JSON.stringify(spansPlan));
     assert.ok(noFullScan("mediansHourly").some((d) => /SEARCH hourly USING PRIMARY KEY \(key_id=\? AND at_s>\?\)/.test(d)));
     assert.ok(noFullScan("mediansDaily").some((d) => /SEARCH daily USING PRIMARY KEY \(key_id=\? AND day>\? AND day<\?\)/.test(d)));
     // One observation per key per hour: game rows come in by index too, and so does the Blizzard-hour check.
@@ -443,6 +446,31 @@ test("allMediansSince matches medianSince for every key", () => {
       for (const k of ["2840", "100"]) assert.deepEqual(all.get(k), s.medianSince(110, [k], from).get(k));
     }
     assert.deepEqual(s.allMediansSince(110, d1).get("2840"), { median: 400, days: 2, hours: 26 });
+  });
+});
+
+test("baselineSeries is one observation per key per hour, Blizzard over game, ascending", () => {
+  withStore((_p, open) => {
+    const s = open();
+    s.saveSnapshot(110, "commodities", T0 + 2 * HOUR, snap([item("2840", 9, 30, 7), item("100", 1, 1)]));
+    s.saveSnapshot(110, "commodities", T0, snap([item("2840", 8, 10, 5), item("100", 1, 1)]));
+    s.saveGameScan(meta("a", T0 + 10 * MIN), snap([item("2840", 1, 99)]), kindsOf({ "2840": "c" }));
+    s.saveGameScan(meta("b", T0 + HOUR), snap([item("2840", 2, 20, 6)]), kindsOf({ "2840": "c" }));
+    s.saveSnapshot(111, "commodities", T0, snap([item("555", 1, 1)]));
+    const all = s.baselineSeries(110, T0);
+    assert.deepEqual([...all.keys()].sort(), ["100", "2840"]);
+    assert.deepEqual(all.get("2840"), [
+      { at: T0, low: 8, median: 10, quantity: 5 },
+      { at: T0 + HOUR, low: 2, median: 20, quantity: 6 },
+      { at: T0 + 2 * HOUR, low: 9, median: 30, quantity: 7 },
+    ]);
+    assert.deepEqual(s.baselineSeries(110, T0 + HOUR).get("2840")!.map((p) => p.at), [T0 + HOUR, T0 + 2 * HOUR]);
+    const spans = s.baselineSpans(110, [[T0, T0 + 1000], [T0 + 2 * HOUR, T0 + 3 * HOUR]]);
+    assert.deepEqual(spans.get("2840")!.map((p) => p.at), [T0, T0 + 2 * HOUR]);
+    assert.deepEqual(spans.get("100")!.map((p) => p.at), [T0, T0 + 2 * HOUR]);
+    const some = s.baselineSeriesFor(110, ["2840", "nope"], T0);
+    assert.deepEqual([...some.keys()], ["2840"]);
+    assert.deepEqual(some.get("2840"), all.get("2840"));
   });
 });
 

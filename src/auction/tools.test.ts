@@ -10,6 +10,8 @@ import { AuctionStore, type CaptureMeta } from "./store.js";
 import {
   characterArg,
   findAuctionDeals,
+  findAuctionSnipes,
+  findPriceMovers,
   findGearBySuffix,
   gameImporter,
   getItemPrices,
@@ -193,11 +195,87 @@ test("find_auction_deals skips short history and says so, then finds a deal with
   assert.equal(empty.isError, undefined);
 });
 
+test("find_auction_snipes finds a listing far below the next price, with profit after the cut", async () => {
+  const { deps, store } = setup();
+  const now = Date.now();
+  const mk = (ladder: [number, number][]) => ({
+    items: [{ itemKey: "2840", itemId: 2840, low: ladder[0][0], median: 1000, quantity: 5, listings: ladder.length }],
+    ladders: new Map([["2840", ladder.map(([price, quantity]) => ({ price, quantity }))]]),
+  });
+  for (let h = 31; h >= 2; h--) store.saveSnapshot(113, "commodities", now - h * 3_600_000, mk([[1000, 5]]));
+  store.saveSnapshot(113, "commodities", now - 3_600_000, mk([[400, 2], [1000, 5]]));
+  const r: any = await findAuctionSnipes(deps, { house: 113 });
+  assert.equal(r.snipes.length, 1);
+  const s = r.snipes[0];
+  assert.equal(s.name, "Copper Bar");
+  assert.equal(s.gap, "-60%");
+  assert.deepEqual(s.cheap_steps, [{ price: fmt.money(400), quantity: 2 }]);
+  assert.equal(s.next_price, fmt.money(1000));
+  assert.equal(s.relist_at, fmt.money(1000));
+  assert.equal(s.profit_each, fmt.money(550));
+  assert.equal(s.group_profit, fmt.money(1100));
+  assert.equal(s.median_7d, fmt.money(1000));
+  assert.equal(s.sells, null);
+  assert.match(r.note, /a snipe may already be bought/);
+  const empty: any = await findAuctionSnipes(setup().deps, { house: 113 });
+  assert.equal(empty.status, "no data yet");
+});
+
+test("find_price_movers reports a sharp rise with its window, anchored on the last observation", async () => {
+  const { deps, store } = setup();
+  const end = Date.now() - 10 * 3_600_000;
+  const mk = (median: number) => ({
+    items: [{ itemKey: "2840", itemId: 2840, low: median - 1, median, quantity: 20, listings: 3 }],
+    ladders: new Map([["2840", [{ price: median - 1, quantity: 20 }]]]),
+  });
+  for (let h = 14 * 24 - 1; h >= 0; h--) store.saveSnapshot(113, "commodities", end - h * 3_600_000, mk(h < 3 ? 1500 : 1000));
+  const r: any = await findPriceMovers(deps, { house: 113 });
+  assert.equal(r.movers.length, 1);
+  const m = r.movers[0];
+  assert.equal(m.name, "Copper Bar");
+  assert.equal(m.change, "+50%");
+  assert.ok(["8h", "1d", "3d", "5d"].includes(m.window));
+  assert.equal(m.then, fmt.money(1000));
+  assert.equal(m.now, fmt.money(1500));
+  assert.ok(m.unusual >= 3);
+  assert.equal(m.typical_move, "±5%"); // flat history: the 5% floor the score divides by, not ±0%
+  assert.equal(Object.keys(m.other_windows).length, 3);
+  const down: any = await findPriceMovers(deps, { house: 113, direction: "down" });
+  assert.deepEqual(down.movers, []);
+  const one: any = await findPriceMovers(deps, { house: 113, window: "1d" });
+  assert.equal(one.movers[0].window, "1d");
+  assert.equal(one.movers[0].other_windows, undefined);
+  const empty: any = await findPriceMovers(setup().deps, { house: 113 });
+  assert.equal(empty.status, "no data yet");
+});
+
+test("find_price_movers notes the windows with no price history yet", async () => {
+  const { deps, store } = setup();
+  const end = Date.now() - 3_600_000;
+  const mk = (median: number) => ({
+    items: [{ itemKey: "2840", itemId: 2840, low: median, median, quantity: 20, listings: 3 }],
+    ladders: new Map([["2840", [{ price: median, quantity: 20 }]]]),
+  });
+  for (let h = 29; h >= 0; h--) store.saveSnapshot(113, "commodities", end - h * 3_600_000, mk(h < 3 ? 1500 : 1000));
+  const r: any = await findPriceMovers(deps, { house: 113 });
+  assert.equal(r.movers.length, 1);
+  assert.match(r.note, /no price history yet for the 3d, 5d windows/);
+});
+
+test("find_price_movers prices_from leaves out cheapest-price captures, which movers never read", async () => {
+  const { deps, store } = setup();
+  const now = Date.now();
+  snap(store, now - 38 * MIN, [["2840", 900, 900]]);
+  cheapestCapture(store, now, 2, { "2840": [700, 12] });
+  const r: any = await findPriceMovers(deps, { house: 113 });
+  assert.equal(r.prices_from, "Blizzard snapshot, 38 min ago");
+});
+
 test("every registered auction tool records its use; get_auction_houses reports the background job", async () => {
   const { deps, store } = setup();
   const handlers = new Map<string, (a: any) => Promise<unknown>>();
   registerAuctionTools(((name: string, _d: string, _s: unknown, run: (a: any) => Promise<unknown>) => void handlers.set(name, run)) as any, { ...deps, platform: "linux" });
-  for (const name of ["get_item_prices", "get_price_history", "find_auction_deals", "find_gear_by_suffix", "get_auction_houses", "plan_profession_leveling", "find_crafting_profit", "get_sales_record"]) {
+  for (const name of ["get_item_prices", "get_price_history", "find_auction_deals", "find_auction_snipes", "find_price_movers", "find_gear_by_suffix", "get_auction_houses", "plan_profession_leveling", "find_crafting_profit", "get_sales_record"]) {
     assert.ok(handlers.has(name), name);
   }
   assert.equal(store.getMeta("last_tool_use"), undefined);

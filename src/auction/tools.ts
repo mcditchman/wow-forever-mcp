@@ -7,6 +7,8 @@ import { findEnchants, type EnchantQuery } from "../finders.js";
 import type { AuctionConfig } from "./config.js";
 import { characterFaction, characterMarket, houseArg, resolveHouses, type CharacterMarket } from "./houses.js";
 import { findDeals } from "./deals.js";
+import { findSnipes } from "./snipes.js";
+import { findMovers, moverCandidates, moverRanges, TYPICAL_FLOOR, WINDOW_HOURS, type MoverOpts, type MoverWindow } from "./movers.js";
 import { registerCraftTools } from "./craftTools.js";
 import { registerSalesTools, sellsFor, SELLS_DESCRIPTION, SELLS_NOTE } from "./salesTools.js";
 import type { ItemNames } from "./items.js";
@@ -488,6 +490,146 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
   return out;
 }
 
+export interface SnipesArgs extends HouseArgs {
+  threshold?: number;
+  max_price_copper?: number;
+  min_profit_copper?: number;
+  limit?: number;
+}
+
+const signed = (x: number) => `${x >= 0 ? "+" : ""}${Math.round(x * 100)}%`;
+const money = (copper: number) => fmt.money(Math.round(copper));
+
+export async function findAuctionSnipes(deps: AuctionDeps, args: SnipesArgs): Promise<unknown> {
+  const house = await pickHouse(deps, args);
+  if ("error" in house) return house;
+  const { store, items } = deps;
+  const houseOut = { id: house.id, name: house.name };
+  const last = store.lastObservation(house.id);
+  if (last === undefined) return { house: houseOut, status: "no data yet" };
+  const now = Date.now();
+  const threshold = args.threshold ?? 0.3;
+  const suffixes = loadSuffixes(store);
+  const overlay = store.cheapestOverlay(house.id);
+  const ladders = store.allLadders(house.id, overlay);
+  // Medians only for items with a gap: the median of every key of a big house takes seconds. Without medians nothing
+  // is capped or filtered by profit, so these candidates hold every final snipe.
+  const candidates = findSnipes(ladders, { threshold, minHours: DEAL_MIN_HOURS, medians: new Map() }).map((s) => s.itemKey);
+  const snipes = findSnipes(new Map(candidates.map((k) => [k, ladders.get(k)!])), {
+    threshold,
+    minHours: DEAL_MIN_HOURS,
+    medians: store.medianSince(house.id, candidates, now - 7 * DAY),
+    maxPrice: args.max_price_copper,
+    minProfit: args.min_profit_copper ?? 0,
+  });
+  const top = snipes.slice(0, args.limit ?? 20);
+  const names = await items.names([...new Set(top.map((s) => s.itemId))]);
+  const sells = await sellsFor(deps, house.id, top.map((s) => ({ itemId: s.itemId, itemKey: s.itemKey })), now);
+  const notes = [SELLS_NOTE];
+  const blizzard = (["main", "commodities"] as const).some((ep) => store.currentSource(house.id, ep)?.kind === "blizzard");
+  if (blizzard) notes.push("Blizzard data is up to an hour old; a snipe may already be bought (see prices_from).");
+  return {
+    house: houseOut,
+    as_of: iso(last),
+    prices_from: pricesFrom(store, house.id, now, overlay),
+    next_blizzard_prices: nextBlizzardPrices(store, house.id, now),
+    threshold,
+    snipes: top.map((s) => {
+      const row: Record<string, unknown> = { name: names.get(s.itemId) ?? `item ${s.itemId}`, id: s.itemId };
+      if (s.itemKey.includes(":")) row.variant = variantLabel(s.itemKey, suffixes);
+      row.price = money(s.cheapSteps[0].price);
+      row.cheap_steps = s.cheapSteps.map((c) => ({ price: money(c.price), quantity: c.unknown ? "unknown" : c.quantity }));
+      row.next_price = money(s.nextPrice);
+      row.relist_at = money(s.relistAt);
+      row.gap = `-${Math.round(s.gap * 100)}%`;
+      row.profit_each = money(s.profitEach);
+      row.group_profit = money(s.groupProfit);
+      row.median_7d = s.median7d === undefined ? null : money(s.median7d);
+      if (s.median7d === undefined) row.history = "short";
+      row.sells = sells.get(s.itemKey) ?? null;
+      return row;
+    }),
+    note: notes.join(" "),
+  };
+}
+
+export interface MoversArgs extends HouseArgs {
+  window?: MoverWindow | "all";
+  direction?: "up" | "down" | "both";
+  min_change?: number;
+  min_quantity?: number;
+  max_price_copper?: number;
+  unusual_only?: boolean;
+  limit?: number;
+}
+
+const ALL_WINDOWS = Object.keys(WINDOW_HOURS) as MoverWindow[];
+
+export async function findPriceMovers(deps: AuctionDeps, args: MoversArgs): Promise<unknown> {
+  const house = await pickHouse(deps, args);
+  if ("error" in house) return house;
+  const { store, items, cfg } = deps;
+  const houseOut = { id: house.id, name: house.name };
+  const anchor = store.lastObservation(house.id);
+  if (anchor === undefined) return { house: houseOut, status: "no data yet" };
+  const now = Date.now();
+  const all = !args.window || args.window === "all";
+  const windows = all ? ALL_WINDOWS : [args.window as MoverWindow];
+  const opts: MoverOpts = {
+    windows,
+    direction: args.direction ?? "both",
+    minChange: args.min_change ?? 0.2,
+    minQuantity: args.min_quantity ?? 10,
+    anchorMs: anchor,
+    maxPrice: args.max_price_copper,
+    unusualOnly: args.unusual_only ?? false,
+  };
+  // Every key's 14-day series is millions of rows on a big house: read the hours around now and each "then" first,
+  // and full history only for keys whose price changed enough with enough listed.
+  const spans = moverRanges(windows, anchor);
+  const ends = store.baselineSpans(house.id, spans);
+  // spans[0] is "now"; spans[i + 1] is the "then" of windows[i].
+  const noHistory = windows.filter((_, i) => {
+    const [from, to] = spans[i + 1];
+    return ![...ends.values()].some((pts) => pts.some((p) => p.at >= from && p.at < to));
+  });
+  const movers = findMovers(store.baselineSeriesFor(house.id, moverCandidates(ends, opts), anchor - 14 * DAY), opts);
+  const top = movers.slice(0, args.limit ?? 20);
+  const names = await items.names([...new Set(top.map((m) => m.itemId))]);
+  const sells = await sellsFor(deps, house.id, top.map((m) => ({ itemId: m.itemId, itemKey: m.itemKey })), now);
+  const suffixes = loadSuffixes(store);
+  const notes = [
+    "unusual = this move divided by the item's typical move over the same window in the last 14 days; 3 or more is unusual, null means too little history.",
+    SELLS_NOTE,
+  ];
+  if (cfg.hourlyDays > 0 && cfg.hourlyDays < 5) notes.push(`hourly data is kept for ${cfg.hourlyDays} days, so longer windows have no data`);
+  if (noHistory.length) notes.push(`no price history yet for the ${noHistory.join(", ")} window${noHistory.length > 1 ? "s" : ""}.`);
+  return {
+    house: houseOut,
+    as_of: iso(anchor),
+    prices_from: pricesFrom(store, house.id, now, { rows: new Map(), unlisted: new Set() }), // movers never read captures
+    windows,
+    movers: top.map((m) => {
+      const row: Record<string, unknown> = { name: names.get(m.itemId) ?? `item ${m.itemId}`, id: m.itemId };
+      if (m.itemKey.includes(":")) row.variant = variantLabel(m.itemKey, suffixes);
+      row.window = m.window;
+      row.then = money(m.then);
+      row.now = money(m.now);
+      row.change = signed(m.change);
+      row.unusual = m.unusual === null ? null : Math.round(m.unusual * 10) / 10;
+      // What the score divides by: the typical move, at least the floor.
+      row.typical_move = m.typical === null ? null : `±${Math.round((Math.exp(Math.max(m.typical, TYPICAL_FLOOR)) - 1) * 100)}%`;
+      row.low_now = money(m.lowNow);
+      row.quantity_then = m.quantityThen;
+      row.quantity_now = m.quantityNow;
+      if (all) row.other_windows = Object.fromEntries(Object.entries(m.others).map(([w, c]) => [w, signed(c!)]));
+      row.sells = sells.get(m.itemKey) ?? null;
+      return row;
+    }),
+    note: notes.join(" "),
+  };
+}
+
 export interface GearSearchArgs extends HouseArgs {
   suffix?: string;
   stat?: string;
@@ -672,6 +814,35 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
       ...houseShape,
     },
     async (a) => findAuctionDeals(deps, a),
+  );
+
+  tool(
+    "find_auction_snipes",
+    "Find snipes: items whose cheapest listings (up to 3 price steps) sit well below the next price up (default 30% below), so they can be bought and relisted. The relist price is the next price, capped at the 7-day median when the item has a day of history (an overpriced next listing is not a resale price); the gap and profit are measured to it. Shows the cheap steps, the next price, the relist price, the gap, profit each and for all of them after the 5% cut, and the 7-day median. " + SELLS_DESCRIPTION,
+    {
+      threshold: z.number().min(0).max(1).optional().describe("Minimum gap between the cheap listings and the next price up (default 0.30)"),
+      max_price_copper: z.number().int().min(0).optional().describe("Cap on the cheapest price per unit, copper"),
+      min_profit_copper: z.number().int().min(0).optional().describe("Minimum profit each after the cut, copper (default 0)"),
+      limit: z.number().int().min(1).optional().describe("Max snipes (default 20)"),
+      ...houseShape,
+    },
+    async (a) => findAuctionSnipes(deps, a),
+  );
+
+  tool(
+    "find_price_movers",
+    "Find items whose median price rose or fell sharply over 8 hours, 1 day, 3 days or 5 days, ranked by how unusual the move is for that item (the move divided by its typical move over the same window in the last 14 days; 3+ is unusual). Shows the price then and now, the change, the typical move, the lowest price now and the quantity listed then and now. With window 'all' (default) each item appears once, under its most unusual window, with the other windows' changes. " + SELLS_DESCRIPTION,
+    {
+      window: z.enum(["8h", "1d", "3d", "5d", "all"]).optional().describe("Time window (default all)"),
+      direction: z.enum(["up", "down", "both"]).optional().describe("Rises, falls or both (default both)"),
+      min_change: z.number().min(0).optional().describe("Minimum change, e.g. 0.2 for 20% (default 0.20)"),
+      min_quantity: z.number().int().min(0).optional().describe("Minimum average units listed over the window (default 10)"),
+      max_price_copper: z.number().int().min(0).optional().describe("Cap on the current median price, copper"),
+      unusual_only: z.boolean().optional().describe("Only moves scored unusual (3+)"),
+      limit: z.number().int().min(1).optional().describe("Max items (default 20)"),
+      ...houseShape,
+    },
+    async (a) => findPriceMovers(deps, a),
   );
 
   tool(

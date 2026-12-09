@@ -35,6 +35,14 @@ const DAY_S = 86_400;
 /** A daily rollup summarises a day of hourly snapshots, so it counts as 24 hours of history. */
 const HOURS_PER_DAILY = 24;
 /** A median over a window: its value, distinct UTC days with data, and hours of history. */
+/** One baseline observation of a key: its hour's low, median and quantity (at in epoch ms). */
+export interface SeriesPoint {
+  at: number;
+  low: number;
+  median: number;
+  quantity: number;
+}
+
 export type MedianStat = { median: number; days: number; hours: number };
 const ENDPOINTS: Endpoint[] = ["main", "commodities"];
 const EP_CODE: Record<Endpoint, number> = { main: 0, commodities: 1 };
@@ -227,6 +235,15 @@ const baselineCte = (upper: boolean) => `${gameCte(upper)}, obs AS (
   ) `;
 
 /**
+ * Every key's baseline observations of house ?1 in [?2, ?3) that fall in one of `n` spans [?4, ?5), [?6, ?7), ...: one
+ * index range per key with the spans filtered in SQL, much cheaper than one query per span.
+ */
+export const baselineSpansSql = (n: number) =>
+  `${baselineCte(true)}SELECT kk.item_key AS item_key, obs.at_s AS at_s, obs.low AS low, obs.median AS median, obs.quantity AS quantity
+    FROM obs JOIN keys kk ON kk.id=obs.key_id
+    WHERE ${Array.from({ length: n }, (_, i) => `(obs.at_s>=?${4 + 2 * i} AND obs.at_s<?${5 + 2 * i})`).join(" OR ")}`;
+
+/**
  * Hot-path SQL, exported so tests can assert their query plans (no full `SCAN hourly`).
  * `hourly` is never aliased, so a scan of it shows up as "SCAN hourly" in EXPLAIN QUERY PLAN.
  */
@@ -255,6 +272,9 @@ export const STORE_SQL = {
   gameObs: gameCte(false),
   /** CTE prefix `obs`: the house's (?1) baseline observations since ?2, one per key per hour (see gameCte). */
   baselineObs: baselineCte(false),
+  /** Every key's baseline observations of house ?1 since ?2, one per key per hour, unordered (sorted in JS). */
+  baselineSeries: `${baselineCte(false)}SELECT kk.item_key AS item_key, obs.at_s AS at_s, obs.low AS low, obs.median AS median, obs.quantity AS quantity
+    FROM obs JOIN keys kk ON kk.id=obs.key_id`,
   /** One key's (?1) baseline observations since ?2, one per hour, in time order. */
   baselineKey: `WITH g AS (
       SELECT game_hourly.at_s AS at_s, game_hourly.low AS low, game_hourly.median AS median, game_hourly.quantity AS quantity,
@@ -1060,6 +1080,51 @@ export class AuctionStore {
       out.set(key, { median: median(values), days, hours });
     }
     for (const [key, d] of daily) out.set(key, { median: median(d.values), days: d.days, hours: d.days * HOURS_PER_DAILY });
+    return out;
+  }
+
+  /** Every key's baseline observations since `fromMs` (one per hour: Blizzard's, else the hour's newest game scan), ascending by time. */
+  baselineSeries(house: number, fromMs: number): Map<string, SeriesPoint[]> {
+    return this.seriesFrom(this.st(STORE_SQL.baselineSeries).iterate(house, toS(fromMs)) as Iterable<Row>);
+  }
+
+  /** baselineSeries restricted to observations inside the time spans [from, to) (ms), in one read. */
+  baselineSpans(house: number, spans: [number, number][]): Map<string, SeriesPoint[]> {
+    if (spans.length === 0) return new Map();
+    const from = Math.min(...spans.map((s) => s[0]));
+    const to = Math.max(...spans.map((s) => s[1]));
+    const bounds = spans.flatMap(([f, t]) => [toS(f), toS(t)]);
+    return this.seriesFrom(this.st(baselineSpansSql(spans.length)).iterate(house, toS(from), toS(to), ...bounds) as Iterable<Row>);
+  }
+
+  /** Rows of (item_key, at_s, low, median, quantity) grouped per key, each ascending by time. */
+  private seriesFrom(rows: Iterable<Row>): Map<string, SeriesPoint[]> {
+    const out = new Map<string, SeriesPoint[]>();
+    for (const r of rows) {
+      const key = String(r.item_key);
+      let pts = out.get(key);
+      if (!pts) out.set(key, (pts = []));
+      pts.push({ at: Number(r.at_s) * 1000, low: Number(r.low), median: Number(r.median), quantity: Number(r.quantity) });
+    }
+    for (const pts of out.values()) pts.sort((a, b) => a.at - b.at);
+    return out;
+  }
+
+  /** baselineSeries for the given keys only, one indexed query per key; keys without observations are left out. */
+  baselineSeriesFor(house: number, itemKeys: string[], fromMs: number): Map<string, SeriesPoint[]> {
+    const out = new Map<string, SeriesPoint[]>();
+    const stmt = this.st(STORE_SQL.baselineKey);
+    for (const key of itemKeys) {
+      const id = this.keyId(house, key);
+      if (id === undefined) continue;
+      const pts = (stmt.all(id, toS(fromMs)) as Row[]).map((r) => ({
+        at: Number(r.at_s) * 1000,
+        low: Number(r.low),
+        median: Number(r.median),
+        quantity: Number(r.quantity),
+      }));
+      if (pts.length) out.set(key, pts);
+    }
     return out;
   }
 
