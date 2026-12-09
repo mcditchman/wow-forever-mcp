@@ -8,13 +8,14 @@ export interface ItemTable {
 }
 
 /** A cached item: its name, plus its vendor purchase and sell prices once read from Blizzard. Old caches hold a bare name. */
-type DiskEntry = string | { name: string; purchasePrice?: number; sellPrice?: number };
+type DiskEntry = string | { name: string; purchasePrice?: number; sellPrice?: number; level?: number };
 
 /** The fields ItemNames keeps from Blizzard's item response. */
 interface ItemFacts {
   name?: string;
   purchasePrice?: number;
   sellPrice?: number;
+  level?: number;
 }
 
 export class ItemNames {
@@ -22,6 +23,7 @@ export class ItemNames {
   private disk: Record<string, DiskEntry> | undefined;
   private prices = new Map<number, number>();
   private sells = new Map<number, number>();
+  private levels = new Map<number, number>();
   /** In-flight item fetches, so concurrent lookups of one item share one request. */
   private fetching = new Map<number, Promise<ItemFacts | undefined>>();
   private tableNames: Promise<Map<number, string>> | undefined;
@@ -58,10 +60,16 @@ export class ItemNames {
     const before = this.diskEntry(id);
     const purchasePrice = f.purchasePrice ?? before?.purchasePrice;
     const sellPrice = f.sellPrice ?? before?.sellPrice;
+    const level = f.level ?? before?.level;
     disk[String(id)] =
-      purchasePrice === undefined && sellPrice === undefined
+      purchasePrice === undefined && sellPrice === undefined && level === undefined
         ? f.name
-        : { name: f.name, ...(purchasePrice !== undefined ? { purchasePrice } : {}), ...(sellPrice !== undefined ? { sellPrice } : {}) };
+        : {
+            name: f.name,
+            ...(purchasePrice !== undefined ? { purchasePrice } : {}),
+            ...(sellPrice !== undefined ? { sellPrice } : {}),
+            ...(level !== undefined ? { level } : {}),
+          };
     try {
       mkdirSync(this.cacheDir, { recursive: true });
       writeFileSync(this.file, JSON.stringify(disk));
@@ -84,7 +92,9 @@ export class ItemNames {
             name: name || undefined,
             purchasePrice: typeof r?.purchase_price === "number" ? r.purchase_price : undefined,
             sellPrice: typeof r?.sell_price === "number" ? r.sell_price : undefined,
+            level: typeof r?.level === "number" ? r.level : undefined,
           };
+          if (facts.level !== undefined) this.levels.set(itemId, facts.level);
           if (facts.purchasePrice !== undefined) this.prices.set(itemId, facts.purchasePrice);
           if (facts.sellPrice !== undefined) this.sells.set(itemId, facts.sellPrice);
           if (facts.name) {
@@ -153,6 +163,16 @@ export class ItemNames {
     }
     const f = await this.fetchItem(itemId);
     return f?.sellPrice;
+  }
+
+  /** Item level, from the same Blizzard item response as names; undefined when the lookup fails. */
+  async itemLevel(itemId: number): Promise<number | undefined> {
+    const known = this.levels.get(itemId) ?? this.diskEntry(itemId)?.level;
+    if (known !== undefined) {
+      this.levels.set(itemId, known);
+      return known;
+    }
+    return (await this.fetchItem(itemId))?.level;
   }
 
   async names(ids: number[]): Promise<Map<number, string>> {

@@ -55,6 +55,11 @@ export function profile(p: any) {
   };
 }
 
+/** One compact gear line; the item level is left out when unknown. */
+export function gearLine(item: any, ilvl?: number): string {
+  return `${item.slot?.name}: ${item.name} (${ilvl !== undefined ? `ilvl ${ilvl}, ` : ""}${item.quality?.name})`;
+}
+
 export function equipmentItem(i: any) {
   return {
     slot: i.slot?.name,

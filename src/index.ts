@@ -43,6 +43,7 @@ const api = new BlizzardClient(BLIZZARD_CLIENT_ID, BLIZZARD_CLIENT_SECRET, REGIO
 const CACHE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", ".cache");
 const fanDb = new EverlookDb(resolve(CACHE_DIR, "everlook"), process.env.EVERLOOK_API_KEY?.trim() || undefined);
 const questIndex = new QuestIndex(api, CACHE_DIR);
+const itemNames = new ItemNames(api, CACHE_DIR, fanDb);
 
 const server = new McpServer({ name: "wow-forever", version: "0.1.0" });
 
@@ -93,13 +94,14 @@ tool(
       api.get(charPath(a, "/specializations"), "profile", opts).catch(() => null),
       api.get(charPath(a, "/statistics"), "profile", opts).catch(() => null),
     ]);
+    const equipped: any[] = eq?.equipped_items ?? [];
+    // The equipment endpoint has no item level; read it from the item itself (a failed lookup just omits it).
+    const levels = await Promise.all(equipped.map((i) => (i.item?.id ? itemNames.itemLevel(i.item.id).catch(() => undefined) : undefined)));
     return {
       profile: fmt.profile(p),
       talents: sp ? fmt.talentSummary(sp) : undefined,
       stats: st ? fmt.stats(st) : undefined,
-      gear: eq
-        ? (eq.equipped_items ?? []).map((i: any) => `${i.slot?.name}: ${i.name} (ilvl ${i.level?.value}, ${i.quality?.name})`)
-        : undefined,
+      gear: eq ? equipped.map((i, n) => fmt.gearLine(i, levels[n])) : undefined,
     };
   },
 );
@@ -502,7 +504,7 @@ try {
     cfg,
     fanDb,
     cacheDir: CACHE_DIR,
-    items: new ItemNames(api, CACHE_DIR, fanDb),
+    items: itemNames,
     recipes: new RecipeBook(api, fanDb, CACHE_DIR),
     defaultCharacter,
     characters,
