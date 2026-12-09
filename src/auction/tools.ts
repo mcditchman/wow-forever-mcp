@@ -861,16 +861,8 @@ export async function findFlips(deps: AuctionDeps, args: FlipsArgs): Promise<unk
     return { name: names.get(id) ?? `item ${id}`, id, ...(key.includes(":") ? { variant: variantLabel(key, suffixes) } : {}) };
   };
   const deposits = depositsPerUnit(store, house.id, top.map((f) => f.itemKey));
-  const rows: Record<string, unknown>[] = [];
-  for (const f of top) {
-    let vendorSell: number | undefined;
-    try {
-      vendorSell = await items.sellPrice(itemIdOf(f.itemKey));
-    } catch {
-      vendorSell = undefined; // the field is left out
-    }
-    rows.push(flipRow(f, head(f.itemKey), sells.get(f.itemKey), vendorSell, deposits.get(f.itemKey)));
-  }
+  const vendorSell = await items.sellPrices([...new Set(top.map((f) => itemIdOf(f.itemKey)))]); // undefined leaves the field out
+  const rows = top.map((f) => flipRow(f, head(f.itemKey), sells.get(f.itemKey), vendorSell.get(itemIdOf(f.itemKey)), deposits.get(f.itemKey)));
   const notes = [
     "profit_total = units × relist_at after the 5% AH cut − total_cost; it leaves out the AH deposit, which is refunded when the item sells (vendor_sell_price, and deposit_per_unit from your own posts, show what it is based on). relist_at and profit are whole copper.",
     `days_to_sell = units ÷ sells_per_day.adjusted; sales_adjust (${p.salesAdjust}) multiplies the market rate only, because cancels count as market sales; your own record's rate is used as is.`,

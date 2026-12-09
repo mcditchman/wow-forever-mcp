@@ -1,14 +1,17 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { BlizzardClient } from "../blizzard.js";
+import { BlizzardApiError, type BlizzardClient } from "../blizzard.js";
 import type { ItemRow } from "../everlook.js";
 
 export interface ItemTable {
   table(name: "items"): Promise<ItemRow[]>;
 }
 
-/** A cached item: its name, plus its vendor purchase and sell prices once read from Blizzard. Old caches hold a bare name. */
-type DiskEntry = string | { name: string; purchasePrice?: number; sellPrice?: number; level?: number };
+/**
+ * A cached item: its name, plus its vendor purchase and sell prices once read from Blizzard. Old caches hold a bare name.
+ * `missingAt` (no name) marks an item Blizzard answered 404 for at that time (ms).
+ */
+type DiskEntry = string | { name: string; purchasePrice?: number; sellPrice?: number; level?: number } | { missingAt: number };
 
 /** The fields ItemNames keeps from Blizzard's item response. */
 interface ItemFacts {
@@ -16,6 +19,32 @@ interface ItemFacts {
   purchasePrice?: number;
   sellPrice?: number;
   level?: number;
+}
+
+/**
+ * Item lookups in flight at once in names() and sellPrices(): a list of uncached items cost one round trip each when
+ * serial; 5 at ~75 ms each stays well under Blizzard's 100 requests a second.
+ */
+const LOOKUP_CONCURRENCY = 5;
+
+/**
+ * How long a Blizzard 404 for an item is believed before asking again. Many AH items are not in the game's static
+ * namespace; asking again on every new process cost a round trip per item on each tool call.
+ */
+const MISSING_TTL_MS = 7 * 86_400_000;
+
+/** f over every id, at most LOOKUP_CONCURRENCY at a time; the map keeps the ids' order. */
+async function lookupAll<T>(ids: number[], f: (id: number) => Promise<T>): Promise<Map<number, T>> {
+  const found = new Array<T>(ids.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < ids.length) {
+      const i = next++;
+      found[i] = await f(ids[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(LOOKUP_CONCURRENCY, ids.length) }, worker));
+  return new Map(ids.map((id, i) => [id, found[i]]));
 }
 
 export class ItemNames {
@@ -49,9 +78,24 @@ export class ItemNames {
     return this.disk!;
   }
 
-  private diskEntry(id: number): Exclude<DiskEntry, string> | undefined {
+  private diskEntry(id: number): { name: string; purchasePrice?: number; sellPrice?: number; level?: number } | undefined {
     const e = this.loadDisk()[String(id)];
-    return typeof e === "string" ? { name: e } : e;
+    return typeof e === "string" ? { name: e } : e && "name" in e ? e : undefined;
+  }
+
+  /** Whether Blizzard answered 404 for the item within MISSING_TTL_MS. */
+  private knownMissing(id: number): boolean {
+    const e = this.loadDisk()[String(id)];
+    return typeof e === "object" && e !== null && "missingAt" in e && Date.now() - e.missingAt < MISSING_TTL_MS;
+  }
+
+  private writeDisk(): void {
+    try {
+      mkdirSync(this.cacheDir, { recursive: true });
+      writeFileSync(this.file, JSON.stringify(this.loadDisk()));
+    } catch {
+      /* the name cache is an optimisation */
+    }
   }
 
   /** Writes the item's facts, keeping prices an older entry already has. */
@@ -70,19 +114,16 @@ export class ItemNames {
             ...(sellPrice !== undefined ? { sellPrice } : {}),
             ...(level !== undefined ? { level } : {}),
           };
-    try {
-      mkdirSync(this.cacheDir, { recursive: true });
-      writeFileSync(this.file, JSON.stringify(disk));
-    } catch {
-      /* the name cache is an optimisation */
-    }
+    this.writeDisk();
   }
 
   /**
    * Blizzard's item response for `itemId`, once per call in flight: its name and vendor prices are remembered (and
-   * written to disk with the name). Undefined when the request fails; a later call asks again.
+   * written to disk with the name). Undefined when the request fails; a later call asks again, except after a 404,
+   * which is remembered on disk for MISSING_TTL_MS.
    */
   private fetchItem(itemId: number): Promise<ItemFacts | undefined> {
+    if (this.knownMissing(itemId)) return Promise.resolve(undefined);
     let p = this.fetching.get(itemId);
     if (!p) {
       p = this.api.get(`/data/wow/item/${itemId}`, "static").then(
@@ -103,7 +144,14 @@ export class ItemNames {
           }
           return facts;
         },
-        () => undefined,
+        (e) => {
+          // An item with a cached name keeps it; only a nameless one is marked.
+          if (e instanceof BlizzardApiError && e.status === 404 && !this.diskEntry(itemId)) {
+            this.loadDisk()[String(itemId)] = { missingAt: Date.now() };
+            this.writeDisk();
+          }
+          return undefined;
+        },
       );
       this.fetching.set(itemId, p);
       void p.finally(() => this.fetching.delete(itemId));
@@ -176,9 +224,12 @@ export class ItemNames {
   }
 
   async names(ids: number[]): Promise<Map<number, string>> {
-    const out = new Map<number, string>();
-    for (const id of ids) out.set(id, await this.name(id));
-    return out;
+    return lookupAll(ids, (id) => this.name(id));
+  }
+
+  /** sellPrice of each id (undefined where the lookup fails). */
+  async sellPrices(ids: number[]): Promise<Map<number, number | undefined>> {
+    return lookupAll(ids, (id) => this.sellPrice(id));
   }
 
   async find(query: string, limit = 10): Promise<{ id: number; name: string }[]> {

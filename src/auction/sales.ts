@@ -312,6 +312,18 @@ export interface Sells {
   note: string;
 }
 
+/** An outcome yoursSells reads on `house`: sent in the last YOURS_DAYS days, up to now. */
+const inYoursWindow = (o: Outcome, house: number, nowMs: number) =>
+  o.house === house && o.sentMs >= nowMs - YOURS_DAYS * DAY && o.sentMs <= nowMs;
+
+/**
+ * Whether yoursSells on `house` can match an outcome by item name (one recorded without an item id). When not, the
+ * name it is given never matters, so callers can skip looking names up.
+ */
+export function yoursMatchesByName(outcomes: Outcome[], house: number, nowMs: number): boolean {
+  return outcomes.some((o) => o.itemId === null && inYoursWindow(o, house, nowMs));
+}
+
 /** Sell speed from the user's own record, or undefined when fewer than 3 listings of the item on that house. */
 export function yoursSells(
   outcomes: Outcome[],
@@ -322,11 +334,7 @@ export function yoursSells(
 ): Sells | undefined {
   const name = match.itemName.toLowerCase();
   const rows = outcomes.filter(
-    (o) =>
-      o.house === house &&
-      o.sentMs >= nowMs - YOURS_DAYS * DAY &&
-      o.sentMs <= nowMs &&
-      (o.itemId !== null ? o.itemId === match.itemId : o.itemName.toLowerCase() === name),
+    (o) => inYoursWindow(o, house, nowMs) && (o.itemId !== null ? o.itemId === match.itemId : o.itemName.toLowerCase() === name),
   );
   if (rows.length < YOURS_MIN_LISTINGS) return undefined;
   const days = Math.min(YOURS_DAYS, Math.max(1, Math.ceil((nowMs - firstRecordMs) / DAY)));
