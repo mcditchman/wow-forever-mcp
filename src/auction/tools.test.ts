@@ -20,9 +20,12 @@ import {
   pricesFrom,
   registerAuctionTools,
   findEnchantsAt,
+  TREND_DESCRIPTION,
   type AuctionDeps,
 } from "./tools.js";
 import { ItemNames } from "./items.js";
+import { FLIP_DEFAULTS } from "./flips.js";
+import { FLOOD_MIN_QUANTITY } from "./trend.js";
 
 const SELLS_NOTE = "sells: yours = your own AH record; market = left the AH: an estimate. Cancels count in it, and listings bought within an hour of posting don't.";
 const INDEX = { auctions: [{ id: 113, name: "Horde Auction House" }, { id: 110, name: "Alliance Auction House" }] };
@@ -1066,6 +1069,38 @@ test("deals and snipes rows carry change_3d, change_5d, supply_growth and warnin
   assert.equal(sn.snipes[0].change_3d, null);
   assert.equal(sn.snipes[0].supply_growth, null);
   assert.equal(sn.snipes[0].warning, "short_history");
+});
+
+test("TREND_DESCRIPTION states the warning thresholds find_flips' defaults use, and no_trend_data", () => {
+  const d = FLIP_DEFAULTS;
+  assert.ok(TREND_DESCRIPTION.includes(`under ${d.minHistoryDays} days`));
+  assert.ok(TREND_DESCRIPTION.includes(`${Math.round(d.maxDrop3d * 100)}%`));
+  assert.ok(TREND_DESCRIPTION.includes(`×${d.maxSupplyGrowth} with ${FLOOD_MIN_QUANTITY}+ listed`));
+  assert.ok(TREND_DESCRIPTION.includes("no_trend_data"));
+});
+
+test("deals and snipes rows with no data 3 days ago warn no_trend_data", async () => {
+  const { deps, store } = setup();
+  // A steady week, but nothing in the 24 h window ending 3 days before the last snapshot (72..95 hours before it).
+  const end = Math.floor((Date.now() - HOUR) / 1000) * 1000;
+  for (let h = 7 * 24; h >= 0; h--) {
+    if (h >= 72 && h < 96) continue;
+    const ladder: [number, number][] = h === 0 ? [[300, 2], [1000, 5]] : [[1000, 5]];
+    store.saveSnapshot(113, "commodities", end - h * HOUR, {
+      items: [{ itemKey: "2840", itemId: 2840, low: ladder[0][0], median: 1000, quantity: 5, listings: ladder.length }],
+      ladders: new Map([["2840", ladder.map(([price, quantity]) => ({ price, quantity }))]]),
+    });
+  }
+  const d: any = await findAuctionDeals(deps, { house: 113 });
+  const s: any = await findAuctionSnipes(deps, { house: 113 });
+  assert.equal(d.deals.length, 1);
+  assert.equal(s.snipes.length, 1);
+  for (const row of [d.deals[0], s.snipes[0]]) {
+    assert.equal(row.change_3d, null);
+    assert.equal(row.supply_growth, null);
+    assert.equal(row.change_5d, "+0%");
+    assert.equal(row.warning, "no_trend_data");
+  }
 });
 
 test("find_flips returns a flip with its buy plan, your deposit per unit and the vendor sell price", async () => {

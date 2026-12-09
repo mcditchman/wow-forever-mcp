@@ -201,6 +201,20 @@ test("flags: single_listing_market and short_sales_window", () => {
   assert.deepEqual(ok.flags, []);
 });
 
+test("flags: no_trend_data when the 3-days-ago window is empty; the flip is still returned", () => {
+  // A week of hourly points with nothing in the 24 h window ending 3 days before the anchor (72..95 hours ago).
+  const gap = flat().filter((pt) => !(pt.at > ANCHOR - 96 * H && pt.at <= ANCHOR - 72 * H));
+  const f = flip(evaluateFlip(input({ series: gap }), P));
+  assert.equal(f.trend.change3d, null);
+  assert.equal(f.trend.supplyGrowth, null);
+  assert.ok(f.trend.change5d !== null);
+  assert.deepEqual(f.flags, ["no_trend_data"]);
+  // No series at all (the 7-day median alone sets the cap): flagged too.
+  assert.deepEqual(flip(evaluateFlip(input({ series: [], median7d: 1000 }), P)).flags, ["no_trend_data"]);
+  // A full week is not flagged.
+  assert.deepEqual(flip(evaluateFlip(input(), P)).flags, []);
+});
+
 test("rankFlips orders by profit per day of waiting", () => {
   const base = flip(evaluateFlip(input(), P));
   const mk = (itemKey: string, profitTotal: number, daysToSell: number): Flip => ({ ...base, itemKey, profitTotal, daysToSell });

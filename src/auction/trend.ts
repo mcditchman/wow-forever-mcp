@@ -70,6 +70,12 @@ export function recentMedian(series: SeriesPoint[], anchorMs: number): number | 
   return median(series.filter((p) => p.at >= anchorMs - 54 * H && p.at <= anchorMs - 6 * H).map((p) => p.median));
 }
 
+/**
+ * The trend lacks the evidence its gates need: no 24-hour median 3 days ago (so no change_3d) or no quantity then (so no
+ * supply_growth). warningFor passes such an item; callers flag it as no_trend_data rather than reject it.
+ */
+export const noTrendData = (t: Trend): boolean => t.change3d === null || t.supplyGrowth === null;
+
 export function warningFor(t: Trend, historyDays: number, th: WarnThresholds): Warning | undefined {
   if (historyDays < th.minHistoryDays) return "short_history";
   if ((t.change3d !== null && t.change3d < -th.maxDrop3d) || (t.change5d !== null && t.change5d < -th.maxDrop5d)) return "falling";

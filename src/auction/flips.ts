@@ -2,7 +2,7 @@ import { AH_CUT } from "./config.js";
 import type { Sells } from "./sales.js";
 import type { SeriesPoint } from "./store.js";
 import type { LadderStep } from "./summarize.js";
-import { recentMedian, trendStats, warningFor, type Trend } from "./trend.js";
+import { noTrendData, recentMedian, trendStats, warningFor, type Trend } from "./trend.js";
 
 export interface FlipParams {
   budget?: number;
@@ -51,7 +51,8 @@ export type RejectReason =
   | "short_history" | "falling" | "supply_flooding" | "no_discount" | "no_sales_data"
   | "over_budget" | "too_slow" | "low_profit";
 
-export type FlipFlag = "unknown_quantity" | "single_listing_market" | "short_sales_window";
+/** no_trend_data: no change_3d or supply_growth (nothing listed 3 days ago), so the falling and flooding gates had no evidence. */
+export type FlipFlag = "unknown_quantity" | "single_listing_market" | "short_sales_window" | "no_trend_data";
 
 export interface Flip {
   itemKey: string;
@@ -201,6 +202,7 @@ export function evaluateFlip(input: FlipInput, p: FlipParams): Flip | Rejection 
   if (best.guessed) flags.push("unknown_quantity");
   if (trend.avgQuantity7d !== null && trend.avgQuantity7d <= SINGLE_LISTING_MAX_AVG) flags.push("single_listing_market");
   if (sells.days < SHORT_SALES_DAYS) flags.push("short_sales_window");
+  if (noTrendData(trend)) flags.push("no_trend_data");
 
   return {
     itemKey,

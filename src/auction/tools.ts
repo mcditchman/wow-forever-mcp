@@ -22,7 +22,7 @@ import {
   type FlipParams,
   type Rejection,
 } from "./flips.js";
-import { trendStats, warningFor, type Warning } from "./trend.js";
+import { FLOOD_MIN_QUANTITY, noTrendData, trendStats, warningFor, type Warning } from "./trend.js";
 import type { Sells } from "./sales.js";
 import type { LadderStep } from "./summarize.js";
 import { findMovers, moverCandidates, moverRanges, TYPICAL_FLOOR, WINDOW_HOURS, type MoverOpts, type MoverWindow } from "./movers.js";
@@ -584,20 +584,31 @@ const growthText = (x: number | null) => (x === null ? null : `×${x.toFixed(1)}
 const moneyOrNull = (x: number | null) => (x === null ? null : money(x));
 const round = (x: number | null, places: number) => (x === null ? null : Math.round(x * 10 ** places) / 10 ** places);
 
-const TREND_DESCRIPTION =
-  "Each row also has change_3d and change_5d (24-hour median now vs 3 and 5 days ago), supply_growth (quantity listed now vs 3 days ago) and warning (short_history under 5 days of data, falling more than 20%, or supply_flooding over ×2 with 5+ listed; null when none); rows are flagged, never filtered.";
+const percent = (x: number) => `${Math.round(x * 100)}%`;
+const fallingText = (d: FlipParams) =>
+  d.maxDrop3d === d.maxDrop5d
+    ? `more than ${percent(d.maxDrop3d)} vs 3 or 5 days ago`
+    : `more than ${percent(d.maxDrop3d)} vs 3 days ago or ${percent(d.maxDrop5d)} vs 5 days ago`;
+
+/** The trend columns of deals and snipes, with find_flips' default thresholds (the ones the warnings use). */
+export const TREND_DESCRIPTION =
+  "Each row also has change_3d and change_5d (24-hour median now vs 3 and 5 days ago), supply_growth (quantity listed now vs 3 days ago) and warning: " +
+  `short_history (under ${FLIP_DEFAULTS.minHistoryDays} days of data), falling (${fallingText(FLIP_DEFAULTS)}), ` +
+  `supply_flooding (over ×${FLIP_DEFAULTS.maxSupplyGrowth} with ${FLOOD_MIN_QUANTITY}+ listed), or, when none of those applies, ` +
+  "no_trend_data (nothing listed 3 days ago, so change_3d or supply_growth is null and the falling and flooding checks had no evidence); null when none. Rows are flagged, never filtered.";
 
 export interface TrendColumns {
   change_3d: string | null;
   change_5d: string | null;
   supply_growth: string | null;
-  warning: Warning | null;
+  /** The first R§6 warning, else no_trend_data when change_3d or supply_growth is missing, else null. */
+  warning: Warning | "no_trend_data" | null;
 }
 
 /**
  * R§6 warning columns for the rows a tool returns: the 24-hour-window changes over 3 and 5 days, supply growth over 3
- * days and the first warning at find_flips' default thresholds (history days from the 30-day median). Flags only; one
- * series read and one median read over the given keys.
+ * days and the first warning at find_flips' default thresholds (history days from the 30-day median), or no_trend_data
+ * when none applies but the 3-day evidence is missing. Flags only; one series read and one median read over the given keys.
  */
 export function trendColumns(store: AuctionStore, house: number, keys: string[], anchorMs: number): Map<string, TrendColumns> {
   const out = new Map<string, TrendColumns>();
@@ -610,7 +621,7 @@ export function trendColumns(store: AuctionStore, house: number, keys: string[],
       change_3d: signedOrNull(t.change3d),
       change_5d: signedOrNull(t.change5d),
       supply_growth: growthText(t.supplyGrowth),
-      warning: warningFor(t, history.get(key)?.days ?? 0, FLIP_DEFAULTS) ?? null,
+      warning: warningFor(t, history.get(key)?.days ?? 0, FLIP_DEFAULTS) ?? (noTrendData(t) ? "no_trend_data" : null),
     });
   }
   return out;
@@ -1188,7 +1199,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
   const d = FLIP_DEFAULTS;
   tool(
     "find_flips",
-    "Find flips that make money now: items listed well below a recent resale price that are not falling, not flooding with new supply, and have enough history. Each flip has a buy plan (the cheapest units, which you must buy out so nobody undercuts you: steps, units, total cost), the relist price (the lower of the median from 54 to 6 hours ago and the 7-day median, and which one), total and per-unit profit after the 5% AH cut (the deposit is refunded on sale, so it is left out), ROI, days to sell, sells per day (raw and adjusted), the 1/3/5-day change of the 24-hour median, supply now vs 3 days ago, medians, history days, the vendor sell price, your deposit per unit when the addon recorded you posting it, and flags (unknown_quantity, single_listing_market, short_sales_window, no_deposit_data). Ranked by profit per day of waiting. Days to sell use the market sells per_day times sales_adjust, because the market figure counts cancels as sales (its share counts cancels too, so it cannot correct this); your own record's rate is used as is. include_rejected also lists rejected candidates with the reason (short_history, falling, supply_flooding, no_discount, no_sales_data, over_budget, too_slow, low_profit) and the numbers behind it. " + SELLS_DESCRIPTION,
+    "Find flips that make money now: items listed well below a recent resale price that are not falling, not flooding with new supply, and have enough history. Each flip has a buy plan (the cheapest units, which you must buy out so nobody undercuts you: steps, units, total cost), the relist price (the lower of the median from 54 to 6 hours ago and the 7-day median, and which one), total and per-unit profit after the 5% AH cut (the deposit is refunded on sale, so it is left out), ROI, days to sell, sells per day (raw and adjusted), the 1/3/5-day change of the 24-hour median, supply now vs 3 days ago, medians, history days, the vendor sell price, your deposit per unit when the addon recorded you posting it, and flags (unknown_quantity, single_listing_market, short_sales_window, no_trend_data: nothing listed 3 days ago so change_3d or supply_growth is unknown and the falling and flooding gates had no evidence, no_deposit_data). Ranked by profit per day of waiting. Days to sell use the market sells per_day times sales_adjust, because the market figure counts cancels as sales (its share counts cancels too, so it cannot correct this); your own record's rate is used as is. include_rejected also lists rejected candidates with the reason (short_history, falling, supply_flooding, no_discount, no_sales_data, over_budget, too_slow, low_profit) and the numbers behind it. " + SELLS_DESCRIPTION,
     {
       budget_copper: z.number().int().min(0).optional().describe("Most copper to spend on one item's buy plan (default: no cap)"),
       min_profit_copper: z.number().int().min(0).optional().describe(`Minimum total profit of the buy plan after the cut, copper (default ${d.minProfit}, ${fmt.money(d.minProfit)})`),
