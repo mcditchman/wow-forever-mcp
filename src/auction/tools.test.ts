@@ -11,6 +11,7 @@ import {
   characterArg,
   findAuctionDeals,
   findAuctionSnipes,
+  findFlips,
   findPriceMovers,
   findGearBySuffix,
   gameImporter,
@@ -182,7 +183,7 @@ test("find_auction_deals skips short history and says so, then finds a deal with
   const r: any = await findAuctionDeals(deps, { house: 113 });
   assert.equal(r.skipped_short_history, 1);
   assert.deepEqual(r.deals, []);
-  assert.match(r.note, /not enough history yet \(need 24 hours\)/);
+  assert.match(r.note, /not enough history yet \(need 120 hours\)/);
   const r2: any = await findAuctionDeals(deps, { house: 113, min_hours: 0, flip: true });
   assert.equal(r2.deals.length, 1);
   assert.equal(r2.deals[0].name, "Copper Bar");
@@ -275,7 +276,7 @@ test("every registered auction tool records its use; get_auction_houses reports 
   const { deps, store } = setup();
   const handlers = new Map<string, (a: any) => Promise<unknown>>();
   registerAuctionTools(((name: string, _d: string, _s: unknown, run: (a: any) => Promise<unknown>) => void handlers.set(name, run)) as any, { ...deps, platform: "linux" });
-  for (const name of ["get_item_prices", "get_price_history", "find_auction_deals", "find_auction_snipes", "find_price_movers", "find_gear_by_suffix", "get_auction_houses", "plan_profession_leveling", "find_crafting_profit", "get_sales_record"]) {
+  for (const name of ["get_item_prices", "get_price_history", "find_auction_deals", "find_auction_snipes", "find_price_movers", "find_flips", "find_gear_by_suffix", "get_auction_houses", "plan_profession_leveling", "find_crafting_profit", "get_sales_record"]) {
     assert.ok(handlers.has(name), name);
   }
   assert.equal(store.getMeta("last_tool_use"), undefined);
@@ -306,19 +307,23 @@ test("get_auction_houses names each house's ruleset where it is confirmed", asyn
   assert.equal(house(113)?.ruleset, "unconfirmed");
 });
 
-test("find_auction_deals needs only a day of hourly snapshots by default", async () => {
+test("find_auction_deals now needs 120 hours by default", async () => {
   const { deps, store } = setup();
   const now = Date.now();
   const mk = (low: number) => ({
     items: [{ itemKey: "2840", itemId: 2840, low, median: low, quantity: 5, listings: 1 }],
     ladders: new Map([["2840", [{ price: low, quantity: 5 }]]]),
   });
-  for (let h = 24; h >= 2; h--) store.saveSnapshot(113, "commodities", now - h * 3_600_000, mk(1000));
+  for (let h = 30; h >= 2; h--) store.saveSnapshot(113, "commodities", now - h * 3_600_000, mk(1000));
   store.saveSnapshot(113, "commodities", now - 3_600_000, mk(500));
   const r: any = await findAuctionDeals(deps, { house: 113 });
-  assert.equal(r.skipped_short_history, 0);
-  assert.equal(r.deals.length, 1);
-  assert.equal(r.deals[0].discount, "-50%");
+  assert.equal(r.skipped_short_history, 1);
+  assert.deepEqual(r.deals, []);
+  assert.match(r.note, /need 120 hours/);
+  const day: any = await findAuctionDeals(deps, { house: 113, min_hours: 24 });
+  assert.equal(day.skipped_short_history, 0);
+  assert.equal(day.deals.length, 1);
+  assert.equal(day.deals[0].discount, "-50%");
 });
 
 const MIN = 60_000;
@@ -412,7 +417,7 @@ test("find_auction_deals finds a deal from the game scan", async () => {
   for (let h = 24; h >= 1; h--) store.saveSnapshot(113, "commodities", now - h * HOUR, mk(100));
   const at = Math.floor((now - 2 * MIN) / 1000) * 1000;
   gameScan(store, "g1", at, { "2840": 40 });
-  const r: any = await findAuctionDeals(deps, { house: 113 });
+  const r: any = await findAuctionDeals(deps, { house: 113, min_hours: 24 });
   assert.equal(r.deals.length, 1);
   assert.equal(r.deals[0].price, fmt.money(40));
   assert.match(r.prices_from, /^in-game scan by /);
@@ -629,7 +634,7 @@ test("find_auction_deals and get_item_prices look up the whole-house overlay at 
     if (keys === undefined) whole++;
     return orig.call(this, house, keys, sources);
   };
-  const deals: any = await findAuctionDeals(deps, { house: 113 });
+  const deals: any = await findAuctionDeals(deps, { house: 113, min_hours: 24 });
   assert.equal(deals.deals.length, 1);
   assert.match(deals.prices_from, /^cheapest prices from searches by Not/);
   assert.equal(whole, 1);
@@ -680,7 +685,7 @@ test("find_auction_deals shows unknown quantity and the listed-in-all count", as
   });
   for (let h = 26; h >= 2; h--) store.saveSnapshot(113, "commodities", now - h * HOUR, mk(1000));
   cheapestCapture(store, now, 2, { "2840": [500, 23] });
-  const r: any = await findAuctionDeals(deps, { house: 113 });
+  const r: any = await findAuctionDeals(deps, { house: 113, min_hours: 24 });
   assert.equal(r.deals.length, 1);
   assert.equal(r.deals[0].quantity_at_price, "unknown");
   assert.equal(r.deals[0].listed_in_all, 23);
@@ -976,4 +981,141 @@ test("find_enchants adds reagent cost at the house's current prices and names un
   const r2: any = await findEnchantsAt(empty.deps, { slot: "chest", house: 113 });
   assert.equal(r2.enchants[0].name, "Stamina +2");
   assert.equal(r2.enchants[0].reagent_cost, undefined);
+});
+
+// ---- find_flips and trend warnings ----
+
+/** Hourly commodity snapshots of "2840" for `hours` hours ending an hour ago; `median(h)` per hours-before-the-last; the last has `lastLadder`. */
+function hourlySeries(store: AuctionStore, hours: number, median: (h: number) => number, lastLadder: [number, number][], quantity = 10) {
+  const end = Math.floor((Date.now() - HOUR) / 1000) * 1000;
+  for (let h = hours; h >= 0; h--) {
+    const m = median(h);
+    const ladder: [number, number][] = h === 0 ? lastLadder : [[m, quantity]];
+    store.saveSnapshot(113, "commodities", end - h * HOUR, {
+      items: [{ itemKey: "2840", itemId: 2840, low: ladder[0][0], median: m, quantity, listings: ladder.length }],
+      ladders: new Map([["2840", ladder.map(([price, q]) => ({ price, quantity: q }))]]),
+    });
+  }
+  return end;
+}
+
+test("find_flips envelope: a discounted candidate with no sales record is rejected as no_sales_data", async () => {
+  const { deps, store } = setup();
+  const end = hourlySeries(store, 7 * 24, () => 1000, [[600, 1], [1000, 9]]);
+  const r: any = await findFlips(deps, { house: 113 });
+  assert.deepEqual(r.house, { id: 113, name: "Horde Auction House" });
+  assert.equal(r.as_of, new Date(end).toISOString());
+  assert.match(r.prices_from, /^Blizzard snapshot/);
+  assert.ok("next_blizzard_prices" in r);
+  assert.equal(r.params.min_discount, 0.25);
+  assert.equal(r.params.sales_adjust, 0.6);
+  assert.equal(r.params.budget_copper, null);
+  assert.deepEqual(r.flips, []);
+  assert.equal(r.rejected, undefined);
+  assert.match(r.note, /sales_adjust/);
+  assert.match(r.note, /market/);
+  assert.match(r.note, /deposit/);
+  const w: any = await findFlips(deps, { house: 113, include_rejected: true });
+  assert.equal(w.rejected.length, 1);
+  assert.equal(w.rejected[0].name, "Copper Bar");
+  assert.equal(w.rejected[0].id, 2840);
+  assert.equal(w.rejected[0].reason, "no_sales_data");
+  assert.equal(w.rejected[0].key_numbers.cheapest, fmt.money(600));
+  assert.equal(w.rejected[0].key_numbers.relist_cap, fmt.money(1000));
+  assert.equal(w.rejected[0].key_numbers.discount, "-40%");
+  const empty: any = await findFlips(setup().deps, { house: 113 });
+  assert.equal(empty.status, "no data yet");
+});
+
+test("find_flips rejects a falling item with include_rejected", async () => {
+  const { deps, store } = setup();
+  // 1000 until five days ago, then a steady fall to 600 now.
+  hourlySeries(store, 7 * 24, (h) => (h >= 120 ? 1000 : Math.round(600 + (400 * h) / 120)), [[400, 1], [700, 9]]);
+  const r: any = await findFlips(deps, { house: 113, include_rejected: true });
+  assert.deepEqual(r.flips, []);
+  assert.equal(r.rejected[0].reason, "falling");
+  assert.match(r.rejected[0].key_numbers.change_5d, /^-\d+%$/);
+});
+
+test("deals and snipes rows carry change_3d, change_5d, supply_growth and warning", async () => {
+  const { deps, store } = setup();
+  // 1000 until three days ago, 700 since; the last snapshot lists 2 at 300 under 5 at 1000.
+  hourlySeries(store, 7 * 24, (h) => (h > 72 ? 1000 : 700), [[300, 2], [1000, 5]], 5);
+  const d: any = await findAuctionDeals(deps, { house: 113 });
+  assert.equal(d.deals.length, 1);
+  const s: any = await findAuctionSnipes(deps, { house: 113 });
+  assert.equal(s.snipes.length, 1);
+  for (const row of [d.deals[0], s.snipes[0]]) {
+    assert.equal(row.change_3d, "-30%");
+    assert.equal(row.change_5d, "-30%");
+    assert.equal(row.supply_growth, "×1.0");
+    assert.equal(row.warning, "falling");
+  }
+  // Short history: null changes, the short_history warning, and the row is still returned.
+  const short = setup();
+  hourlySeries(short.store, 30, () => 1000, [[300, 2], [1000, 5]], 5);
+  const sn: any = await findAuctionSnipes(short.deps, { house: 113 });
+  assert.equal(sn.snipes.length, 1);
+  assert.equal(sn.snipes[0].change_3d, null);
+  assert.equal(sn.snipes[0].supply_growth, null);
+  assert.equal(sn.snipes[0].warning, "short_history");
+});
+
+test("find_flips returns a flip with its buy plan, your deposit per unit and the vendor sell price", async () => {
+  const { deps, store } = setup();
+  hourlySeries(store, 7 * 24, () => 2_000_000, [[1_000_000, 1], [2_000_000, 9]]);
+  // Your record on house 113: three sold mails (1.5 a day over 2 days) and three posts with deposits of 300, 250 and 400 a unit.
+  const now = Date.now();
+  const base = { account: "acc", character: "Hero", house: 113, itemId: 2840, itemKey: "2840", itemName: "Copper Bar", link: "|Hitem:2840|h", unitPrice: 2_000_000, duration: 2, auctionId: null, commodity: true };
+  const posts: [string, number, number][] = [["p1", 1, 300], ["p2", 2, 500], ["p3", 1, 400]];
+  for (const [i, [postId, quantity, deposit]] of posts.entries()) store.sales.savePost({ ...base, postId, quantity, deposit, atMs: now - 2 * DAYMS + (i + 1) * HOUR });
+  store.sales.savePost({ ...base, postId: "p4", quantity: 1, deposit: null, atMs: now - DAYMS }); // no deposit recorded: ignored
+  store.sales.saveMailRead("acc", [0, 1, 2].map((i) => ({
+    account: "acc", character: "Hero", kind: "sold" as const, itemName: "Copper Bar", count: 1, money: 1_900_000, sentMs: now - DAYMS + i * HOUR, house: 113,
+    itemId: 2840, link: null, other: null, bid: null, buyout: 2_000_000, deposit: null, cut: 100_000, invoice: true, firstSeenMs: now - DAYMS + i * HOUR,
+  })));
+  const api = { get: async (path: string) => (path.includes("auctions/index") ? INDEX : { name: "Copper Bar", sell_price: 25 }) } as any;
+  const items = new ItemNames(api, deps.cacheDir, { table: async () => [] });
+  const r: any = await findFlips({ ...deps, api, items }, { house: 113 });
+  assert.equal(r.flips.length, 1);
+  const f = r.flips[0];
+  assert.equal(f.name, "Copper Bar");
+  assert.equal(f.variant, undefined);
+  assert.deepEqual(f.buy, { units: 1, steps: [{ price: fmt.money(1_000_000), qty: 1 }], total_cost: fmt.money(1_000_000) });
+  assert.equal(f.relist_at, fmt.money(1_999_999)); // 1c under the next listing
+  assert.equal(f.relist_basis, "recent_48h");
+  assert.equal(f.profit_total, fmt.money(899_999));
+  assert.equal(f.roi, "+90%");
+  assert.deepEqual(f.sells_per_day, { raw: 1.5, adjusted: 1.5, source: "yours" }); // your own rate is not adjusted
+  assert.equal(f.days_to_sell, 0.7);
+  assert.deepEqual(f.trend, { change_1d: "+0%", change_3d: "+0%", change_5d: "+0%" });
+  assert.deepEqual(f.supply, { now: 10, three_days_ago: 10, growth: "×1.0" });
+  assert.equal(f.medians.d7, fmt.money(2_000_000));
+  assert.ok(f.history_days >= 7);
+  assert.equal(f.vendor_sell_price, fmt.money(25));
+  assert.equal(f.deposit_per_unit, fmt.money(300));
+  assert.deepEqual(f.flags, ["short_sales_window"]);
+  // Without a recorded deposit or a vendor price: the fields are left out and the flag says so.
+  const bare = setup();
+  hourlySeries(bare.store, 7 * 24, () => 2_000_000, [[1_000_000, 1], [2_000_000, 9]]);
+  for (const [i, [postId, quantity]] of posts.entries()) bare.store.sales.savePost({ ...base, postId, quantity, deposit: null, atMs: now - 2 * DAYMS + (i + 1) * HOUR });
+  bare.store.sales.saveMailRead("acc", [0, 1, 2].map((i) => ({
+    account: "acc", character: "Hero", kind: "sold" as const, itemName: "Copper Bar", count: 1, money: 1_900_000, sentMs: now - DAYMS + i * HOUR, house: 113,
+    itemId: 2840, link: null, other: null, bid: null, buyout: 2_000_000, deposit: null, cut: 100_000, invoice: true, firstSeenMs: now - DAYMS + i * HOUR,
+  })));
+  const b: any = await findFlips(bare.deps, { house: 113 });
+  assert.equal(b.flips[0].deposit_per_unit, undefined);
+  assert.equal(b.flips[0].vendor_sell_price, undefined);
+  assert.deepEqual(b.flips[0].flags, ["short_sales_window", "no_deposit_data"]);
+});
+
+test("find_flips gives the same answer when hourly rows may be pruned inside the week (no series shortcut)", async () => {
+  for (const hourlyDays of [14, 3]) {
+    const { deps, store } = setup(hourlyDays);
+    hourlySeries(store, 7 * 24, () => 1000, [[600, 1], [1000, 9]]);
+    const ok: any = await findFlips(deps, { house: 113, include_rejected: true });
+    assert.equal(ok.rejected[0].reason, "no_sales_data", `hourlyDays ${hourlyDays}`);
+    const none: any = await findFlips(deps, { house: 113, include_rejected: true, min_discount: 0.5 });
+    assert.deepEqual(none.rejected, [], `hourlyDays ${hourlyDays}: 40% off is no candidate at min_discount 0.5`);
+  }
 });

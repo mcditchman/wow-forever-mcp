@@ -7,10 +7,23 @@ export interface ItemTable {
   table(name: "items"): Promise<ItemRow[]>;
 }
 
+/** A cached item: its name, plus its vendor purchase and sell prices once read from Blizzard. Old caches hold a bare name. */
+type DiskEntry = string | { name: string; purchasePrice?: number; sellPrice?: number };
+
+/** The fields ItemNames keeps from Blizzard's item response. */
+interface ItemFacts {
+  name?: string;
+  purchasePrice?: number;
+  sellPrice?: number;
+}
+
 export class ItemNames {
   private mem = new Map<number, string>();
-  private disk: Record<string, string | { name: string; purchasePrice?: number }> | undefined;
+  private disk: Record<string, DiskEntry> | undefined;
   private prices = new Map<number, number>();
+  private sells = new Map<number, number>();
+  /** In-flight item fetches, so concurrent lookups of one item share one request. */
+  private fetching = new Map<number, Promise<ItemFacts | undefined>>();
   private tableNames: Promise<Map<number, string>> | undefined;
   private file: string;
 
@@ -23,7 +36,7 @@ export class ItemNames {
     this.file = join(cacheDir, "item-names.json");
   }
 
-  private loadDisk(): Record<string, string | { name: string; purchasePrice?: number }> {
+  private loadDisk(): Record<string, DiskEntry> {
     if (!this.disk) {
       try {
         this.disk = existsSync(this.file) ? JSON.parse(readFileSync(this.file, "utf8")) : {};
@@ -34,20 +47,58 @@ export class ItemNames {
     return this.disk!;
   }
 
-  private diskName(id: number): string | undefined {
+  private diskEntry(id: number): Exclude<DiskEntry, string> | undefined {
     const e = this.loadDisk()[String(id)];
-    return typeof e === "string" ? e : e?.name;
+    return typeof e === "string" ? { name: e } : e;
   }
 
-  private saveName(id: number, name: string, purchasePrice?: number): void {
+  /** Writes the item's facts, keeping prices an older entry already has. */
+  private saveEntry(id: number, f: ItemFacts & { name: string }): void {
     const disk = this.loadDisk();
-    disk[String(id)] = purchasePrice === undefined ? name : { name, purchasePrice };
+    const before = this.diskEntry(id);
+    const purchasePrice = f.purchasePrice ?? before?.purchasePrice;
+    const sellPrice = f.sellPrice ?? before?.sellPrice;
+    disk[String(id)] =
+      purchasePrice === undefined && sellPrice === undefined
+        ? f.name
+        : { name: f.name, ...(purchasePrice !== undefined ? { purchasePrice } : {}), ...(sellPrice !== undefined ? { sellPrice } : {}) };
     try {
       mkdirSync(this.cacheDir, { recursive: true });
       writeFileSync(this.file, JSON.stringify(disk));
     } catch {
       /* the name cache is an optimisation */
     }
+  }
+
+  /**
+   * Blizzard's item response for `itemId`, once per call in flight: its name and vendor prices are remembered (and
+   * written to disk with the name). Undefined when the request fails; a later call asks again.
+   */
+  private fetchItem(itemId: number): Promise<ItemFacts | undefined> {
+    let p = this.fetching.get(itemId);
+    if (!p) {
+      p = this.api.get(`/data/wow/item/${itemId}`, "static").then(
+        (r) => {
+          const name = typeof r?.name === "string" ? r.name : r?.name?.en_US;
+          const facts: ItemFacts = {
+            name: name || undefined,
+            purchasePrice: typeof r?.purchase_price === "number" ? r.purchase_price : undefined,
+            sellPrice: typeof r?.sell_price === "number" ? r.sell_price : undefined,
+          };
+          if (facts.purchasePrice !== undefined) this.prices.set(itemId, facts.purchasePrice);
+          if (facts.sellPrice !== undefined) this.sells.set(itemId, facts.sellPrice);
+          if (facts.name) {
+            this.mem.set(itemId, facts.name);
+            this.saveEntry(itemId, { ...facts, name: facts.name });
+          }
+          return facts;
+        },
+        () => undefined,
+      );
+      this.fetching.set(itemId, p);
+      void p.finally(() => this.fetching.delete(itemId));
+    }
+    return p;
   }
 
   /** EverlookDB's item names, id → name, loaded once; a failed load is retried by the next call. */
@@ -63,29 +114,18 @@ export class ItemNames {
   }
 
   async name(itemId: number): Promise<string> {
-    const cached = this.mem.get(itemId) ?? this.diskName(itemId);
+    const cached = this.mem.get(itemId) ?? this.diskEntry(itemId)?.name;
     if (cached) {
       this.mem.set(itemId, cached);
       return cached;
     }
+    const n = (await this.fetchItem(itemId))?.name;
+    if (n) return n;
     try {
-      const r = await this.api.get(`/data/wow/item/${itemId}`, "static");
-      const n = typeof r?.name === "string" ? r.name : r?.name?.en_US;
-      if (n) {
-        const price = typeof r?.purchase_price === "number" ? r.purchase_price : undefined;
-        this.mem.set(itemId, n);
-        if (price !== undefined) this.prices.set(itemId, price);
-        this.saveName(itemId, n, price);
-        return n;
-      }
-    } catch {
-      /* fall back to the items table */
-    }
-    try {
-      const n = (await this.loadTable()).get(itemId);
-      if (n) {
-        this.mem.set(itemId, n);
-        return n;
+      const t = (await this.loadTable()).get(itemId);
+      if (t) {
+        this.mem.set(itemId, t);
+        return t;
       }
     } catch {
       /* items table unavailable */
@@ -95,26 +135,24 @@ export class ItemNames {
 
   /** Vendor purchase price in copper (0 when not sold), from the same Blizzard item response as names. */
   async vendorPrice(itemId: number): Promise<number | undefined> {
-    const known = this.prices.get(itemId);
-    if (known !== undefined) return known;
-    const e = this.loadDisk()[String(itemId)];
-    if (typeof e === "object" && e.purchasePrice !== undefined) {
-      this.prices.set(itemId, e.purchasePrice);
-      return e.purchasePrice;
+    const known = this.prices.get(itemId) ?? this.diskEntry(itemId)?.purchasePrice;
+    if (known !== undefined) {
+      this.prices.set(itemId, known);
+      return known;
     }
-    try {
-      const r = await this.api.get(`/data/wow/item/${itemId}`, "static");
-      const n = typeof r?.name === "string" ? r.name : r?.name?.en_US;
-      const price = typeof r?.purchase_price === "number" ? r.purchase_price : undefined;
-      if (n && price !== undefined) {
-        this.mem.set(itemId, n);
-        this.prices.set(itemId, price);
-        this.saveName(itemId, n, price);
-      }
-      return price;
-    } catch {
-      return undefined;
+    const f = await this.fetchItem(itemId);
+    return f?.purchasePrice;
+  }
+
+  /** Vendor sell price in copper (what a vendor pays; AH deposits are based on it), from the same Blizzard item response. */
+  async sellPrice(itemId: number): Promise<number | undefined> {
+    const known = this.sells.get(itemId) ?? this.diskEntry(itemId)?.sellPrice;
+    if (known !== undefined) {
+      this.sells.set(itemId, known);
+      return known;
     }
+    const f = await this.fetchItem(itemId);
+    return f?.sellPrice;
   }
 
   async names(ids: number[]): Promise<Map<number, string>> {

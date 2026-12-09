@@ -105,3 +105,27 @@ test("vendorPrice reads purchase_price, caches it with the name, and old string 
   writeFileSync(join(old, "item-names.json"), JSON.stringify({ "2840": "Copper Bar" }));
   assert.equal(await new ItemNames(api404, old, fakeTable()).name(2840), "Copper Bar");
 });
+
+test("sellPrice reads sell_price and caches it", async () => {
+  const dir = tmp();
+  let calls = 0;
+  const api = { get: async () => (calls++, { name: "Flux", purchase_price: 250, sell_price: 62 }) } as any;
+  const items = new ItemNames(api, dir, fakeTable());
+  const [a, b] = await Promise.all([items.sellPrice(2880), items.sellPrice(2880)]); // one fetch for both
+  assert.equal(a, 62);
+  assert.equal(b, 62);
+  assert.equal(await items.vendorPrice(2880), 250); // the same item response
+  assert.equal(await items.name(2880), "Flux");
+  assert.equal(calls, 1);
+  const again = new ItemNames(api404, dir, fakeTable());
+  assert.equal(await again.sellPrice(2880), 62);
+  assert.equal(await again.vendorPrice(2880), 250);
+  // An entry cached before sell prices were kept fetches once, keeping the name and purchase price.
+  const old = tmp();
+  writeFileSync(join(old, "item-names.json"), JSON.stringify({ "2880": { name: "Flux", purchasePrice: 250 } }));
+  const upgraded = new ItemNames(api, old, fakeTable());
+  assert.equal(await upgraded.sellPrice(2880), 62);
+  assert.equal(calls, 2);
+  assert.deepEqual(JSON.parse(readFileSync(join(old, "item-names.json"), "utf8"))["2880"], { name: "Flux", purchasePrice: 250, sellPrice: 62 });
+  assert.equal(await new ItemNames(api404, tmp(), fakeTable()).sellPrice(2880), undefined); // lookup failure
+});
