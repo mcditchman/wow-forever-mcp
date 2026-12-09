@@ -35,6 +35,14 @@ const DAY_S = 86_400;
 /** A daily rollup summarises a day of hourly snapshots, so it counts as 24 hours of history. */
 const HOURS_PER_DAILY = 24;
 /** A median over a window: its value, distinct UTC days with data, and hours of history. */
+/** One baseline observation of a key: its hour's low, median and quantity (at in epoch ms). */
+export interface SeriesPoint {
+  at: number;
+  low: number;
+  median: number;
+  quantity: number;
+}
+
 export type MedianStat = { median: number; days: number; hours: number };
 const ENDPOINTS: Endpoint[] = ["main", "commodities"];
 const EP_CODE: Record<Endpoint, number> = { main: 0, commodities: 1 };
@@ -255,6 +263,9 @@ export const STORE_SQL = {
   gameObs: gameCte(false),
   /** CTE prefix `obs`: the house's (?1) baseline observations since ?2, one per key per hour (see gameCte). */
   baselineObs: baselineCte(false),
+  /** Every key's baseline observations of house ?1 since ?2, one per key per hour, unordered (sorted in JS). */
+  baselineSeries: `${baselineCte(false)}SELECT kk.item_key AS item_key, obs.at_s AS at_s, obs.low AS low, obs.median AS median, obs.quantity AS quantity
+    FROM obs JOIN keys kk ON kk.id=obs.key_id`,
   /** One key's (?1) baseline observations since ?2, one per hour, in time order. */
   baselineKey: `WITH g AS (
       SELECT game_hourly.at_s AS at_s, game_hourly.low AS low, game_hourly.median AS median, game_hourly.quantity AS quantity,
@@ -1060,6 +1071,19 @@ export class AuctionStore {
       out.set(key, { median: median(values), days, hours });
     }
     for (const [key, d] of daily) out.set(key, { median: median(d.values), days: d.days, hours: d.days * HOURS_PER_DAILY });
+    return out;
+  }
+
+  /** Every key's baseline observations since `fromMs` (one per hour: Blizzard's, else the hour's newest game scan), ascending by time. */
+  baselineSeries(house: number, fromMs: number): Map<string, SeriesPoint[]> {
+    const out = new Map<string, SeriesPoint[]>();
+    for (const r of this.st(STORE_SQL.baselineSeries).iterate(house, toS(fromMs)) as Iterable<Row>) {
+      const key = String(r.item_key);
+      let pts = out.get(key);
+      if (!pts) out.set(key, (pts = []));
+      pts.push({ at: Number(r.at_s) * 1000, low: Number(r.low), median: Number(r.median), quantity: Number(r.quantity) });
+    }
+    for (const pts of out.values()) pts.sort((a, b) => a.at - b.at);
     return out;
   }
 
