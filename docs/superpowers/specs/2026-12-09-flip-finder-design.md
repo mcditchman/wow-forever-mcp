@@ -156,3 +156,19 @@ reported to the user with the numbers, not tuned away silently.
 ## Left to the builder
 
 - Exact capture script and fixture layout; tool description wording.
+
+## Changes during the build (2026-12-09)
+
+- Flag `no_trend_data` on flips, and warning `no_trend_data` on deals/snipes (lowest priority), when the 3-days-ago
+  window is empty (`change_3d` or `supply_growth` null). Flag only; the gates still reject only on evidence.
+- `find_auction_deals`' `min_hours` (default 120) counts the hourly snapshots in which the item was listed over the
+  last 7 days, not days of history; descriptions say so.
+- `deposit_per_unit` matches the user's posts on item id, so suffix variants find it.
+- `find_flips` reads 7 days of series and screens keys on the series before reading medians (output verified identical
+  to the full evaluation); cold call ~6–7 s on the biggest houses, in line with `find_price_movers`.
+- Item-name lookups remember Blizzard 404s for the item endpoint for 7 days; `sellsFor` looks up names only when a
+  user record lacks an item id.
+- Item levels: many WoW Forever items 404 on the item endpoint in every Forever namespace; those gear lines show no
+  ilvl. Classic namespaces disagree on levels, so they are not used.
+- R§7: Stealthman 52 is rejected as `falling` (3d −39.9%, 5d −48.5%), not flooding/short_history, because of the
+  warning order; flooding-first would turn Pattern: Warden's Leather Belt into `supply_flooding`. Kept as a test `todo`.
