@@ -8,6 +8,7 @@ import {
   ledger,
   marketSells,
   matchPosts,
+  yoursMatchesByName,
   yoursSells,
   type CraftCost,
   type Outcome,
@@ -252,6 +253,21 @@ test("yoursSells: 2 listings is undefined; 3 listings gives exact numbers", () =
   assert.deepEqual(s, { source: "yours", per_day: 1.5, share: 0.67, days: 10, note: "your own AH record, last 10 days" });
   const long = yoursSells(three, { itemId: 2770, itemName: "Copper Ore" }, 1, now, now - 90 * DAY);
   assert.equal(long?.days, 30);
+});
+
+test("yoursMatchesByName: only an id-less outcome on the house within the 30 days counts", () => {
+  const now = T0 + 10 * DAY;
+  assert.equal(yoursMatchesByName([sold({ sentMs: now - DAY })], 1, now), false); // matched by id
+  assert.equal(yoursMatchesByName([sold({ itemId: null, sentMs: now - DAY })], 1, now), true);
+  assert.equal(yoursMatchesByName([sold({ itemId: null, sentMs: now - DAY, house: 2 })], 1, now), false);
+  assert.equal(yoursMatchesByName([sold({ itemId: null, sentMs: now - 31 * DAY })], 1, now), false);
+  assert.equal(yoursMatchesByName([sold({ itemId: null, sentMs: now + DAY })], 1, now), false);
+  // When it is false, the name given to yoursSells does not change its answer.
+  const rows = [1, 2, 3].map((d) => sold({ sentMs: now - d * DAY }));
+  assert.deepEqual(
+    yoursSells(rows, { itemId: 2770, itemName: "" }, 1, now, now - 10 * DAY),
+    yoursSells(rows, { itemId: 2770, itemName: "Copper Ore" }, 1, now, now - 10 * DAY),
+  );
 });
 
 test("marketSells carries the left-AH figure and label", () => {

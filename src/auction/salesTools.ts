@@ -7,6 +7,7 @@ import type { Recipe } from "./recipes.js";
 import {
   marketSells,
   yoursSells,
+  yoursMatchesByName,
   type Sells,
   costSales,
   expandMail,
@@ -542,7 +543,11 @@ export async function sellsFor(
   try {
     const { store } = deps;
     const record = await userRecord(deps, nowMs);
-    const names = await deps.items.names([...new Set(items.map((i) => i.itemId))]);
+    // Names only matter for outcomes recorded without an item id; a big house asks for hundreds of items here, and
+    // each name Blizzard does not have (404) is a request on every new process.
+    const names = yoursMatchesByName(record.outcomes, house, nowMs)
+      ? await deps.items.names([...new Set(items.map((i) => i.itemId))])
+      : new Map<number, string>();
     const est = store.leftEstimate(house, nowMs - 7 * DAY, items.map((i) => i.itemKey));
     const first = store.sales.firstRecordMs(house) ?? nowMs;
     const result = new Map<string, Sells | null>();

@@ -8,6 +8,23 @@ import type { AuctionConfig } from "./config.js";
 import { characterFaction, characterMarket, houseArg, resolveHouses, type CharacterMarket } from "./houses.js";
 import { findDeals } from "./deals.js";
 import { findSnipes } from "./snipes.js";
+import {
+  CANDIDATE_SAMPLE_HOURS,
+  FLIP_DEFAULTS,
+  MAX_REJECTED,
+  evaluateFlip,
+  isCandidate,
+  rankFlips,
+  screenedOut,
+  topRejections,
+  type Flip,
+  type FlipInput,
+  type FlipParams,
+  type Rejection,
+} from "./flips.js";
+import { FLOOD_MIN_QUANTITY, noTrendData, trendStats, warningFor, type Warning } from "./trend.js";
+import type { Sells } from "./sales.js";
+import type { LadderStep } from "./summarize.js";
 import { findMovers, moverCandidates, moverRanges, TYPICAL_FLOOR, WINDOW_HOURS, type MoverOpts, type MoverWindow } from "./movers.js";
 import { registerCraftTools } from "./craftTools.js";
 import { registerSalesTools, sellsFor, SELLS_DESCRIPTION, SELLS_NOTE } from "./salesTools.js";
@@ -189,8 +206,13 @@ function recentSkips(store: AuctionStore): { scan_id: string; reason: string; at
 }
 
 const DAY = 86_400_000;
-/** Snapshots come hourly, so a day of them gives a usable 7-day median baseline. */
+/** Snapshots come hourly, so a day of them gives a usable 7-day median baseline (find_auction_snipes' median cap). */
 const DEAL_MIN_HOURS = 24;
+/**
+ * find_auction_deals' default min_hours: the item must be listed in 120 of the hourly snapshots of the last 7 days (about
+ * 5 of 7 days' hours), so a 7-day median is not a day or two of a falling market. It counts snapshots, not distinct days.
+ */
+const DEALS_DEFAULT_MIN_HOURS = 120;
 
 export interface HouseArgs {
   house?: string | number;
@@ -425,7 +447,7 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
   if (last === undefined) return { house: houseOut, status: "no data yet" };
   const now = Date.now();
   const threshold = args.threshold ?? 0.3;
-  const minHours = args.min_hours ?? DEAL_MIN_HOURS;
+  const minHours = args.min_hours ?? DEALS_DEFAULT_MIN_HOURS;
   const limit = args.limit ?? 20;
   const flip = args.flip ?? false;
   const from = now - 7 * DAY;
@@ -450,6 +472,7 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
   const top = deals.slice(0, limit);
   const names = await items.names([...new Set(top.map((d) => d.itemId))]);
   const sells = await sellsFor(deps, house.id, top.map((d) => ({ itemId: d.itemId, itemKey: d.itemKey })), now);
+  const trends = trendColumns(store, house.id, top.map((d) => d.itemKey), last);
   const out: Record<string, unknown> = {
     house: houseOut,
     as_of: iso(last),
@@ -468,6 +491,7 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
       row.deeper_steps = d.deeperSteps;
       row.median_7d = fmt.money(d.median7d);
       row.discount = `-${Math.round(d.discount * 100)}%`;
+      Object.assign(row, trends.get(d.itemKey));
       row.sells = sells.get(d.itemKey) ?? null;
       if (d.flip) {
         row.flip = {
@@ -484,7 +508,7 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
   const notes: string[] = [];
   if (flip) notes.push(SELLS_NOTE);
   if (deals.length === 0 && ladders.size > 0 && skipped === ladders.size) {
-    notes.push(`not enough history yet (need ${minHours} hours)`);
+    notes.push(`not enough history yet: an item must be listed in ${minHours} hourly snapshots of the last 7 days (min_hours)`);
   }
   if (notes.length) out.note = flip && notes.length === 1 ? notes[0] : notes.join(" ");
   return out;
@@ -525,6 +549,7 @@ export async function findAuctionSnipes(deps: AuctionDeps, args: SnipesArgs): Pr
   const top = snipes.slice(0, args.limit ?? 20);
   const names = await items.names([...new Set(top.map((s) => s.itemId))]);
   const sells = await sellsFor(deps, house.id, top.map((s) => ({ itemId: s.itemId, itemKey: s.itemKey })), now);
+  const trends = trendColumns(store, house.id, top.map((s) => s.itemKey), last);
   const notes = [SELLS_NOTE];
   const blizzard = (["main", "commodities"] as const).some((ep) => store.currentSource(house.id, ep)?.kind === "blizzard");
   if (blizzard) notes.push("Blizzard data is up to an hour old; a snipe may already be bought (see prices_from).");
@@ -546,9 +571,338 @@ export async function findAuctionSnipes(deps: AuctionDeps, args: SnipesArgs): Pr
       row.group_profit = money(s.groupProfit);
       row.median_7d = s.median7d === undefined ? null : money(s.median7d);
       if (s.median7d === undefined) row.history = "short";
+      Object.assign(row, trends.get(s.itemKey));
       row.sells = sells.get(s.itemKey) ?? null;
       return row;
     }),
+    note: notes.join(" "),
+  };
+}
+
+const HOUR = 3_600_000;
+/** The trend reads 24-hour windows back to 5 days before the anchor, so 6 days of series cover it. */
+const TREND_READ_DAYS = 6;
+const signedOrNull = (x: number | null) => (x === null ? null : signed(x));
+const growthText = (x: number | null) => (x === null ? null : `×${x.toFixed(1)}`);
+const moneyOrNull = (x: number | null) => (x === null ? null : money(x));
+const round = (x: number | null, places: number) => (x === null ? null : Math.round(x * 10 ** places) / 10 ** places);
+
+const percent = (x: number) => `${Math.round(x * 100)}%`;
+const fallingText = (d: FlipParams) =>
+  d.maxDrop3d === d.maxDrop5d
+    ? `more than ${percent(d.maxDrop3d)} vs 3 or 5 days ago`
+    : `more than ${percent(d.maxDrop3d)} vs 3 days ago or ${percent(d.maxDrop5d)} vs 5 days ago`;
+
+/** The trend columns of deals and snipes, with find_flips' default thresholds (the ones the warnings use). */
+export const TREND_DESCRIPTION =
+  "Each row also has change_3d and change_5d (24-hour median now vs 3 and 5 days ago), supply_growth (quantity listed now vs 3 days ago) and warning: " +
+  `short_history (under ${FLIP_DEFAULTS.minHistoryDays} days of data), falling (${fallingText(FLIP_DEFAULTS)}), ` +
+  `supply_flooding (over ×${FLIP_DEFAULTS.maxSupplyGrowth} with ${FLOOD_MIN_QUANTITY}+ listed), or, when none of those applies, ` +
+  "no_trend_data (nothing listed 3 days ago, so change_3d or supply_growth is null and the falling and flooding checks had no evidence); null when none. Rows are flagged, never filtered.";
+
+export interface TrendColumns {
+  change_3d: string | null;
+  change_5d: string | null;
+  supply_growth: string | null;
+  /** The first R§6 warning, else no_trend_data when change_3d or supply_growth is missing, else null. */
+  warning: Warning | "no_trend_data" | null;
+}
+
+/**
+ * R§6 warning columns for the rows a tool returns: the 24-hour-window changes over 3 and 5 days, supply growth over 3
+ * days and the first warning at find_flips' default thresholds (history days from the 30-day median), or no_trend_data
+ * when none applies but the 3-day evidence is missing. Flags only; one series read and one median read over the given keys.
+ */
+export function trendColumns(store: AuctionStore, house: number, keys: string[], anchorMs: number): Map<string, TrendColumns> {
+  const out = new Map<string, TrendColumns>();
+  if (keys.length === 0) return out;
+  const series = store.baselineSeriesFor(house, keys, anchorMs - TREND_READ_DAYS * DAY);
+  const history = store.medianSince(house, keys, anchorMs - 30 * DAY);
+  for (const key of keys) {
+    const t = trendStats(series.get(key) ?? [], anchorMs);
+    out.set(key, {
+      change_3d: signedOrNull(t.change3d),
+      change_5d: signedOrNull(t.change5d),
+      supply_growth: growthText(t.supplyGrowth),
+      warning: warningFor(t, history.get(key)?.days ?? 0, FLIP_DEFAULTS) ?? (noTrendData(t) ? "no_trend_data" : null),
+    });
+  }
+  return out;
+}
+
+export interface FlipsArgs extends HouseArgs {
+  budget_copper?: number;
+  min_profit_copper?: number;
+  max_days_to_sell?: number;
+  min_history_days?: number;
+  max_drop_3d?: number;
+  max_drop_5d?: number;
+  max_supply_growth?: number;
+  min_discount?: number;
+  sales_adjust?: number;
+  limit?: number;
+  include_rejected?: boolean;
+}
+
+const FLIPS_DEFAULT_LIMIT = 20;
+
+function flipParams(a: FlipsArgs): FlipParams {
+  const d = FLIP_DEFAULTS;
+  return {
+    budget: a.budget_copper,
+    minProfit: a.min_profit_copper ?? d.minProfit,
+    maxDaysToSell: a.max_days_to_sell ?? d.maxDaysToSell,
+    minHistoryDays: a.min_history_days ?? d.minHistoryDays,
+    maxDrop3d: a.max_drop_3d ?? d.maxDrop3d,
+    maxDrop5d: a.max_drop_5d ?? d.maxDrop5d,
+    maxSupplyGrowth: a.max_supply_growth ?? d.maxSupplyGrowth,
+    minDiscount: a.min_discount ?? d.minDiscount,
+    salesAdjust: a.sales_adjust ?? d.salesAdjust,
+  };
+}
+
+/**
+ * The cheap candidate pass (spec step 1): keys whose cheapest listing is at least `minDiscount` below the highest of
+ * their baseline medians in the hours around anchor − CANDIDATE_SAMPLE_HOURS, read in one baselineSpans.
+ */
+function flipCandidates(store: AuctionStore, house: number, ladders: Map<string, LadderStep[]>, anchorMs: number, minDiscount: number): string[] {
+  const spans = CANDIDATE_SAMPLE_HOURS.map((h): [number, number] => [anchorMs - h * HOUR - HOUR / 2, anchorMs - h * HOUR + HOUR / 2]);
+  const samples = store.baselineSpans(house, spans);
+  const out: string[] = [];
+  for (const [key, ladder] of ladders) {
+    const pts = samples.get(key);
+    if (pts && isCandidate(ladder, pts.map((p) => p.median), minDiscount)) out.push(key);
+  }
+  return out;
+}
+
+/** Median of the values (NaN for none). */
+const medianOf = (xs: number[]) => {
+  const s = [...xs].sort((a, b) => a - b);
+  const m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+};
+
+const itemIdOf = (key: string) => parseInt(key, 10);
+const isFlip = (r: Flip | Rejection): r is Flip => !("reason" in r);
+
+/** evaluateFlip reads at most 7 days back (the 7-day average quantity; the 5-day trend window reaches 6). */
+const FLIP_SERIES_DAYS = 7;
+/** Screened-out keys evaluated in full per step while filling the shown rejections. */
+const REJECTED_BATCH = 200;
+
+/**
+ * Every candidate through evaluateFlip, reading the costly 7- and 30-day medians only where they matter: keys the
+ * series alone rejects (screenedOut, most of them on a big house) are evaluated in full only when they can make the
+ * shown rejections, in order of their discount bound. The sales gate comes last, so a pass without sales settles every
+ * key rejected before it; sellsFor (names, the user's record, the left-AH estimate) then runs only for the keys that
+ * reach it, plus the shown rejections, so their per_day is filled in.
+ */
+async function evaluateCandidates(
+  deps: AuctionDeps,
+  house: number,
+  keys: string[],
+  ladders: Map<string, LadderStep[]>,
+  anchorMs: number,
+  nowMs: number,
+  p: FlipParams,
+  includeRejected: boolean,
+): Promise<{ flips: Flip[]; rejected: Rejection[]; sells: Map<string, Sells | null> }> {
+  const { store } = deps;
+  const series = store.baselineSeriesFor(house, keys, anchorMs - FLIP_SERIES_DAYS * DAY);
+  const seriesOf = (key: string) => (series.get(key) ?? []).filter((pt) => pt.at <= anchorMs);
+  // Hourly rows are pruned before (today − hourlyDays): while none in the last 7 days (plus a day for the UTC-day
+  // cutoff) are gone, the series holds exactly the rows medianSince's 7-day median reads.
+  const hourlyDays = deps.cfg.hourlyDays;
+  const week = hourlyDays === 0 || anchorMs - (FLIP_SERIES_DAYS + 1) * DAY >= nowMs - hourlyDays * DAY;
+  const full: string[] = [];
+  const screened: { key: string; bound: number }[] = [];
+  for (const key of keys) {
+    const bound = screenedOut(ladders.get(key)!, seriesOf(key), anchorMs, p, week);
+    if (bound === undefined) full.push(key);
+    else screened.push({ key, bound });
+  }
+  // Only an unknown-quantity (capture) step needs the Blizzard ladder (screened keys never reach the buy plan), and
+  // reading them costs a whole-house read.
+  const blizzard = full.some((k) => ladders.get(k)!.some((s) => s.unknown)) ? store.blizzardLadders(house) : undefined;
+  const inputs = new Map<string, FlipInput>();
+  /** Full inputs of the keys (one medianSince per window over all of them) and their evaluation without sales. */
+  const evaluate = (ks: string[]): Rejection[] => {
+    const m7 = store.medianSince(house, ks, anchorMs - 7 * DAY);
+    const m30 = store.medianSince(house, ks, anchorMs - 30 * DAY);
+    return ks.map((key) => {
+      const input: FlipInput = {
+        itemKey: key,
+        ladder: ladders.get(key)!,
+        blizzardLadder: blizzard?.get(key),
+        series: seriesOf(key),
+        median7d: m7.get(key)?.median ?? null,
+        median30d: m30.get(key)?.median ?? null,
+        historyDays: m30.get(key)?.days ?? 0,
+        sells: null,
+        anchorMs,
+      };
+      inputs.set(key, input);
+      return evaluateFlip(input, p) as Rejection; // without sales, every key is rejected
+    });
+  };
+  const settled: Rejection[] = [];
+  const pending: string[] = [];
+  const settle = (rs: Rejection[]) => {
+    for (const r of rs) {
+      if (r.reason === "no_sales_data") pending.push(r.itemKey);
+      else settled.push(r);
+    }
+  };
+  settle(evaluate(full));
+  if (includeRejected) {
+    // A screened key's discount is at most its bound: stop once no remaining bound can beat the shown list's last entry.
+    // Pending keys may turn into flips, so only settled rejections set that bar.
+    screened.sort((a, b) => b.bound - a.bound);
+    for (let i = 0; i < screened.length; i += REJECTED_BATCH) {
+      const last = topRejections(settled)[MAX_REJECTED - 1]?.discount;
+      if (last !== undefined && last !== null && screened[i].bound <= last) break;
+      settle(evaluate(screened.slice(i, i + REJECTED_BATCH).map((s) => s.key)));
+    }
+  }
+  const shown = new Set(includeRejected ? topRejections(settled).map((r) => r.itemKey) : []);
+  const sells = await sellsFor(deps, house, [...pending, ...shown].map((k) => ({ itemId: itemIdOf(k), itemKey: k })), nowMs);
+  for (const r of settled) if (shown.has(r.itemKey)) r.numbers.per_day = sells.get(r.itemKey)?.per_day ?? null;
+  const flips: Flip[] = [];
+  const rejected = settled;
+  for (const k of pending) {
+    const r = evaluateFlip({ ...inputs.get(k)!, sells: sells.get(k) ?? null }, p);
+    if (isFlip(r)) flips.push(r);
+    else rejected.push(r);
+  }
+  return { flips, rejected, sells };
+}
+
+/**
+ * Median deposit per unit over the user's recorded posts of each key's item on the house (posts with a deposit only).
+ * By item id: the addon records posts under the plain id, so a suffix variant's deposit comes from its item's posts.
+ */
+function depositsPerUnit(store: AuctionStore, house: number, keys: string[]): Map<string, number> {
+  const out = new Map<string, number>();
+  if (keys.length === 0) return out;
+  const want = new Set(keys.map(itemIdOf));
+  const per = new Map<number, number[]>();
+  for (const post of store.sales.posts()) {
+    if (post.house !== house || !want.has(post.itemId) || post.deposit === null || !(post.quantity > 0)) continue;
+    let xs = per.get(post.itemId);
+    if (!xs) per.set(post.itemId, (xs = []));
+    xs.push(post.deposit / post.quantity);
+  }
+  for (const key of keys) {
+    const xs = per.get(itemIdOf(key));
+    if (xs) out.set(key, medianOf(xs));
+  }
+  return out;
+}
+
+const MONEY_NUMBERS = new Set(["cheapest", "relist_cap", "cost_1", "profit_1"]);
+const PERCENT_NUMBERS = new Set(["change_3d", "change_5d"]);
+
+/** A rejection's numbers, formatted like the flips: money, +12% changes, ×2.4 growth, the discount of the cheapest vs the cap. */
+function keyNumbers(r: Rejection): Record<string, string | number | null> {
+  const d = r.discount;
+  // Like find_auction_deals' discount; a negative one (cheapest above the cap) shows as +N%.
+  const out: Record<string, string | number | null> = { discount: d === null ? null : d >= 0 ? `-${Math.round(d * 100)}%` : `+${Math.round(-d * 100)}%` };
+  for (const [k, v] of Object.entries(r.numbers)) {
+    if (v === null) out[k] = null;
+    else if (MONEY_NUMBERS.has(k)) out[k] = money(v) ?? null;
+    else if (PERCENT_NUMBERS.has(k)) out[k] = signed(v);
+    else if (k === "supply_growth") out[k] = growthText(v);
+    else out[k] = round(v, 2);
+  }
+  return out;
+}
+
+function flipRow(
+  f: Flip,
+  head: Record<string, unknown>,
+  sells: Sells | null | undefined,
+  vendorSell: number | undefined,
+  deposit: number | undefined,
+): Record<string, unknown> {
+  const t = f.trend;
+  return {
+    ...head,
+    buy: { units: f.units, steps: f.steps.map((s) => ({ price: money(s.price), qty: s.qty })), total_cost: money(f.totalCost) },
+    relist_at: money(f.relistAt),
+    relist_basis: f.relistBasis,
+    profit_total: money(f.profitTotal),
+    profit_each: money(f.profitEach),
+    roi: signed(f.roi),
+    days_to_sell: round(f.daysToSell, 1),
+    sells_per_day: { raw: f.perDay, adjusted: round(f.perDayAdjusted, 2), source: sells?.source ?? null },
+    trend: { change_1d: signedOrNull(t.change1d), change_3d: signedOrNull(t.change3d), change_5d: signedOrNull(t.change5d) },
+    supply: { now: round(t.supplyNow, 1), three_days_ago: round(t.supply3dAgo, 1), growth: growthText(t.supplyGrowth) },
+    medians: { recent_48h: moneyOrNull(f.recent48h), d7: moneyOrNull(f.median7d), d30: moneyOrNull(f.median30d) },
+    history_days: f.historyDays,
+    ...(vendorSell !== undefined ? { vendor_sell_price: money(vendorSell) } : {}),
+    ...(deposit !== undefined ? { deposit_per_unit: money(deposit) } : {}),
+    flags: deposit === undefined ? [...f.flags, "no_deposit_data"] : f.flags,
+  };
+}
+
+/**
+ * find_flips (spec "find_flips"): candidates from the current ladders (with the capture overlay), each judged by
+ * evaluateFlip on its 7-day series, 7- and 30-day medians and sell speed (see evaluateCandidates for the order of reads);
+ * flips ranked by profit per day of waiting.
+ */
+export async function findFlips(deps: AuctionDeps, args: FlipsArgs): Promise<unknown> {
+  const house = await pickHouse(deps, args);
+  if ("error" in house) return house;
+  const { store, items } = deps;
+  const houseOut = { id: house.id, name: house.name };
+  const anchor = store.lastObservation(house.id);
+  if (anchor === undefined) return { house: houseOut, status: "no data yet" };
+  const now = Date.now();
+  const p = flipParams(args);
+  const limit = args.limit ?? FLIPS_DEFAULT_LIMIT;
+  const includeRejected = args.include_rejected ?? false;
+  const suffixes = loadSuffixes(store);
+  const overlay = store.cheapestOverlay(house.id);
+  const ladders = store.allLadders(house.id, overlay);
+  const candidates = flipCandidates(store, house.id, ladders, anchor, p.minDiscount);
+  const { flips, rejected, sells } = await evaluateCandidates(deps, house.id, candidates, ladders, anchor, now, p, includeRejected);
+  const top = rankFlips(flips).slice(0, limit);
+  const shown = includeRejected ? topRejections(rejected) : [];
+  const names = await items.names([...new Set([...top, ...shown].map((x) => itemIdOf(x.itemKey)))]);
+  const head = (key: string) => {
+    const id = itemIdOf(key);
+    return { name: names.get(id) ?? `item ${id}`, id, ...(key.includes(":") ? { variant: variantLabel(key, suffixes) } : {}) };
+  };
+  const deposits = depositsPerUnit(store, house.id, top.map((f) => f.itemKey));
+  const vendorSell = await items.sellPrices([...new Set(top.map((f) => itemIdOf(f.itemKey)))]); // undefined leaves the field out
+  const rows = top.map((f) => flipRow(f, head(f.itemKey), sells.get(f.itemKey), vendorSell.get(itemIdOf(f.itemKey)), deposits.get(f.itemKey)));
+  const notes = [
+    "profit_total = units × relist_at after the 5% AH cut − total_cost; it leaves out the AH deposit, which is refunded when the item sells (vendor_sell_price, and deposit_per_unit from your own posts, show what it is based on). relist_at and profit are whole copper.",
+    `days_to_sell = units ÷ sells_per_day.adjusted; sales_adjust (${p.salesAdjust}) multiplies the market rate only, because cancels count as market sales; your own record's rate is used as is.`,
+    "Trend changes compare 24-hour median windows (find_price_movers uses shorter windows, so its numbers differ).",
+    SELLS_NOTE,
+  ];
+  if (top.length === 0 && !includeRejected && candidates.length > 0) notes.push(`${candidates.length} candidates were rejected; include_rejected shows why.`);
+  return {
+    house: houseOut,
+    as_of: iso(anchor),
+    prices_from: pricesFrom(store, house.id, now, overlay),
+    next_blizzard_prices: nextBlizzardPrices(store, house.id, now),
+    params: {
+      budget_copper: p.budget ?? null,
+      min_profit_copper: p.minProfit,
+      max_days_to_sell: p.maxDaysToSell,
+      min_history_days: p.minHistoryDays,
+      max_drop_3d: p.maxDrop3d,
+      max_drop_5d: p.maxDrop5d,
+      max_supply_growth: p.maxSupplyGrowth,
+      min_discount: p.minDiscount,
+      sales_adjust: p.salesAdjust,
+      limit,
+    },
+    flips: rows,
+    ...(includeRejected ? { rejected: shown.map((r) => ({ ...head(r.itemKey), reason: r.reason, key_numbers: keyNumbers(r) })) } : {}),
     note: notes.join(" "),
   };
 }
@@ -804,10 +1158,10 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
 
   tool(
     "find_auction_deals",
-    "Find items currently listed well below their 7-day median price. Each item shows its cheapest qualifying step (price, quantity at that price, how many deeper steps also qualify). With flip=true, also shows resale value after the 5% cut, profit each, supply below resale, and price stability. Items with too little history are skipped. " + SELLS_DESCRIPTION,
+    "Find items currently listed well below their 7-day median price. Each item shows its cheapest qualifying step (price, quantity at that price, how many deeper steps also qualify). With flip=true, also shows resale value after the 5% cut, profit each, supply below resale, and price stability. Items listed in fewer than min_hours of the hourly snapshots of the last 7 days are skipped. " + TREND_DESCRIPTION + " " + SELLS_DESCRIPTION,
     {
       threshold: z.number().min(0).max(1).optional().describe("Minimum discount vs the 7-day median (default 0.30)"),
-      min_hours: z.number().int().min(0).optional().describe(`Minimum hours of price history, one per hourly snapshot (default ${DEAL_MIN_HOURS}, about a day)`),
+      min_hours: z.number().int().min(0).optional().describe(`Minimum hourly snapshots the item was listed in over the last 7 days (default ${DEALS_DEFAULT_MIN_HOURS}, so it must be listed in about 5 of 7 days' hours)`),
       max_price_copper: z.number().int().min(0).optional().describe("Per-unit price cap in copper"),
       flip: z.boolean().optional().describe("Show resale profit after the auction house cut"),
       limit: z.number().int().min(1).optional().describe("Max deals (default 20)"),
@@ -818,7 +1172,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
 
   tool(
     "find_auction_snipes",
-    "Find snipes: items whose cheapest listings (up to 3 price steps) sit well below the next price up (default 30% below), so they can be bought and relisted. The relist price is the next price, capped at the 7-day median when the item has a day of history (an overpriced next listing is not a resale price); the gap and profit are measured to it. Shows the cheap steps, the next price, the relist price, the gap, profit each and for all of them after the 5% cut, and the 7-day median. " + SELLS_DESCRIPTION,
+    "Find snipes: items whose cheapest listings (up to 3 price steps) sit well below the next price up (default 30% below), so they can be bought and relisted. The relist price is the next price, capped at the 7-day median when the item has a day of history (an overpriced next listing is not a resale price); the gap and profit are measured to it. Shows the cheap steps, the next price, the relist price, the gap, profit each and for all of them after the 5% cut, and the 7-day median. " + TREND_DESCRIPTION + " " + SELLS_DESCRIPTION,
     {
       threshold: z.number().min(0).max(1).optional().describe("Minimum gap between the cheap listings and the next price up (default 0.30)"),
       max_price_copper: z.number().int().min(0).optional().describe("Cap on the cheapest price per unit, copper"),
@@ -843,6 +1197,27 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
       ...houseShape,
     },
     async (a) => findPriceMovers(deps, a),
+  );
+
+  const d = FLIP_DEFAULTS;
+  tool(
+    "find_flips",
+    "Find flips that make money now: items listed well below a recent resale price that are not falling, not flooding with new supply, and have enough history. Each flip has a buy plan (the cheapest units, which you must buy out so nobody undercuts you: steps, units, total cost), the relist price (the lower of the median from 54 to 6 hours ago and the 7-day median, and which one), total and per-unit profit after the 5% AH cut (the deposit is refunded on sale, so it is left out), ROI, days to sell, sells per day (raw and adjusted), the 1/3/5-day change of the 24-hour median, supply now vs 3 days ago, medians, history days, the vendor sell price, your deposit per unit when the addon recorded you posting it, and flags (unknown_quantity, single_listing_market, short_sales_window, no_trend_data: nothing listed 3 days ago so change_3d or supply_growth is unknown and the falling and flooding gates had no evidence, no_deposit_data). Ranked by profit per day of waiting. Days to sell use the market sells per_day times sales_adjust, because the market figure counts cancels as sales (its share counts cancels too, so it cannot correct this); your own record's rate is used as is. include_rejected also lists rejected candidates with the reason (short_history, falling, supply_flooding, no_discount, no_sales_data, over_budget, too_slow, low_profit) and the numbers behind it. " + SELLS_DESCRIPTION,
+    {
+      budget_copper: z.number().int().min(0).optional().describe("Most copper to spend on one item's buy plan (default: no cap)"),
+      min_profit_copper: z.number().int().min(0).optional().describe(`Minimum total profit of the buy plan after the cut, copper (default ${d.minProfit}, ${fmt.money(d.minProfit)})`),
+      max_days_to_sell: z.number().min(0).optional().describe(`Reject plans that take longer than this many days to sell through (default ${d.maxDaysToSell})`),
+      min_history_days: z.number().int().min(0).optional().describe(`Distinct days of price data required (default ${d.minHistoryDays})`),
+      max_drop_3d: z.number().min(0).optional().describe(`Reject if the 24-hour median fell more than this vs 3 days ago (default ${d.maxDrop3d.toFixed(2)})`),
+      max_drop_5d: z.number().min(0).optional().describe(`Reject if the 24-hour median fell more than this vs 5 days ago (default ${d.maxDrop5d.toFixed(2)})`),
+      max_supply_growth: z.number().min(0).optional().describe(`Reject if the quantity listed grew more than this multiple vs 3 days ago, with at least 5 listed now (default ${d.maxSupplyGrowth.toFixed(1)})`),
+      min_discount: z.number().min(0).max(1).optional().describe(`The cheapest listing must be at least this far below the relist price (default ${d.minDiscount})`),
+      sales_adjust: z.number().min(0).optional().describe(`Multiplier on the market sells per_day, which counts cancels as sales (default ${d.salesAdjust}); your own record is used as is`),
+      limit: z.number().int().min(1).optional().describe(`Max flips (default ${FLIPS_DEFAULT_LIMIT})`),
+      include_rejected: z.boolean().optional().describe(`Also return rejected candidates (up to ${MAX_REJECTED}, most discounted first) with the reason`),
+      ...houseShape,
+    },
+    async (a) => findFlips(deps, a),
   );
 
   tool(

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BlizzardApiError } from "../blizzard.js";
@@ -21,8 +21,8 @@ function fakeTable(log: string[] = [], rows = ROWS) {
   };
 }
 const api404 = {
-  get: async () => {
-    throw new BlizzardApiError(404, "/x", "not found");
+  get: async (path: string) => {
+    throw new BlizzardApiError(404, path, "not found");
   },
 } as any;
 const tmp = () => mkdtempSync(join(tmpdir(), "items-"));
@@ -104,4 +104,88 @@ test("vendorPrice reads purchase_price, caches it with the name, and old string 
   const old = tmp();
   writeFileSync(join(old, "item-names.json"), JSON.stringify({ "2840": "Copper Bar" }));
   assert.equal(await new ItemNames(api404, old, fakeTable()).name(2840), "Copper Bar");
+});
+
+test("sellPrice reads sell_price and caches it", async () => {
+  const dir = tmp();
+  let calls = 0;
+  const api = { get: async () => (calls++, { name: "Flux", purchase_price: 250, sell_price: 62 }) } as any;
+  const items = new ItemNames(api, dir, fakeTable());
+  const [a, b] = await Promise.all([items.sellPrice(2880), items.sellPrice(2880)]); // one fetch for both
+  assert.equal(a, 62);
+  assert.equal(b, 62);
+  assert.equal(await items.vendorPrice(2880), 250); // the same item response
+  assert.equal(await items.name(2880), "Flux");
+  assert.equal(calls, 1);
+  const again = new ItemNames(api404, dir, fakeTable());
+  assert.equal(await again.sellPrice(2880), 62);
+  assert.equal(await again.vendorPrice(2880), 250);
+  // An entry cached before sell prices were kept fetches once, keeping the name and purchase price.
+  const old = tmp();
+  writeFileSync(join(old, "item-names.json"), JSON.stringify({ "2880": { name: "Flux", purchasePrice: 250 } }));
+  const upgraded = new ItemNames(api, old, fakeTable());
+  assert.equal(await upgraded.sellPrice(2880), 62);
+  assert.equal(calls, 2);
+  assert.deepEqual(JSON.parse(readFileSync(join(old, "item-names.json"), "utf8"))["2880"], { name: "Flux", purchasePrice: 250, sellPrice: 62 });
+  assert.equal(await new ItemNames(api404, tmp(), fakeTable()).sellPrice(2880), undefined); // lookup failure
+});
+
+test("a Blizzard 404 is remembered on disk, so a new process does not ask again; other failures are not", async () => {
+  const dir = tmp();
+  let calls = 0;
+  const api = { get: async (path: string) => (calls++, Promise.reject(new BlizzardApiError(404, path, "not found"))) } as any;
+  assert.equal(await new ItemNames(api, dir, fakeTable()).name(2840), "Copper Bar"); // the table's name
+  const again = new ItemNames(api, dir, fakeTable());
+  assert.equal(await again.name(2840), "Copper Bar");
+  assert.equal(await again.sellPrice(2840), undefined);
+  assert.equal(calls, 1);
+  // A found item replaces the mark.
+  const found = { get: async () => ({ name: "Copper Bar", sell_price: 25 }) } as any;
+  const dir2 = tmp();
+  writeFileSync(join(dir2, "item-names.json"), JSON.stringify({ "2840": { missingAt: Date.now() - 8 * 86_400_000 } })); // expired
+  assert.equal(await new ItemNames(found, dir2, fakeTable()).sellPrice(2840), 25);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir2, "item-names.json"), "utf8"))["2840"], { name: "Copper Bar", sellPrice: 25 });
+  let other = 0;
+  const flaky = { get: async () => (other++, Promise.reject(new Error("network"))) } as any;
+  const dir3 = tmp();
+  await new ItemNames(flaky, dir3, fakeTable()).name(2840);
+  await new ItemNames(flaky, dir3, fakeTable()).name(2840);
+  assert.equal(other, 2);
+});
+
+test("only a 404 from the item endpoint marks an item missing; a 404 from /token or elsewhere is not cached", async () => {
+  for (const path of ["/token", "/data/wow/search/item", "/x"]) {
+    const dir = tmp();
+    let calls = 0;
+    const api = { get: async () => (calls++, Promise.reject(new BlizzardApiError(404, path, "not found"))) } as any;
+    await new ItemNames(api, dir, fakeTable()).name(2840);
+    await new ItemNames(api, dir, fakeTable()).name(2840);
+    assert.equal(calls, 2, path);
+    assert.equal(existsSync(join(dir, "item-names.json")), false, path);
+  }
+  const dir = tmp();
+  let calls = 0;
+  const api = { get: async (path: string) => (calls++, Promise.reject(new BlizzardApiError(404, path, "not found"))) } as any;
+  await new ItemNames(api, dir, fakeTable()).name(2840);
+  await new ItemNames(api, dir, fakeTable()).name(2840);
+  assert.equal(calls, 1);
+  assert.ok("missingAt" in JSON.parse(readFileSync(join(dir, "item-names.json"), "utf8"))["2840"]);
+});
+
+test("names() looks items up concurrently and keeps the ids' order", async () => {
+  let inFlight = 0;
+  let most = 0;
+  const api = {
+    get: async (path: string) => {
+      most = Math.max(most, ++inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight--;
+      return { name: `n${path.split("/").pop()}` };
+    },
+  } as any;
+  const ids = [9, 3, 7, 1, 5, 2, 8, 4, 6];
+  const names = await new ItemNames(api, tmp(), fakeTable()).names(ids);
+  assert.deepEqual([...names.keys()], ids);
+  assert.deepEqual([...names.values()], ids.map((i) => `n${i}`));
+  assert.ok(most > 1 && most <= 5, `at most 5 in flight, saw ${most}`);
 });
