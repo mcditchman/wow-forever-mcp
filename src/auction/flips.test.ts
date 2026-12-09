@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  CANDIDATE_SAMPLE_HOURS, FLIP_DEFAULTS, MAX_REJECTED, evaluateFlip, isCandidate, rankFlips,
+  CANDIDATE_SAMPLE_HOURS, FLIP_DEFAULTS, MAX_REJECTED, evaluateFlip, isCandidate, rankFlips, screenedOut, topRejections,
   type Flip, type FlipInput, type FlipParams, type Rejection,
 } from "./flips.js";
 import type { LadderStep } from "./summarize.js";
@@ -216,4 +216,73 @@ test("isCandidate compares the cheapest with the highest sample", () => {
   assert.equal(isCandidate(ladder([760, 1]), [800, 1000, 900], 0.25), false);
   assert.equal(isCandidate(ladder([700, 1]), [], 0.25), false);
   assert.equal(isCandidate([], [1000], 0.25), false);
+});
+
+const DAY = 24 * H;
+/** The 7-day median the store's medianSince would give for this series: every point of the last 7 days. */
+const weekMedian = (series: SeriesPoint[]) => {
+  const xs = series.filter((p) => p.at >= ANCHOR - 7 * DAY).map((p) => p.median).sort((a, b) => a - b);
+  const m = xs.length >> 1;
+  return xs.length % 2 ? xs[m] : (xs[m - 1] + xs[m]) / 2;
+};
+
+test("screenedOut: whenever it screens a key out, evaluateFlip rejects it with a discount at most the bound; real flips pass", () => {
+  const shapes: Record<string, SeriesPoint[]> = {
+    flat: flat(),
+    falling: hourly(WEEK, (i) => (i < WEEK - 120 ? 1000 : Math.round(1000 - (400 * (i - (WEEK - 120))) / 120))),
+    flooding: hourly(WEEK, () => 1000, (i) => (i >= WEEK - 24 ? 12 : 3)),
+    rising: hourly(WEEK, (i) => (i < WEEK - 54 ? 500 : 1000)), // recent 48h median 1000, 7-day median 500
+    thin: hourly(30, () => 1000),
+    dip: hourly(WEEK, (i) => (i >= WEEK - 6 ? 700 : 1000)), // only the last 6 hours are low: the 48h median ignores them
+  };
+  let screened = 0;
+  let checked = 0;
+  for (const [shape, series] of Object.entries(shapes)) {
+    for (const cheapest of [300, 600, 740, 760, 900, 1200]) {
+      for (const historyDays of [2, 7]) {
+        for (const week of [true, false]) {
+          for (const minDiscount of [0.1, 0.25, 0.5]) {
+            const p = { ...P, minDiscount };
+            // week: the 7-day median is what the series holds (the condition screenedOut's caller guarantees).
+            const median7d = week ? weekMedian(series) : 1100;
+            const inp = input({ ladder: ladder([cheapest, 1], [2000, 4]), series, median7d, historyDays });
+            const bound = screenedOut(inp.ladder, series, ANCHOR, p, week);
+            const r = evaluateFlip(inp, p);
+            checked++;
+            if (bound === undefined) continue;
+            screened++;
+            const what = `${shape} cheapest ${cheapest} history ${historyDays} week ${week} min_discount ${minDiscount}`;
+            const rej = rejection(r);
+            assert.ok(rej.reason !== "no_sales_data" && rej.reason !== "low_profit" && rej.reason !== "too_slow" && rej.reason !== "over_budget", `${what}: ${rej.reason} needs the full evaluation`);
+            assert.ok(rej.discount === null || rej.discount <= bound + 1e-12, `${what}: discount ${rej.discount} > bound ${bound}`);
+          }
+        }
+      }
+    }
+  }
+  assert.ok(screened > 50 && screened < checked, `screened ${screened} of ${checked}`);
+  // Each kind of screen fires: falling, flooding, no discount vs the 48h median, and vs the 7-day median (week only).
+  const sOut = (series: SeriesPoint[], cheapest: number, week = true) => screenedOut(ladder([cheapest, 1], [2000, 4]), series, ANCHOR, P, week);
+  assert.notEqual(sOut(shapes.falling, 300), undefined);
+  assert.notEqual(sOut(shapes.flooding, 300), undefined);
+  assert.notEqual(sOut(shapes.flat, 800), undefined);
+  assert.notEqual(sOut(shapes.rising, 600), undefined);
+  assert.equal(sOut(shapes.rising, 600, false), undefined, "without the week the 7-day median is unknown");
+  // A real flip is never screened out.
+  for (const week of [true, false]) {
+    const inp = input({ median7d: week ? weekMedian(flat()) : 1100 });
+    flip(evaluateFlip(inp, P));
+    assert.equal(screenedOut(inp.ladder, inp.series, ANCHOR, P, week), undefined);
+  }
+});
+
+test("topRejections: most discounted first, unknown discounts last, at most MAX_REJECTED", () => {
+  const rej = (itemKey: string, discount: number | null): Rejection => ({ itemKey, reason: "falling", discount, numbers: {} });
+  const top = topRejections([rej("a", 0.3), rej("n", null), rej("b", 0.9), rej("c", -0.2), rej("d", 0.5)]);
+  assert.deepEqual(top.map((r) => r.itemKey), ["b", "d", "a", "c", "n"]);
+  const many = Array.from({ length: MAX_REJECTED + 20 }, (_, i) => rej(`k${i}`, i / 1000));
+  const capped = topRejections([rej("n", null), ...many]);
+  assert.equal(capped.length, MAX_REJECTED);
+  assert.equal(capped[0].itemKey, `k${MAX_REJECTED + 19}`);
+  assert.ok(capped.every((r) => r.discount !== null));
 });

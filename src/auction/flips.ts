@@ -224,6 +224,41 @@ export function evaluateFlip(input: FlipInput, p: FlipParams): Flip | Rejection 
   };
 }
 
+const median = (xs: number[]): number | null => {
+  if (xs.length === 0) return null;
+  const s = [...xs].sort((a, b) => a - b);
+  const m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+};
+
+/**
+ * Whether the series alone already decides that evaluateFlip rejects the key, whatever its 30-day stats: it is
+ * falling or flooding (too little history can only change the reason to short_history), or its cheapest listing is not
+ * `minDiscount` below the 48-hour median or, when `week` (the caller guarantees `series` holds every point of the
+ * 7-day median evaluateFlip would get), the 7-day median of the series: evaluateFlip's cap is the lower of the two.
+ * Returns an upper bound on the rejection's discount (Infinity when unknown), or undefined when the key needs
+ * evaluateFlip. Mirrors evaluateFlip's gates, so a change there needs one here (flips.test.ts checks they agree).
+ */
+export function screenedOut(ladder: LadderStep[], series: SeriesPoint[], anchorMs: number, p: FlipParams, week: boolean): number | undefined {
+  if (ladder.length === 0) return undefined;
+  const recent = recentMedian(series, anchorMs);
+  const week7d = week ? median(series.filter((pt) => pt.at >= anchorMs - 7 * 86_400_000 && pt.at <= anchorMs).map((pt) => pt.median)) : null;
+  const caps = [recent, week7d].filter((c): c is number => c !== null);
+  const cap = caps.length ? Math.min(...caps) : null;
+  const cheapest = ladder[0].price;
+  // evaluateFlip's cap is this cap (week) or at most it (the 48h median alone), so its discount is at most this.
+  const bound = cap !== null && cap > 0 ? 1 - cheapest / cap : Infinity;
+  const w = warningFor(trendStats(series, anchorMs), Number.POSITIVE_INFINITY, p);
+  if (w === "falling" || w === "supply_flooding") return bound;
+  if (cap !== null && cheapest > cap * (1 - p.minDiscount)) return bound;
+  return undefined;
+}
+
+/** The rejections to show: most discounted first, an unknown discount last, at most `max`. */
+export function topRejections(rs: Rejection[], max = MAX_REJECTED): Rejection[] {
+  return [...rs].sort((a, b) => (b.discount ?? -Infinity) - (a.discount ?? -Infinity)).slice(0, max);
+}
+
 const perDayOfWaiting = (f: Flip) => f.profitTotal / Math.max(f.daysToSell, 1);
 
 /** Best first: profit per day of waiting (a sale within a day counts as a day), then total profit. */

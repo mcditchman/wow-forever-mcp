@@ -15,12 +15,14 @@ import {
   evaluateFlip,
   isCandidate,
   rankFlips,
+  screenedOut,
+  topRejections,
   type Flip,
   type FlipInput,
   type FlipParams,
   type Rejection,
 } from "./flips.js";
-import { recentMedian, trendStats, warningFor, type Warning } from "./trend.js";
+import { trendStats, warningFor, type Warning } from "./trend.js";
 import type { Sells } from "./sales.js";
 import type { LadderStep } from "./summarize.js";
 import { findMovers, moverCandidates, moverRanges, TYPICAL_FLOOR, WINDOW_HOURS, type MoverOpts, type MoverWindow } from "./movers.js";
@@ -29,7 +31,7 @@ import { registerSalesTools, sellsFor, SELLS_DESCRIPTION, SELLS_NOTE } from "./s
 import type { ItemNames } from "./items.js";
 import type { RecipeBook } from "./recipes.js";
 import { LAST_SKIPS, changedSaveFiles, findSaveFiles, importGameScans } from "./gameImport.js";
-import type { AuctionStore, CheapestOverlay, PriceSource, SeriesPoint } from "./store.js";
+import type { AuctionStore, CheapestOverlay, PriceSource } from "./store.js";
 import { LEFT_LABEL } from "./leftAh.js";
 import {
   bonusSetsMatching,
@@ -667,9 +669,6 @@ const medianOf = (xs: number[]) => {
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 };
 
-/** Most discounted first; an unknown discount last. */
-const byDiscount = (rs: Rejection[]) => [...rs].sort((a, b) => (b.discount ?? -Infinity) - (a.discount ?? -Infinity));
-
 const itemIdOf = (key: string) => parseInt(key, 10);
 const isFlip = (r: Flip | Rejection): r is Flip => !("reason" in r);
 
@@ -677,27 +676,6 @@ const isFlip = (r: Flip | Rejection): r is Flip => !("reason" in r);
 const FLIP_SERIES_DAYS = 7;
 /** Screened-out keys evaluated in full per step while filling the shown rejections. */
 const REJECTED_BATCH = 200;
-
-/**
- * Whether the series alone rejects the key whatever its 30-day median: it is falling or flooding (too little history
- * can only change the reason to short_history), or its cheapest listing is not far enough below the recent median or,
- * when `week` (the series holds every row the 7-day median reads), the 7-day median (the relist cap is the lower of
- * them). Returns an upper bound on the rejection's discount (Infinity when unknown), or undefined when the key needs
- * the full evaluation.
- */
-function screenedOut(ladder: LadderStep[], series: SeriesPoint[], anchorMs: number, p: FlipParams, week: boolean): number | undefined {
-  const recent = recentMedian(series, anchorMs);
-  const caps = [recent, week ? medianOf(series.filter((pt) => pt.at >= anchorMs - 7 * DAY).map((pt) => pt.median)) : null];
-  const known = caps.filter((c): c is number => c !== null && Number.isFinite(c));
-  const cap = known.length ? Math.min(...known) : null;
-  const cheapest = ladder[0].price;
-  // The full evaluation's cap is this cap (week) or at most it, so its discount is at most this.
-  const bound = cap !== null && cap > 0 ? 1 - cheapest / cap : Infinity;
-  const w = warningFor(trendStats(series, anchorMs), Number.POSITIVE_INFINITY, p);
-  if (w === "falling" || w === "supply_flooding") return bound;
-  if (cap !== null && cheapest > cap * (1 - p.minDiscount)) return bound;
-  return undefined;
-}
 
 /**
  * Every candidate through evaluateFlip, reading the costly 7- and 30-day medians only where they matter: keys the
@@ -768,12 +746,12 @@ async function evaluateCandidates(
     // Pending keys may turn into flips, so only settled rejections set that bar.
     screened.sort((a, b) => b.bound - a.bound);
     for (let i = 0; i < screened.length; i += REJECTED_BATCH) {
-      const last = byDiscount(settled)[MAX_REJECTED - 1]?.discount;
+      const last = topRejections(settled)[MAX_REJECTED - 1]?.discount;
       if (last !== undefined && last !== null && screened[i].bound <= last) break;
       settle(evaluate(screened.slice(i, i + REJECTED_BATCH).map((s) => s.key)));
     }
   }
-  const shown = new Set(includeRejected ? byDiscount(settled).slice(0, MAX_REJECTED).map((r) => r.itemKey) : []);
+  const shown = new Set(includeRejected ? topRejections(settled).map((r) => r.itemKey) : []);
   const sells = await sellsFor(deps, house, [...pending, ...shown].map((k) => ({ itemId: itemIdOf(k), itemKey: k })), nowMs);
   for (const r of settled) if (shown.has(r.itemKey)) r.numbers.per_day = sells.get(r.itemKey)?.per_day ?? null;
   const flips: Flip[] = [];
@@ -786,19 +764,25 @@ async function evaluateCandidates(
   return { flips, rejected, sells };
 }
 
-/** Median deposit per unit over the user's recorded posts of each key on the house (posts with a deposit only). */
+/**
+ * Median deposit per unit over the user's recorded posts of each key's item on the house (posts with a deposit only).
+ * By item id: the addon records posts under the plain id, so a suffix variant's deposit comes from its item's posts.
+ */
 function depositsPerUnit(store: AuctionStore, house: number, keys: string[]): Map<string, number> {
   const out = new Map<string, number>();
   if (keys.length === 0) return out;
-  const want = new Set(keys);
-  const per = new Map<string, number[]>();
+  const want = new Set(keys.map(itemIdOf));
+  const per = new Map<number, number[]>();
   for (const post of store.sales.posts()) {
-    if (post.house !== house || !want.has(post.itemKey) || post.deposit === null || !(post.quantity > 0)) continue;
-    let xs = per.get(post.itemKey);
-    if (!xs) per.set(post.itemKey, (xs = []));
+    if (post.house !== house || !want.has(post.itemId) || post.deposit === null || !(post.quantity > 0)) continue;
+    let xs = per.get(post.itemId);
+    if (!xs) per.set(post.itemId, (xs = []));
     xs.push(post.deposit / post.quantity);
   }
-  for (const [key, xs] of per) out.set(key, medianOf(xs));
+  for (const key of keys) {
+    const xs = per.get(itemIdOf(key));
+    if (xs) out.set(key, medianOf(xs));
+  }
   return out;
 }
 
@@ -870,7 +854,7 @@ export async function findFlips(deps: AuctionDeps, args: FlipsArgs): Promise<unk
   const candidates = flipCandidates(store, house.id, ladders, anchor, p.minDiscount);
   const { flips, rejected, sells } = await evaluateCandidates(deps, house.id, candidates, ladders, anchor, now, p, includeRejected);
   const top = rankFlips(flips).slice(0, limit);
-  const shown = includeRejected ? byDiscount(rejected).slice(0, MAX_REJECTED) : [];
+  const shown = includeRejected ? topRejections(rejected) : [];
   const names = await items.names([...new Set([...top, ...shown].map((x) => itemIdOf(x.itemKey)))]);
   const head = (key: string) => {
     const id = itemIdOf(key);

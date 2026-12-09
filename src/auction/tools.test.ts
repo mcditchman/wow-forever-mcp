@@ -985,19 +985,26 @@ test("find_enchants adds reagent cost at the house's current prices and names un
 
 // ---- find_flips and trend warnings ----
 
-/** Hourly commodity snapshots of "2840" for `hours` hours ending an hour ago; `median(h)` per hours-before-the-last; the last has `lastLadder`. */
-function hourlySeries(store: AuctionStore, hours: number, median: (h: number) => number, lastLadder: [number, number][], quantity = 10) {
+/** Hourly commodity snapshots for `hours` hours ending an hour ago, one row per item: `median(h)` per hours-before-the-last; the last has `lastLadder`. */
+function hourlyItems(store: AuctionStore, hours: number, items: { key: string; median: (h: number) => number; lastLadder: [number, number][] }[], quantity = 10) {
   const end = Math.floor((Date.now() - HOUR) / 1000) * 1000;
   for (let h = hours; h >= 0; h--) {
-    const m = median(h);
-    const ladder: [number, number][] = h === 0 ? lastLadder : [[m, quantity]];
+    const rows = items.map((it) => {
+      const m = it.median(h);
+      const ladder: [number, number][] = h === 0 ? it.lastLadder : [[m, quantity]];
+      return { key: it.key, m, ladder };
+    });
     store.saveSnapshot(113, "commodities", end - h * HOUR, {
-      items: [{ itemKey: "2840", itemId: 2840, low: ladder[0][0], median: m, quantity, listings: ladder.length }],
-      ladders: new Map([["2840", ladder.map(([price, q]) => ({ price, quantity: q }))]]),
+      items: rows.map((r) => ({ itemKey: r.key, itemId: parseInt(r.key, 10), low: r.ladder[0][0], median: r.m, quantity, listings: r.ladder.length })),
+      ladders: new Map(rows.map((r) => [r.key, r.ladder.map(([price, q]) => ({ price, quantity: q }))])),
     });
   }
   return end;
 }
+
+/** hourlyItems for "2840" alone. */
+const hourlySeries = (store: AuctionStore, hours: number, median: (h: number) => number, lastLadder: [number, number][], quantity = 10) =>
+  hourlyItems(store, hours, [{ key: "2840", median, lastLadder }], quantity);
 
 test("find_flips envelope: a discounted candidate with no sales record is rejected as no_sales_data", async () => {
   const { deps, store } = setup();
@@ -1118,4 +1125,41 @@ test("find_flips gives the same answer when hourly rows may be pruned inside the
     const none: any = await findFlips(deps, { house: 113, include_rejected: true, min_discount: 0.5 });
     assert.deepEqual(none.rejected, [], `hourlyDays ${hourlyDays}: 40% off is no candidate at min_discount 0.5`);
   }
+});
+
+test("find_flips lists rejections most discounted first", async () => {
+  const { deps, store } = setup();
+  const falling = (h: number) => (h >= 120 ? 1000 : Math.round(600 + (400 * h) / 120));
+  hourlyItems(store, 7 * 24, [
+    { key: "2841", median: falling, lastLadder: [[300, 1], [700, 9]] },
+    { key: "2843", median: falling, lastLadder: [[400, 1], [700, 9]] },
+    { key: "2840", median: falling, lastLadder: [[100, 1], [700, 9]] },
+    { key: "2842", median: falling, lastLadder: [[200, 1], [700, 9]] },
+    { key: "2844", median: () => 1000, lastLadder: [[950, 1], [1000, 9]] }, // no candidate
+  ]);
+  const r: any = await findFlips(deps, { house: 113, include_rejected: true });
+  assert.deepEqual(r.rejected.map((x: any) => x.id), [2840, 2842, 2841, 2843]);
+  assert.ok(r.rejected.every((x: any) => x.reason === "falling"));
+  const ds = r.rejected.map((x: any) => -parseInt(x.key_numbers.discount, 10));
+  assert.deepEqual(ds, [...ds].sort((a, b) => b - a));
+});
+
+test("find_flips finds your deposit for a suffix variant from posts of the plain item id", async () => {
+  const { deps, store } = setup();
+  hourlyItems(store, 7 * 24, [{ key: "2840:12742", median: () => 2_000_000, lastLadder: [[1_000_000, 1], [2_000_000, 9]] }]);
+  const now = Date.now();
+  // The addon records posts under the plain id, whatever the suffix.
+  const base = { account: "acc", character: "Hero", house: 113, itemId: 2840, itemKey: "2840", itemName: "Copper Bar", link: "|Hitem:2840|h", unitPrice: 2_000_000, duration: 2, auctionId: null, commodity: true };
+  for (const [i, deposit] of [300, 500, 400].entries()) store.sales.savePost({ ...base, postId: `p${i}`, quantity: 1, deposit, atMs: now - 2 * DAYMS + (i + 1) * HOUR });
+  store.sales.savePost({ ...base, postId: "other", itemId: 2841, itemKey: "2841", quantity: 1, deposit: 9999, atMs: now - DAYMS }); // another item
+  store.sales.savePost({ ...base, postId: "elsewhere", house: 110, quantity: 1, deposit: 9999, atMs: now - DAYMS }); // another house
+  store.sales.saveMailRead("acc", [0, 1, 2].map((i) => ({
+    account: "acc", character: "Hero", kind: "sold" as const, itemName: "Copper Bar", count: 1, money: 1_900_000, sentMs: now - DAYMS + i * HOUR, house: 113,
+    itemId: 2840, link: null, other: null, bid: null, buyout: 2_000_000, deposit: null, cut: 100_000, invoice: true, firstSeenMs: now - DAYMS + i * HOUR,
+  })));
+  const r: any = await findFlips(deps, { house: 113 });
+  assert.equal(r.flips.length, 1);
+  assert.equal(r.flips[0].variant, "bonus 12742");
+  assert.equal(r.flips[0].deposit_per_unit, fmt.money(400));
+  assert.ok(!r.flips[0].flags.includes("no_deposit_data"));
 });
