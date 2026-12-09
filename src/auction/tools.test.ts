@@ -186,7 +186,7 @@ test("find_auction_deals skips short history and says so, then finds a deal with
   const r: any = await findAuctionDeals(deps, { house: 113 });
   assert.equal(r.skipped_short_history, 1);
   assert.deepEqual(r.deals, []);
-  assert.match(r.note, /not enough history yet \(need 120 hours\)/);
+  assert.match(r.note, /not enough history yet: an item must be listed in 120 hourly snapshots of the last 7 days \(min_hours\)/);
   const r2: any = await findAuctionDeals(deps, { house: 113, min_hours: 0, flip: true });
   assert.equal(r2.deals.length, 1);
   assert.equal(r2.deals[0].name, "Copper Bar");
@@ -310,7 +310,7 @@ test("get_auction_houses names each house's ruleset where it is confirmed", asyn
   assert.equal(house(113)?.ruleset, "unconfirmed");
 });
 
-test("find_auction_deals now needs 120 hours by default", async () => {
+test("find_auction_deals by default needs the item listed in 120 hourly snapshots of the last 7 days", async () => {
   const { deps, store } = setup();
   const now = Date.now();
   const mk = (low: number) => ({
@@ -322,7 +322,7 @@ test("find_auction_deals now needs 120 hours by default", async () => {
   const r: any = await findAuctionDeals(deps, { house: 113 });
   assert.equal(r.skipped_short_history, 1);
   assert.deepEqual(r.deals, []);
-  assert.match(r.note, /need 120 hours/);
+  assert.match(r.note, /listed in 120 hourly snapshots of the last 7 days/);
   const day: any = await findAuctionDeals(deps, { house: 113, min_hours: 24 });
   assert.equal(day.skipped_short_history, 0);
   assert.equal(day.deals.length, 1);

@@ -208,7 +208,10 @@ function recentSkips(store: AuctionStore): { scan_id: string; reason: string; at
 const DAY = 86_400_000;
 /** Snapshots come hourly, so a day of them gives a usable 7-day median baseline (find_auction_snipes' median cap). */
 const DEAL_MIN_HOURS = 24;
-/** find_auction_deals' default history: about five days, so a 7-day median is not a day or two of a falling market. */
+/**
+ * find_auction_deals' default min_hours: the item must be listed in 120 of the hourly snapshots of the last 7 days (about
+ * 5 of 7 days' hours), so a 7-day median is not a day or two of a falling market. It counts snapshots, not distinct days.
+ */
 const DEALS_DEFAULT_MIN_HOURS = 120;
 
 export interface HouseArgs {
@@ -505,7 +508,7 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
   const notes: string[] = [];
   if (flip) notes.push(SELLS_NOTE);
   if (deals.length === 0 && ladders.size > 0 && skipped === ladders.size) {
-    notes.push(`not enough history yet (need ${minHours} hours)`);
+    notes.push(`not enough history yet: an item must be listed in ${minHours} hourly snapshots of the last 7 days (min_hours)`);
   }
   if (notes.length) out.note = flip && notes.length === 1 ? notes[0] : notes.join(" ");
   return out;
@@ -1155,10 +1158,10 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
 
   tool(
     "find_auction_deals",
-    "Find items currently listed well below their 7-day median price. Each item shows its cheapest qualifying step (price, quantity at that price, how many deeper steps also qualify). With flip=true, also shows resale value after the 5% cut, profit each, supply below resale, and price stability. Items with too little history are skipped. " + TREND_DESCRIPTION + " " + SELLS_DESCRIPTION,
+    "Find items currently listed well below their 7-day median price. Each item shows its cheapest qualifying step (price, quantity at that price, how many deeper steps also qualify). With flip=true, also shows resale value after the 5% cut, profit each, supply below resale, and price stability. Items listed in fewer than min_hours of the hourly snapshots of the last 7 days are skipped. " + TREND_DESCRIPTION + " " + SELLS_DESCRIPTION,
     {
       threshold: z.number().min(0).max(1).optional().describe("Minimum discount vs the 7-day median (default 0.30)"),
-      min_hours: z.number().int().min(0).optional().describe(`Minimum hours of price history, one per hourly snapshot (default ${DEALS_DEFAULT_MIN_HOURS}, about five days)`),
+      min_hours: z.number().int().min(0).optional().describe(`Minimum hourly snapshots the item was listed in over the last 7 days (default ${DEALS_DEFAULT_MIN_HOURS}, so it must be listed in about 5 of 7 days' hours)`),
       max_price_copper: z.number().int().min(0).optional().describe("Per-unit price cap in copper"),
       flip: z.boolean().optional().describe("Show resale profit after the auction house cut"),
       limit: z.number().int().min(1).optional().describe("Max deals (default 20)"),

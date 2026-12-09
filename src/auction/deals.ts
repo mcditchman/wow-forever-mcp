@@ -19,7 +19,7 @@ export interface Deal {
 
 export interface DealOpts {
   threshold: number;
-  /** Hours of price history an item needs (one per hourly snapshot). */
+  /** Hours of price history an item needs: the snapshots it was listed in since the medians' start (one per hourly snapshot, 24 per daily rollup). */
   minHours: number;
   /** Per-unit price cap in copper. */
   maxPrice?: number;
