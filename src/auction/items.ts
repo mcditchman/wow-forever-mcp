@@ -126,7 +126,8 @@ export class ItemNames {
     if (this.knownMissing(itemId)) return Promise.resolve(undefined);
     let p = this.fetching.get(itemId);
     if (!p) {
-      p = this.api.get(`/data/wow/item/${itemId}`, "static").then(
+      const path = `/data/wow/item/${itemId}`;
+      p = this.api.get(path, "static").then(
         (r) => {
           const name = typeof r?.name === "string" ? r.name : r?.name?.en_US;
           const facts: ItemFacts = {
@@ -145,8 +146,8 @@ export class ItemNames {
           return facts;
         },
         (e) => {
-          // An item with a cached name keeps it; only a nameless one is marked.
-          if (e instanceof BlizzardApiError && e.status === 404 && !this.diskEntry(itemId)) {
+          // Only the item endpoint's own 404 says the item is missing (not one from /token); a cached name is kept.
+          if (e instanceof BlizzardApiError && e.status === 404 && e.path === path && !this.diskEntry(itemId)) {
             this.loadDisk()[String(itemId)] = { missingAt: Date.now() };
             this.writeDisk();
           }
