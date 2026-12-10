@@ -31,7 +31,7 @@ import { registerSalesTools, sellsFor, SELLS_DESCRIPTION, SELLS_NOTE } from "./s
 import type { ItemNames } from "./items.js";
 import type { RecipeBook } from "./recipes.js";
 import { LAST_SKIPS, changedSaveFiles, findSaveFiles, importGameScans } from "./gameImport.js";
-import type { AuctionStore, CheapestOverlay, PriceSource } from "./store.js";
+import type { AuctionStore, CheapestOverlay, PriceSource, SeriesPoint } from "./store.js";
 import { LEFT_LABEL } from "./leftAh.js";
 import {
   bonusSetsMatching,
@@ -640,6 +640,10 @@ export interface FlipsArgs extends HouseArgs {
   max_supply_growth?: number;
   min_discount?: number;
   sales_adjust?: number;
+  max_spike_ratio?: number;
+  spike_baseline_days?: number;
+  min_sold_count?: number;
+  competing_band?: number;
   limit?: number;
   include_rejected?: boolean;
 }
@@ -658,10 +662,10 @@ function flipParams(a: FlipsArgs): FlipParams {
     maxSupplyGrowth: a.max_supply_growth ?? d.maxSupplyGrowth,
     minDiscount: a.min_discount ?? d.minDiscount,
     salesAdjust: a.sales_adjust ?? d.salesAdjust,
-    maxSpikeRatio: d.maxSpikeRatio,
-    spikeBaselineDays: d.spikeBaselineDays,
-    minSoldCount: d.minSoldCount,
-    competingBand: d.competingBand,
+    maxSpikeRatio: a.max_spike_ratio ?? d.maxSpikeRatio,
+    spikeBaselineDays: a.spike_baseline_days ?? d.spikeBaselineDays,
+    minSoldCount: a.min_sold_count ?? d.minSoldCount,
+    competingBand: a.competing_band ?? d.competingBand,
   };
 }
 
@@ -694,6 +698,43 @@ const isFlip = (r: Flip | Rejection): r is Flip => !("reason" in r);
 const FLIP_SERIES_DAYS = 7;
 /** Screened-out keys evaluated in full per step while filling the shown rejections. */
 const REJECTED_BATCH = 200;
+
+/**
+ * Full FlipInputs of the keys, one read per window over all of them: the 7-day series (read here unless `series` is
+ * given, as evaluateCandidates does for its screen), the 7- and 30-day medians, and the probably-sold auctions of the
+ * last 30 UTC days (the anchor's day and the 29 before). `sells` is null: the caller adds it.
+ */
+export function buildFlipInputs(
+  deps: AuctionDeps,
+  house: number,
+  keys: string[],
+  ladders: Map<string, LadderStep[]>,
+  anchorMs: number,
+  blizzard?: Map<string, LadderStep[]>,
+  series?: Map<string, SeriesPoint[]>,
+): Map<string, FlipInput> {
+  const { store } = deps;
+  const all = series ?? store.baselineSeriesFor(house, keys, anchorMs - FLIP_SERIES_DAYS * DAY);
+  const m7 = store.medianSince(house, keys, anchorMs - 7 * DAY);
+  const m30 = store.medianSince(house, keys, anchorMs - 30 * DAY);
+  const sold = store.soldSince(house, keys, Math.floor(anchorMs / DAY) - 29);
+  const out = new Map<string, FlipInput>();
+  for (const key of keys) {
+    out.set(key, {
+      itemKey: key,
+      ladder: ladders.get(key)!,
+      blizzardLadder: blizzard?.get(key),
+      series: (all.get(key) ?? []).filter((pt) => pt.at <= anchorMs),
+      median7d: m7.get(key)?.median ?? null,
+      median30d: m30.get(key)?.median ?? null,
+      historyDays: m30.get(key)?.days ?? 0,
+      sells: null,
+      anchorMs,
+      sold: sold.get(key) ?? { median: null, count: 0 },
+    });
+  }
+  return out;
+}
 
 /**
  * Every candidate through evaluateFlip, reading the costly 7- and 30-day medians only where they matter: keys the
@@ -732,20 +773,9 @@ async function evaluateCandidates(
   const inputs = new Map<string, FlipInput>();
   /** Full inputs of the keys (one medianSince per window over all of them) and their evaluation without sales. */
   const evaluate = (ks: string[]): Rejection[] => {
-    const m7 = store.medianSince(house, ks, anchorMs - 7 * DAY);
-    const m30 = store.medianSince(house, ks, anchorMs - 30 * DAY);
+    const built = buildFlipInputs(deps, house, ks, ladders, anchorMs, blizzard, series);
     return ks.map((key) => {
-      const input: FlipInput = {
-        itemKey: key,
-        ladder: ladders.get(key)!,
-        blizzardLadder: blizzard?.get(key),
-        series: seriesOf(key),
-        median7d: m7.get(key)?.median ?? null,
-        median30d: m30.get(key)?.median ?? null,
-        historyDays: m30.get(key)?.days ?? 0,
-        sells: null,
-        anchorMs,
-      };
+      const input = built.get(key)!;
       inputs.set(key, input);
       return evaluateFlip(input, p) as Rejection; // without sales, every key is rejected
     });
@@ -804,7 +834,7 @@ function depositsPerUnit(store: AuctionStore, house: number, keys: string[]): Ma
   return out;
 }
 
-const MONEY_NUMBERS = new Set(["cheapest", "relist_cap", "cost_1", "profit_1"]);
+const MONEY_NUMBERS = new Set(["cheapest", "relist_cap", "cost_1", "profit_1", "sold_median_30d"]);
 const PERCENT_NUMBERS = new Set(["change_3d", "change_5d"]);
 
 /** A rejection's numbers, formatted like the flips: money, +12% changes, ×2.4 growth, the discount of the cheapest vs the cap. */
@@ -828,6 +858,7 @@ function flipRow(
   sells: Sells | null | undefined,
   vendorSell: number | undefined,
   deposit: number | undefined,
+  unknownVariant: boolean,
 ): Record<string, unknown> {
   const t = f.trend;
   return {
@@ -844,9 +875,13 @@ function flipRow(
     supply: { now: round(t.supplyNow, 1), three_days_ago: round(t.supply3dAgo, 1), growth: growthText(t.supplyGrowth) },
     medians: { recent_48h: moneyOrNull(f.recent48h), d7: moneyOrNull(f.median7d), d30: moneyOrNull(f.median30d) },
     history_days: f.historyDays,
+    spike_ratio: f.spikeRatio === null ? null : round(f.spikeRatio, 2),
+    sold_median_30d: moneyOrNull(f.soldMedian30d),
+    sold_count_30d: f.soldCount30d,
+    competing_units: f.competingUnits,
     ...(vendorSell !== undefined ? { vendor_sell_price: money(vendorSell) } : {}),
     ...(deposit !== undefined ? { deposit_per_unit: money(deposit) } : {}),
-    flags: deposit === undefined ? [...f.flags, "no_deposit_data"] : f.flags,
+    flags: [...f.flags, ...(unknownVariant ? ["unknown_variant"] : []), ...(deposit === undefined ? ["no_deposit_data"] : [])],
   };
 }
 
@@ -880,10 +915,14 @@ export async function findFlips(deps: AuctionDeps, args: FlipsArgs): Promise<unk
   };
   const deposits = depositsPerUnit(store, house.id, top.map((f) => f.itemKey));
   const vendorSell = await items.sellPrices([...new Set(top.map((f) => itemIdOf(f.itemKey)))]); // undefined leaves the field out
-  const rows = top.map((f) => flipRow(f, head(f.itemKey), sells.get(f.itemKey), vendorSell.get(itemIdOf(f.itemKey)), deposits.get(f.itemKey)));
+  // A bonus set the suffix catalog lacks: the variant shows as "bonus N" and its stats are unknown.
+  const unknownVariant = (key: string) => key.includes(":") && !suffixes.has(key.slice(key.indexOf(":") + 1));
+  const rows = top.map((f) =>
+    flipRow(f, head(f.itemKey), sells.get(f.itemKey), vendorSell.get(itemIdOf(f.itemKey)), deposits.get(f.itemKey), unknownVariant(f.itemKey)),
+  );
   const notes = [
     "profit_total = units × relist_at after the 5% AH cut − total_cost; it leaves out the AH deposit, which is refunded when the item sells (vendor_sell_price, and deposit_per_unit from your own posts, show what it is based on). relist_at and profit are whole copper.",
-    `days_to_sell = units ÷ sells_per_day.adjusted; sales_adjust (${p.salesAdjust}) multiplies the market rate only, because cancels count as market sales; your own record's rate is used as is.`,
+    `days_to_sell = (units + competing_units) ÷ sells_per_day.adjusted: the competing units are the listings priced within ${Math.round(p.competingBand * 100)}% above your relist (competing_band), which sell before yours do; sales_adjust (${p.salesAdjust}) multiplies the market rate only, because cancels count as market sales; your own record's rate is used as is.`,
     "Trend changes compare 24-hour median windows (find_price_movers uses shorter windows, so its numbers differ).",
     SELLS_NOTE,
   ];
@@ -903,6 +942,10 @@ export async function findFlips(deps: AuctionDeps, args: FlipsArgs): Promise<unk
       max_supply_growth: p.maxSupplyGrowth,
       min_discount: p.minDiscount,
       sales_adjust: p.salesAdjust,
+      max_spike_ratio: p.maxSpikeRatio,
+      spike_baseline_days: p.spikeBaselineDays,
+      min_sold_count: p.minSoldCount,
+      competing_band: p.competingBand,
       limit,
     },
     flips: rows,
@@ -1206,7 +1249,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
   const d = FLIP_DEFAULTS;
   tool(
     "find_flips",
-    "Find flips that make money now: items listed well below a recent resale price that are not falling, not flooding with new supply, and have enough history. Each flip has a buy plan (the cheapest units, which you must buy out so nobody undercuts you: steps, units, total cost), the relist price (the lower of the median from 54 to 6 hours ago and the 7-day median, and which one), total and per-unit profit after the 5% AH cut (the deposit is refunded on sale, so it is left out), ROI, days to sell, sells per day (raw and adjusted), the 1/3/5-day change of the 24-hour median, supply now vs 3 days ago, medians, history days, the vendor sell price, your deposit per unit when the addon recorded you posting it, and flags (unknown_quantity, single_listing_market, short_sales_window, no_trend_data: nothing listed 3 days ago so change_3d or supply_growth is unknown and the falling and flooding gates had no evidence, no_deposit_data). Ranked by profit per day of waiting. Days to sell use the market sells per_day times sales_adjust, because the market figure counts cancels as sales (its share counts cancels too, so it cannot correct this); your own record's rate is used as is. include_rejected also lists rejected candidates with the reason (short_history, falling, supply_flooding, no_discount, no_sales_data, over_budget, too_slow, low_profit) and the numbers behind it. " + SELLS_DESCRIPTION,
+    "Find flips that make money now: items listed well below a recent resale price that are not falling, not flooding with new supply, not a price spike, and have enough history. Each flip has a buy plan (the cheapest units, which you must buy out so nobody undercuts you: steps, units, total cost), the relist price (the lower of the median from 54 to 6 hours ago and the 7-day median, and relist_basis, which one; in a single-listing market it is also capped at the median price its probably-sold auctions fetched over 30 days, basis sold_30d), total and per-unit profit after the 5% AH cut (the deposit is refunded on sale, so it is left out), ROI, days to sell (counting competing_units: listings priced just above your relist that sell first), sells per day (raw and adjusted), the 1/3/5-day change of the 24-hour median, supply now vs 3 days ago (the trend leaves out the listings you would buy, so a discount does not read as a fall), medians, history days, spike_ratio (relist price ÷ 30-day median), sold_median_30d and sold_count_30d (auctions recorded as probably sold), the vendor sell price, your deposit per unit when the addon recorded you posting it, and flags (unknown_quantity, single_listing_market, short_sales_window, no_trend_data: nothing listed 3 days ago so change_3d or supply_growth is unknown and the falling and flooding gates had no evidence, no_30d_baseline: too little history for the spike check, trend_from_previous_window: every listing is a buy target so the trend uses the previous 24 hours, unknown_variant: the suffix catalog lacks this bonus set, no_deposit_data). Ranked by profit per day of waiting. Days to sell use the market sells per_day times sales_adjust, because the market figure counts cancels as sales (its share counts cancels too, so it cannot correct this); your own record's rate is used as is. include_rejected also lists rejected candidates with the reason (short_history, falling, supply_flooding, spike, no_sale_evidence: a single-listing market with too few recorded sales, no_discount, no_sales_data, over_budget, too_slow, low_profit) and the numbers behind it. " + SELLS_DESCRIPTION,
     {
       budget_copper: z.number().int().min(0).optional().describe("Most copper to spend on one item's buy plan (default: no cap)"),
       min_profit_copper: z.number().int().min(0).optional().describe(`Minimum total profit of the buy plan after the cut, copper (default ${d.minProfit}, ${fmt.money(d.minProfit)})`),
@@ -1217,6 +1260,10 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
       max_supply_growth: z.number().min(0).optional().describe(`Reject if the quantity listed grew more than this multiple vs 3 days ago, with at least 5 listed now (default ${d.maxSupplyGrowth.toFixed(1)})`),
       min_discount: z.number().min(0).max(1).optional().describe(`The cheapest listing must be at least this far below the relist price (default ${d.minDiscount})`),
       sales_adjust: z.number().min(0).optional().describe(`Multiplier on the market sells per_day, which counts cancels as sales (default ${d.salesAdjust}); your own record is used as is`),
+      max_spike_ratio: z.number().min(0).optional().describe(`Reject if the relist price is more than this multiple of the 30-day median (default ${d.maxSpikeRatio}); not judged with fewer than spike_baseline_days of history`),
+      spike_baseline_days: z.number().int().min(0).optional().describe(`Distinct days of history needed before the spike check applies (default ${d.spikeBaselineDays})`),
+      min_sold_count: z.number().int().min(0).optional().describe(`Single-listing markets need this many probably-sold auctions in 30 days, else no_sale_evidence (default ${d.minSoldCount})`),
+      competing_band: z.number().min(0).optional().describe(`Listings priced up to this far above your relist count as competing units that sell before yours (default ${d.competingBand})`),
       limit: z.number().int().min(1).optional().describe(`Max flips (default ${FLIPS_DEFAULT_LIMIT})`),
       include_rejected: z.boolean().optional().describe(`Also return rejected candidates (up to ${MAX_REJECTED}, most discounted first) with the reason`),
       ...houseShape,

@@ -25,6 +25,7 @@ import {
 } from "./tools.js";
 import { ItemNames } from "./items.js";
 import { FLIP_DEFAULTS } from "./flips.js";
+import { mergeSuffixes } from "./suffixes.js";
 import { FLOOD_MIN_QUANTITY } from "./trend.js";
 
 const SELLS_NOTE = "sells: yours = your own AH record; market = left the AH: an estimate. Cancels count in it, and listings bought within an hour of posting don't.";
@@ -1199,4 +1200,97 @@ test("find_flips finds your deposit for a suffix variant from posts of the plain
   assert.equal(r.flips[0].variant, "bonus 12742");
   assert.equal(r.flips[0].deposit_per_unit, fmt.money(400));
   assert.ok(!r.flips[0].flags.includes("no_deposit_data"));
+});
+
+/** Early leavers of `key` on house 113 `daysAgo` days back: `auctions` probably-sold auctions at `price`, recorded through saveLeftInterval. */
+function seedSold(store: AuctionStore, key: string, price: number, auctions: number, daysAgo = 2) {
+  const at = Date.now() - daysAgo * DAYMS;
+  store.saveLeftInterval(113, "commodities", at, [], "first");
+  const comparison = {
+    gapS: 3600,
+    perKey: new Map([[key, { earlyQty: auctions, earlyListings: auctions, earlyCheapQty: 0, lateQty: 0, lateListings: 0, partialQty: 0, prevQty: 0 }]]),
+    check: new Map(),
+    sold: new Map([[key, new Map([[price, { qty: auctions, auctions }]])]]),
+  };
+  store.saveLeftInterval(113, "commodities", at + HOUR, [], comparison as any);
+}
+
+/** Your record on house 113: three sold mails of item 2840 (1.5 a day over 2 days). */
+function seedYourSales(store: AuctionStore) {
+  const now = Date.now();
+  store.sales.saveMailRead("acc", [0, 1, 2].map((i) => ({
+    account: "acc", character: "Hero", kind: "sold" as const, itemName: "Copper Bar", count: 1, money: 1_900_000, sentMs: now - DAYMS + i * HOUR, house: 113,
+    itemId: 2840, link: null, other: null, bid: null, buyout: 2_000_000, deposit: null, cut: 100_000, invoice: true, firstSeenMs: now - DAYMS + i * HOUR,
+  })));
+}
+
+test("find_flips shows spike_ratio, sold figures and competing_units on a flip", async () => {
+  const { deps, store } = setup();
+  hourlySeries(store, 20 * 24, () => 2_000_000, [[1_000_000, 1], [2_000_000, 9]]);
+  seedYourSales(store);
+  seedSold(store, "2840", 1_900_000, 3);
+  const r: any = await findFlips(deps, { house: 113, max_days_to_sell: 7, max_spike_ratio: 1.2, spike_baseline_days: 10, min_sold_count: 3, competing_band: 0.2 });
+  assert.equal(r.flips.length, 1);
+  const f = r.flips[0];
+  assert.equal(f.spike_ratio, 1);
+  assert.equal(f.sold_median_30d, fmt.money(1_900_000));
+  assert.equal(f.sold_count_30d, 3);
+  assert.equal(f.competing_units, 9);
+  assert.ok(!f.flags.includes("no_30d_baseline"));
+  assert.equal(r.params.max_spike_ratio, 1.2);
+  assert.equal(r.params.spike_baseline_days, 10);
+  assert.equal(r.params.min_sold_count, 3);
+  assert.equal(r.params.competing_band, 0.2);
+  const d: any = await findFlips(deps, { house: 113, max_days_to_sell: 7 });
+  assert.equal(d.params.max_spike_ratio, 1.5);
+  assert.equal(d.params.spike_baseline_days, 14);
+  assert.equal(d.params.min_sold_count, 2);
+  assert.equal(d.params.competing_band, 0.1);
+  assert.match(d.note, /competing/);
+});
+
+test("find_flips relists a single-listing item at its recorded sale price", async () => {
+  const { deps, store } = setup();
+  hourlySeries(store, 20 * 24, () => 2_000_000, [[1_000_000, 1]], 1);
+  seedYourSales(store);
+  seedSold(store, "2840", 1_500_000, 1, 3);
+  seedSold(store, "2840", 1_500_000, 1, 2);
+  const r: any = await findFlips(deps, { house: 113, max_days_to_sell: 7 });
+  assert.equal(r.flips.length, 1);
+  assert.equal(r.flips[0].relist_basis, "sold_30d");
+  assert.equal(r.flips[0].relist_at, fmt.money(1_500_000));
+  assert.equal(r.flips[0].sold_count_30d, 2);
+  assert.ok(r.flips[0].flags.includes("single_listing_market"));
+});
+
+test("find_flips flags unknown_variant for a bonus set the suffix catalog lacks", async () => {
+  const { deps, store } = setup();
+  mergeSuffixes(store, { "12718": { name: "of the Defender", stats: { Stamina: 5 } } });
+  const ladder: [number, number][] = [[1_000_000, 1], [2_000_000, 9]];
+  hourlyItems(store, 7 * 24, [
+    { key: "2840:13023", median: () => 2_000_000, lastLadder: ladder },
+    { key: "2840:12718", median: () => 2_000_000, lastLadder: ladder },
+    { key: "2840", median: () => 2_000_000, lastLadder: ladder },
+  ]);
+  seedYourSales(store);
+  const r: any = await findFlips(deps, { house: 113, max_days_to_sell: 7 });
+  assert.equal(r.flips.length, 3);
+  const by = (v: string | undefined) => r.flips.find((f: any) => f.variant === v);
+  assert.equal(by("bonus 13023").flags.includes("unknown_variant"), true);
+  assert.equal(by("of the Defender (Stamina)")?.flags.includes("unknown_variant"), false);
+  assert.equal(by(undefined).flags.includes("unknown_variant"), false);
+});
+
+test("find_flips rejects a spike with include_rejected", async () => {
+  const { deps, store } = setup();
+  // 1,000,000 until six days ago, 2,000,000 since: the cap is twice the 30-day median.
+  hourlySeries(store, 20 * 24, (h) => (h >= 6 * 24 ? 1_000_000 : 2_000_000), [[1_000_000, 1], [2_000_000, 9]]);
+  seedYourSales(store);
+  const r: any = await findFlips(deps, { house: 113, include_rejected: true, max_days_to_sell: 7 });
+  assert.deepEqual(r.flips, []);
+  assert.equal(r.rejected[0].reason, "spike");
+  assert.ok(r.rejected[0].key_numbers.spike_ratio > 1.5);
+  assert.equal(r.rejected[0].key_numbers.sold_count_30d, 0);
+  const loose: any = await findFlips(deps, { house: 113, max_spike_ratio: 3, max_days_to_sell: 7 });
+  assert.equal(loose.flips.length, 1);
 });
