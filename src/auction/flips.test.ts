@@ -400,6 +400,10 @@ test("trend_from_previous_window: flagged when every listing is under the cutoff
   const kept = flip(evaluateFlip(input({ ladder: ladder([600, 2], [990, 1]) }), P));
   assert.deepEqual(kept.flags, []);
   assert.ok(Math.abs(kept.trend.change1d! - (990 / 1000 - 1)) < 1e-9);
+  // The falling check says where its "now" came from, only when it is the previous window.
+  const falling = (l: LadderStep[]) => checkFlip(input({ ladder: l }), P).checks.find((c) => c.gate === "falling")!.values;
+  assert.equal(falling(ladder([600, 2])).trend_from_previous_window, 1);
+  assert.ok(!("trend_from_previous_window" in falling(ladder([600, 2], [990, 1]))));
 });
 
 test("rejection order: spike after supply_flooding and before no_sale_evidence and no_discount", () => {
@@ -636,7 +640,7 @@ const GATES: RejectReason[] = [
 ];
 /** The value names of each gate's check (output names, limits included). */
 const GATE_VALUES: Record<RejectReason, string[]> = {
-  short_history: ["history_days", "min_history_days"],
+  short_history: ["history_days", "min_history_days", "relist_cap"],
   falling: ["change_3d", "max_drop_3d", "change_5d", "max_drop_5d"],
   supply_flooding: ["supply_growth", "quantity_latest", "max_supply_growth"],
   spike: ["spike_ratio", "relist_cap", "median_30d", "max_spike_ratio"],
@@ -776,7 +780,7 @@ test("checkFlip: every gate is listed once, in the rejection order", () => {
   }
   // The limits are the parameters.
   const { checks } = checkFlip(input(), { ...P, budget: 5000 });
-  assert.deepEqual(checkOf(checks, "short_history").values, { history_days: 20, min_history_days: 5 });
+  assert.deepEqual(checkOf(checks, "short_history").values, { history_days: 20, min_history_days: 5, relist_cap: 1000 });
   assert.deepEqual(checkOf(checks, "falling").values, { change_3d: 0, max_drop_3d: 0.2, change_5d: 0, max_drop_5d: 0.2 });
   assert.deepEqual(checkOf(checks, "supply_flooding").values, { supply_growth: 1, quantity_latest: 10, max_supply_growth: 2 });
   assert.deepEqual(checkOf(checks, "spike").values, { spike_ratio: 1000 / 1200, relist_cap: 1000, median_30d: 1200, max_spike_ratio: 1.5 });
@@ -813,7 +817,8 @@ test("checkFlip: gates after a failure are still computed where they can be", ()
 
   // No cap: the gates that need it are not computed (fail, null value); the others are.
   const noCap = checkFlip(input({ series: [], median7d: null }), P).checks;
-  assert.deepEqual(checkOf(noCap, "short_history"), { gate: "short_history", pass: false, values: { history_days: 20, min_history_days: 5 } });
+  // Enough history days but no cap: relist_cap null explains the failure.
+  assert.deepEqual(checkOf(noCap, "short_history"), { gate: "short_history", pass: false, values: { history_days: 20, min_history_days: 5, relist_cap: null } });
   for (const gate of ["spike", "no_discount", "over_budget", "too_slow", "low_profit"] as const) assert.equal(checkOf(noCap, gate).pass, false, gate);
   assert.equal(checkOf(noCap, "spike").values.spike_ratio, null);
   assert.equal(checkOf(noCap, "no_discount").values.relist_cap, null);

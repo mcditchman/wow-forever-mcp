@@ -181,6 +181,9 @@ function avgQuantity7d(series: SeriesPoint[], anchorMs: number): number | null {
   return xs.length ? xs.reduce((a, pt) => a + pt.quantity, 0) / xs.length : null;
 }
 
+/** The gates that read the buy plan; a rejection by one of them carries the 1-unit plan's numbers. */
+const PLAN_GATES = new Set<RejectReason>(["over_budget", "too_slow", "low_profit"]);
+
 export function evaluateFlip(input: FlipInput, p: FlipParams): Flip | Rejection {
   return checkFlip(input, p).result;
 }
@@ -254,13 +257,21 @@ export function checkFlip(input: FlipInput, p: FlipParams): { result: Flip | Rej
   const checks: FlipCheck[] = [
     {
       gate: "short_history",
+      // Also fails with no relist cap (nothing 6-54 hours back and no 7-day median): relist_cap null says so.
       pass: !isShortHistory(historyDays, p) && cap !== null,
-      values: { history_days: historyDays, min_history_days: p.minHistoryDays },
+      values: { history_days: historyDays, min_history_days: p.minHistoryDays, relist_cap: cap },
     },
     {
       gate: "falling",
       pass: !isFalling(trend, p),
-      values: { change_3d: trend.change3d, max_drop_3d: p.maxDrop3d, change_5d: trend.change5d, max_drop_5d: p.maxDrop5d },
+      values: {
+        change_3d: trend.change3d,
+        max_drop_3d: p.maxDrop3d,
+        change_5d: trend.change5d,
+        max_drop_5d: p.maxDrop5d,
+        // Values are numbers: 1 marks a "now" taken from the previous 24 hours (every listing is at or below the cutoff).
+        ...(trend.trendFromPreviousWindow ? { trend_from_previous_window: 1 } : {}),
+      },
     },
     {
       gate: "supply_flooding",
@@ -366,7 +377,6 @@ export function checkFlip(input: FlipInput, p: FlipParams): { result: Flip | Rej
   return { result: flip, checks };
 }
 
-const PLAN_GATES = new Set<RejectReason>(["over_budget", "too_slow", "low_profit"]);
 
 const median = (xs: number[]): number | null => {
   if (xs.length === 0) return null;

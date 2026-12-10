@@ -14,6 +14,7 @@ import {
   findFlips,
   findPriceMovers,
   findGearBySuffix,
+  formatCheckValues,
   gameImporter,
   getItemPrices,
   getPriceHistory,
@@ -1434,6 +1435,12 @@ test("compact rows print falling limits as percents, and a no_sales_data row sho
   const n: any = await findFlips(none.deps, { house: 113, include_rejected: true });
   assert.equal(n.rejected[0].reason, "no_sales_data");
   assert.equal(n.rejected[0].per_day, null);
+  // A no_sale_evidence row leaves out the 7-day mean listed (context, not the decision).
+  const single = setup();
+  hourlySeries(single.store, 7 * 24, () => 2_000_000, [[1_000_000, 1]], 1);
+  const s: any = await findFlips(single.deps, { house: 113, include_rejected: true });
+  assert.equal(s.rejected[0].reason, "no_sale_evidence");
+  assert.deepEqual(Object.keys(s.rejected[0]), ["name", "id", "reason", "discount", "sold_count_30d", "min_sold_count"]);
 });
 
 test("rejected_limit caps the rejected list; compact defaults to 25, full to 100", async () => {
@@ -1512,6 +1519,15 @@ test("compact output of a large call stays near the measured size (37.9 KB bound
   assert.ok(size < 37_900, `${size} bytes`);
 });
 
+test("formatCheckValues prints supply growth and its limit alike", () => {
+  assert.deepEqual(formatCheckValues({ supply_growth: 2.44, quantity_latest: 6, max_supply_growth: 2 }), {
+    supply_growth: "×2.4",
+    quantity_latest: 6,
+    max_supply_growth: "×2.0",
+  });
+  assert.deepEqual(formatCheckValues({ history_days: 3, min_history_days: 5, relist_cap: null }), { history_days: 3, min_history_days: 5, relist_cap: null });
+});
+
 test("items: every check of a named item, pass or fail", async () => {
   const { deps, store } = setup();
   hourlySeries(store, 7 * 24, (h) => (h >= 120 ? 1000 : Math.round(600 + (400 * h) / 120)), [[400, 1], [700, 9]]);
@@ -1537,7 +1553,9 @@ test("items: a flip by id gives its row and all checks passing", async () => {
   const r: any = await findFlips(deps, { house: 113, items: [2840], max_days_to_sell: 7 });
   const e = r.items[0];
   assert.equal(e.result, "flip");
-  assert.equal(e.flip.name, "Copper Bar");
+  assert.equal(e.name, "Copper Bar");
+  // The entry head names the item; the flip row does not repeat it.
+  for (const k of ["name", "id", "variant"]) assert.ok(!(k in e.flip), k);
   assert.equal(e.flip.relist_at, fmt.money(1_999_999));
   assert.ok(e.flip.buy.steps.length >= 1);
   assert.equal(e.checks.length, 10);

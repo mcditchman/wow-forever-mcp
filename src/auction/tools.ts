@@ -872,14 +872,14 @@ const PERCENT_NUMBERS = new Set(["change_3d", "change_5d"]);
 /** Limits written as a drop: 0.2 prints "-20%". */
 const DROP_LIMITS = new Set(["max_drop_3d", "max_drop_5d"]);
 
-/** One number by its name: money, +12% changes, -20% drop limits, 25% discounts, ×2.4 growth, else rounded to 2. Null stays null. */
+/** One number by its name: money, +12% changes, -20% drop limits, 25% discounts, ×2.4 growth (and its limit), else rounded to 2. Null stays null. */
 function formatNumber(key: string, v: number | null): string | number | null {
   if (v === null) return null;
   if (MONEY_CHECK_VALUES.has(key)) return money(v) ?? null;
   if (PERCENT_NUMBERS.has(key)) return signed(v);
   if (DROP_LIMITS.has(key)) return `-${Math.round(v * 100)}%`;
   if (key === "min_discount") return `${Math.round(v * 100)}%`;
-  if (key === "supply_growth") return growthText(v);
+  if (key === "supply_growth" || key === "max_supply_growth") return growthText(v);
   return round(v, 2);
 }
 
@@ -896,9 +896,20 @@ function keyNumbers(r: Rejection): Record<string, string | number | null> {
   return { discount: discountText(r.discount), ...formatCheckValues(r.numbers) };
 }
 
+/** Check values a compact rejected row leaves out: context for the gate, not what it was decided on. */
+const COMPACT_OMITTED = new Set(["avg_quantity_7d"]);
+
+/** A bonus set the suffix catalog lacks: the variant shows as "bonus N" and its stats are unknown. */
+const isUnknownVariant = (key: string, suffixes: SuffixTable) => key.includes(":") && !suffixes.has(key.slice(key.indexOf(":") + 1));
+
+/** The name, id and (for a suffix key) variant that head every find_flips row and entry. */
+function rowHead(names: Map<number, string>, suffixes: SuffixTable, id: number, key?: string) {
+  return { name: names.get(id) ?? `item ${id}`, id, ...(key?.includes(":") ? { variant: variantLabel(key, suffixes) } : {}) };
+}
+
 /** Compact rejected row: the discount and the failing check's values (what the reason was decided on). */
 function compactRejection(r: Rejection): Record<string, string | number | null> {
-  const { avg_quantity_7d: _unused, ...values } = r.check.values;
+  const values = Object.fromEntries(Object.entries(r.check.values).filter(([k]) => !COMPACT_OMITTED.has(k)));
   return { reason: r.reason, discount: discountText(r.discount), ...formatCheckValues(values) };
 }
 
@@ -912,12 +923,14 @@ function flipRow(
   compact: boolean,
 ): Record<string, unknown> {
   const t = f.trend;
-  const steps: (string | { price: string | undefined; qty: number })[] = f.steps.map((s) => ({ price: money(s.price), qty: s.qty }));
-  if (compact && f.steps.length > COMPACT_STEPS) {
-    const rest = f.steps.slice(COMPACT_STEPS);
-    steps.length = COMPACT_STEPS;
-    steps.push(`+${rest.length} more steps, ${rest.reduce((n, x) => n + x.qty, 0)} units, up to ${money(rest[rest.length - 1].price)}`);
-  }
+  const stepOut = (s: Flip["steps"][number]) => ({ price: money(s.price), qty: s.qty });
+  const rest = compact ? f.steps.slice(COMPACT_STEPS) : [];
+  const steps: (string | ReturnType<typeof stepOut>)[] = rest.length === 0
+    ? f.steps.map(stepOut)
+    : [
+      ...f.steps.slice(0, COMPACT_STEPS).map(stepOut),
+      `+${rest.length} more steps, ${rest.reduce((n, x) => n + x.qty, 0)} units, up to ${money(rest[rest.length - 1].price)}`,
+    ];
   return {
     ...head,
     buy: { units: f.units, steps, total_cost: money(f.totalCost) },
@@ -973,12 +986,7 @@ async function checkItems(
   const names = await items.names([...new Set([...per.flatMap((x) => (x ? [x.id] : []))])]);
   const deposits = depositsPerUnit(store, house, flipKeys);
   const vendorSell = await items.sellPrices([...new Set(flipKeys.map(itemIdOf))]);
-  const unknownVariant = (key: string) => key.includes(":") && !suffixes.has(key.slice(key.indexOf(":") + 1));
-  const head = (id: number, key?: string) => ({
-    name: names.get(id) ?? `item ${id}`,
-    id,
-    ...(key?.includes(":") ? { variant: variantLabel(key, suffixes) } : {}),
-  });
+  const head = (id: number, key?: string) => rowHead(names, suffixes, id, key);
   const out: Record<string, unknown>[] = [];
   for (const [n, r] of resolved.entries()) {
     const x = per[n];
@@ -1000,7 +1008,8 @@ async function checkItems(
       const checks = c.checks.map((k) => ({ gate: k.gate, pass: k.pass, ...formatCheckValues(k.values) }));
       const extra = i === 0 ? first : {};
       if (isFlip(c.result)) {
-        const row = flipRow(c.result, head(x.id, key), sells.get(key), vendorSell.get(x.id), deposits.get(key), unknownVariant(key), compact);
+        // The entry head already names the item and variant: the flip row leaves them out.
+        const row = flipRow(c.result, {}, sells.get(key), vendorSell.get(x.id), deposits.get(key), isUnknownVariant(key, suffixes), compact);
         out.push({ ...head(x.id, key), result: "flip", flip: row, checks, ...extra });
       } else {
         out.push({ ...head(x.id, key), result: c.result.reason, checks, ...extra });
@@ -1038,23 +1047,23 @@ function salesRecord(store: AuctionStore, house: number, anchorMs: number, p: Fl
 /** The parameters in effect, echoed in the answer. */
 function paramsOut(p: FlipParams, limit: number, compact: boolean, rejectedLimit: number) {
   return {
-      budget_copper: p.budget ?? null,
-      min_profit_copper: p.minProfit,
-      max_days_to_sell: p.maxDaysToSell,
-      min_history_days: p.minHistoryDays,
-      max_drop_3d: p.maxDrop3d,
-      max_drop_5d: p.maxDrop5d,
-      max_supply_growth: p.maxSupplyGrowth,
-      min_discount: p.minDiscount,
-      sales_adjust: p.salesAdjust,
-      max_spike_ratio: p.maxSpikeRatio,
-      spike_baseline_days: p.spikeBaselineDays,
-      min_sold_count: p.minSoldCount,
-      competing_band: p.competingBand,
-      limit,
-      compact,
-      rejected_limit: rejectedLimit,
-    };
+    budget_copper: p.budget ?? null,
+    min_profit_copper: p.minProfit,
+    max_days_to_sell: p.maxDaysToSell,
+    min_history_days: p.minHistoryDays,
+    max_drop_3d: p.maxDrop3d,
+    max_drop_5d: p.maxDrop5d,
+    max_supply_growth: p.maxSupplyGrowth,
+    min_discount: p.minDiscount,
+    sales_adjust: p.salesAdjust,
+    max_spike_ratio: p.maxSpikeRatio,
+    spike_baseline_days: p.spikeBaselineDays,
+    min_sold_count: p.minSoldCount,
+    competing_band: p.competingBand,
+    limit,
+    compact,
+    rejected_limit: rejectedLimit,
+  };
 }
 
 /**
@@ -1098,16 +1107,11 @@ export async function findFlips(deps: AuctionDeps, args: FlipsArgs): Promise<unk
   const top = rankFlips(flips).slice(0, limit);
   const shown = includeRejected ? topRejections(rejected, rejectedLimit) : [];
   const names = await items.names([...new Set([...top, ...shown].map((x) => itemIdOf(x.itemKey)))]);
-  const head = (key: string) => {
-    const id = itemIdOf(key);
-    return { name: names.get(id) ?? `item ${id}`, id, ...(key.includes(":") ? { variant: variantLabel(key, suffixes) } : {}) };
-  };
+  const head = (key: string) => rowHead(names, suffixes, itemIdOf(key), key);
   const deposits = depositsPerUnit(store, house.id, top.map((f) => f.itemKey));
   const vendorSell = await items.sellPrices([...new Set(top.map((f) => itemIdOf(f.itemKey)))]); // undefined leaves the field out
-  // A bonus set the suffix catalog lacks: the variant shows as "bonus N" and its stats are unknown.
-  const unknownVariant = (key: string) => key.includes(":") && !suffixes.has(key.slice(key.indexOf(":") + 1));
   const rows = top.map((f) =>
-    flipRow(f, head(f.itemKey), sells.get(f.itemKey), vendorSell.get(itemIdOf(f.itemKey)), deposits.get(f.itemKey), unknownVariant(f.itemKey), compact),
+    flipRow(f, head(f.itemKey), sells.get(f.itemKey), vendorSell.get(itemIdOf(f.itemKey)), deposits.get(f.itemKey), isUnknownVariant(f.itemKey, suffixes), compact),
   );
   if (top.length === 0 && !includeRejected && candidates.length > 0) notes.push(`${candidates.length} candidates were rejected; include_rejected shows why.`);
   return {
@@ -1418,7 +1422,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
   const d = FLIP_DEFAULTS;
   tool(
     "find_flips",
-    "Find flips that make money now: items listed well below a recent resale price that are not falling, not flooding with new supply, not a price spike, and have enough history. Each flip has a buy plan (the cheapest units, which you must buy out so nobody undercuts you: steps, units, total cost), the relist price (the lower of the median from 54 to 6 hours ago and the 7-day median, and relist_basis, which one; in a single-listing market it is also capped at the median price its probably-sold auctions fetched over 30 days, basis sold_30d), total and per-unit profit after the 5% AH cut (the deposit is refunded on sale, so it is left out), ROI, days to sell (counting competing_units: listings priced just above your relist that sell first), sells per day (raw and adjusted), the 1/3/5-day change of the 24-hour median, supply now vs 3 days ago (the trend leaves out the listings you would buy, so a discount does not read as a fall), medians, history days, spike_ratio (relist price ÷ 30-day median), sold_median_30d and sold_count_30d (auctions recorded as probably sold; the top-level sales_recorded_since is the oldest day of that record), the vendor sell price, your deposit per unit when the addon recorded you posting it, and flags (unknown_quantity, single_listing_market, short_sales_window, no_trend_data: nothing listed 3 days ago so change_3d or supply_growth is unknown and the falling and flooding gates had no evidence, no_30d_baseline: too little history for the spike check, trend_from_previous_window: every listing is a buy target so the trend uses the previous 24 hours, unknown_variant: the suffix catalog lacks this bonus set, no_deposit_data). Ranked by profit per day of waiting. Days to sell use the market sells per_day times sales_adjust, because the market figure counts cancels as sales (its share counts cancels too, so it cannot correct this); your own record's rate is used as is. include_rejected also lists rejected candidates with the reason (short_history, falling, supply_flooding, spike, no_sale_evidence: a single-listing market with too few recorded sales, no_discount, no_sales_data, over_budget, too_slow, low_profit) and the numbers behind it. compact (default) trims buy plans to 5 steps plus a summary and rejected rows to the numbers their reason was decided on, 25 rows (rejected_limit); compact false gives everything, 100 rows. items checks named items instead: the answer has items (each with result and all ten checks with their numbers) in place of flips and rejected. " + SELLS_DESCRIPTION,
+    "Find flips that make money now: items listed well below a recent resale price that are not falling, not flooding with new supply, not a price spike, and have enough history. Each flip has a buy plan (the cheapest units, which you must buy out so nobody undercuts you: steps, units, total cost), the relist price (the lower of the median from 54 to 6 hours ago and the 7-day median, and relist_basis, which one; in a single-listing market it is also capped at the median price its probably-sold auctions fetched over 30 days, basis sold_30d), total and per-unit profit after the 5% AH cut (the deposit is refunded on sale, so it is left out), ROI, days to sell (counting competing_units: listings priced just above your relist that sell first), sells per day (raw and adjusted), the 1/3/5-day change of the 24-hour median (the trend leaves out the listings you would buy, so a discount does not read as a fall), supply now vs 3 days ago, medians, history days, spike_ratio (relist price ÷ 30-day median), sold_median_30d and sold_count_30d (auctions recorded as probably sold; the top-level sales_recorded_since is the oldest day of that record), the vendor sell price, your deposit per unit when the addon recorded you posting it, and flags (unknown_quantity, single_listing_market, short_sales_window, no_trend_data: nothing listed 3 days ago so change_3d or supply_growth is unknown and the falling and flooding gates had no evidence, no_30d_baseline: too little history for the spike check, trend_from_previous_window: every listing is a buy target so the trend uses the previous 24 hours, unknown_variant: the suffix catalog lacks this bonus set, no_deposit_data). Ranked by profit per day of waiting. Days to sell use the market sells per_day times sales_adjust, because the market figure counts cancels as sales (its share counts cancels too, so it cannot correct this); your own record's rate is used as is. include_rejected also lists rejected candidates with the reason (short_history, falling, supply_flooding, spike, no_sale_evidence: a single-listing market with too few recorded sales, no_discount, no_sales_data, over_budget, too_slow, low_profit) and the numbers behind it. compact (default) trims buy plans to 5 steps plus a summary and rejected rows to the numbers their reason was decided on, 25 rows (rejected_limit); compact false gives everything, 100 rows. items checks named items instead: the answer has items (each with result and all ten checks with their numbers) in place of flips and rejected. " + SELLS_DESCRIPTION,
     {
       budget_copper: z.number().int().min(0).optional().describe("Most copper to spend on one item's buy plan (default: no cap)"),
       min_profit_copper: z.number().int().min(0).optional().describe(`Minimum total profit of the buy plan after the cut, copper (default ${d.minProfit}, ${fmt.money(d.minProfit)})`),
