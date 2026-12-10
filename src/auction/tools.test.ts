@@ -1118,7 +1118,8 @@ test("find_flips returns a flip with its buy plan, your deposit per unit and the
   })));
   const api = { get: async (path: string) => (path.includes("auctions/index") ? INDEX : { name: "Copper Bar", sell_price: 25 }) } as any;
   const items = new ItemNames(api, deps.cacheDir, { table: async () => [] });
-  const r: any = await findFlips({ ...deps, api, items }, { house: 113 });
+  // The 9 units at 2,000,000 are inside the band above the relist: (1 + 9) ÷ 1.5 days, so allow a week.
+  const r: any = await findFlips({ ...deps, api, items }, { house: 113, max_days_to_sell: 7 });
   assert.equal(r.flips.length, 1);
   const f = r.flips[0];
   assert.equal(f.name, "Copper Bar");
@@ -1129,7 +1130,7 @@ test("find_flips returns a flip with its buy plan, your deposit per unit and the
   assert.equal(f.profit_total, fmt.money(899_999));
   assert.equal(f.roi, "+90%");
   assert.deepEqual(f.sells_per_day, { raw: 1.5, adjusted: 1.5, source: "yours" }); // your own rate is not adjusted
-  assert.equal(f.days_to_sell, 0.7);
+  assert.equal(f.days_to_sell, 6.7);
   assert.deepEqual(f.trend, { change_1d: "+0%", change_3d: "+0%", change_5d: "+0%" });
   assert.deepEqual(f.supply, { now: 10, three_days_ago: 10, growth: "×1.0" });
   assert.equal(f.medians.d7, fmt.money(2_000_000));
@@ -1146,7 +1147,7 @@ test("find_flips returns a flip with its buy plan, your deposit per unit and the
     account: "acc", character: "Hero", kind: "sold" as const, itemName: "Copper Bar", count: 1, money: 1_900_000, sentMs: now - DAYMS + i * HOUR, house: 113,
     itemId: 2840, link: null, other: null, bid: null, buyout: 2_000_000, deposit: null, cut: 100_000, invoice: true, firstSeenMs: now - DAYMS + i * HOUR,
   })));
-  const b: any = await findFlips(bare.deps, { house: 113 });
+  const b: any = await findFlips(bare.deps, { house: 113, max_days_to_sell: 7 });
   assert.equal(b.flips[0].deposit_per_unit, undefined);
   assert.equal(b.flips[0].vendor_sell_price, undefined);
   assert.deepEqual(b.flips[0].flags, ["short_sales_window", "no_30d_baseline", "no_deposit_data"]);
@@ -1193,7 +1194,7 @@ test("find_flips finds your deposit for a suffix variant from posts of the plain
     account: "acc", character: "Hero", kind: "sold" as const, itemName: "Copper Bar", count: 1, money: 1_900_000, sentMs: now - DAYMS + i * HOUR, house: 113,
     itemId: 2840, link: null, other: null, bid: null, buyout: 2_000_000, deposit: null, cut: 100_000, invoice: true, firstSeenMs: now - DAYMS + i * HOUR,
   })));
-  const r: any = await findFlips(deps, { house: 113 });
+  const r: any = await findFlips(deps, { house: 113, max_days_to_sell: 7 }); // 9 competing units at 1.5 a day
   assert.equal(r.flips.length, 1);
   assert.equal(r.flips[0].variant, "bonus 12742");
   assert.equal(r.flips[0].deposit_per_unit, fmt.money(400));

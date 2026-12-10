@@ -95,6 +95,8 @@ export interface Flip {
   historyDays: number;
   /** relist cap ÷ 30-day median; null when the spike check was skipped (no_30d_baseline). */
   spikeRatio: number | null;
+  /** Units left on the ladder after the plan priced in [relistAt, relistAt × (1 + competingBand)]; they sell before ours do. */
+  competingUnits: number;
   /** Median unit price and count of the probably-sold auctions over 30 days (information only outside single-listing markets). */
   soldMedian30d: number | null;
   soldCount30d: number;
@@ -145,16 +147,21 @@ interface Plan {
   cost: number;
   relist: number;
   profit: number;
+  /** Days to sell the k units and the competing ones ahead of them in the band. */
   days: number;
+  /** Units left on the ladder priced in [relist, relist × (1 + band)]. */
+  competing: number;
   /** Some bought unit comes from an unknown-quantity step counted as 1. */
   guessed: boolean;
 }
 
-/** Prefix of k units costing `cost`, relisted 1c under the next unit (or at the cap when none is left). */
-const planAt = (k: number, cost: number, next: number | undefined, cap: number, adjusted: number, guessed: boolean): Plan => {
-  const relist = Math.floor(next === undefined ? cap : Math.min(cap, next - 1));
-  return { k, cost, relist, profit: Math.floor(k * relist * (1 - AH_CUT) - cost), days: k / adjusted, guessed };
-};
+/** The relist price of a prefix: 1c under the next unit (or the cap when none is left), never above the cap. */
+const relistFor = (next: number | undefined, cap: number): number => Math.floor(next === undefined ? cap : Math.min(cap, next - 1));
+
+/** Prefix of k units costing `cost` relisted at `relist`, with `competing` units left in the band ahead of the sale. */
+const planAt = (k: number, cost: number, relist: number, competing: number, adjusted: number, guessed: boolean): Plan => ({
+  k, cost, relist, competing, profit: Math.floor(k * relist * (1 - AH_CUT) - cost), days: (k + competing) / adjusted, guessed,
+});
 
 /** Mean quantity listed over the 7 days up to the anchor: trendStats' avgQuantity7d, which its exclusion leaves alone. */
 function avgQuantity7d(series: SeriesPoint[], anchorMs: number): number | null {
@@ -220,11 +227,18 @@ export function evaluateFlip(input: FlipInput, p: FlipParams): Flip | Rejection 
   let k = 0;
   let cost = 0;
   let guessed = false;
+  // The relist only rises with k, so the band's upper edge does too: one forward pointer over the runs counts the units
+  // priced at or below it.
+  let edge = 0;
+  let atOrBelowEdge = 0;
   for (const u of unitsWithNext(expanded)) {
     k++;
     cost += u.price;
     guessed ||= u.guessed;
-    const plan = planAt(k, cost, u.next, cap, adjusted, guessed);
+    const relist = relistFor(u.next, cap);
+    const bandTop = relist * (1 + p.competingBand);
+    while (edge < expanded.runs.length && expanded.runs[edge].price <= bandTop) atOrBelowEdge += expanded.runs[edge++].qty;
+    const plan = planAt(k, cost, relist, Math.max(0, atOrBelowEdge - k), adjusted, guessed);
     first ??= plan;
     // Cost and days only grow with k: once either limit is passed no longer prefix qualifies.
     if ((p.budget !== undefined && cost > p.budget) || plan.days > p.maxDaysToSell) break;
@@ -235,7 +249,7 @@ export function evaluateFlip(input: FlipInput, p: FlipParams): Flip | Rejection 
   if (!best) {
     if (!first) return reject("low_profit"); // only zero-quantity steps: nothing to buy
     const f = first;
-    const extra = { cost_1: f.cost, days_1: f.days, profit_1: f.profit };
+    const extra = { cost_1: f.cost, days_1: f.days, profit_1: f.profit, competing_1: f.competing };
     if (p.budget !== undefined && f.cost > p.budget) return reject("over_budget", extra);
     if (f.days > p.maxDaysToSell) return reject("too_slow", extra);
     return reject("low_profit", extra);
@@ -275,6 +289,7 @@ export function evaluateFlip(input: FlipInput, p: FlipParams): Flip | Rejection 
     median7d: input.median7d,
     median30d: input.median30d,
     historyDays,
+    competingUnits: best.competing,
     spikeRatio,
     soldMedian30d: soldMedian,
     soldCount30d: soldCount,

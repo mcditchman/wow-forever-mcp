@@ -66,7 +66,9 @@ test("a discounted single listing is a flip relisting at the 48h median", () => 
   assert.equal(f.totalCost, 600);
   assert.equal(f.profitTotal, Math.floor(999 * 0.95 - 600));
   assert.equal(f.profitEach, f.profitTotal);
-  assert.equal(f.daysToSell, 1 / 3);
+  // The 4 units at 1000 are inside the band above the 999 relist: days = (1 + 4) ÷ adjusted 3.
+  assert.equal(f.competingUnits, 4);
+  assert.equal(f.daysToSell, 5 / 3);
   assert.equal(f.roi, f.profitTotal / 600);
   assert.equal(f.perDay, 5);
   assert.equal(f.perDayAdjusted, 3);
@@ -100,7 +102,8 @@ test("buy plan buys out cheaper units and picks the most profitable prefix", () 
   assert.equal(f.relistAt, 999);
   assert.equal(f.profitTotal, Math.floor(3 * 999 * 0.95 - 1920));
   assert.equal(f.profitEach, Math.floor(f.profitTotal / 3));
-  assert.equal(f.daysToSell, 1);
+  assert.equal(f.competingUnits, 5); // the 1000s
+  assert.equal(f.daysToSell, 8 / 3);
 });
 
 test("buy plan groups units of one step and stops at the budget", () => {
@@ -119,8 +122,8 @@ test("a plan whose next unit is 1c above is never picked at a loss", () => {
   assert.equal(f.units, 2);
   assert.equal(f.relistAt, 1000);
   assert.ok(f.profitTotal > 0);
-  // every prefix within 3 days relists just above cost: rejected, not a loss-making flip
-  const r = rejection(evaluateFlip(input({ ladder: ladder([700, 1], [701, 1000]) }), P));
+  // every prefix within the budget relists just above cost: rejected, not a loss-making flip
+  const r = rejection(evaluateFlip(input({ ladder: ladder([700, 1], [701, 1000]) }), { ...P, budget: 1000, maxDaysToSell: 1000 }));
   assert.equal(r.reason, "low_profit");
   assert.ok((r.numbers.profit_1 ?? 0) < 0);
 });
@@ -167,7 +170,8 @@ test("rejection numbers carry the cap, discount, trend and k=1 plan", () => {
   const slow = rejection(evaluateFlip(input({ sells: { ...market, per_day: 0.1 } }), P));
   assert.equal(slow.numbers.per_day, 0.1);
   assert.equal(slow.numbers.cost_1, 600);
-  assert.ok(Math.abs(slow.numbers.days_1! - 1 / 0.06) < 1e-9);
+  assert.equal(slow.numbers.competing_1, 4);
+  assert.ok(Math.abs(slow.numbers.days_1! - 5 / 0.06) < 1e-9);
   assert.equal(slow.numbers.profit_1, Math.floor(999 * 0.95 - 600));
   assert.ok(slow.discount !== null && Math.abs(slow.discount - 0.4) < 1e-9);
 });
@@ -192,8 +196,8 @@ test("yours sales rate is not adjusted", () => {
   const yours = flip(evaluateFlip(input({ sells: { ...market, source: "yours", per_day: 2 } }), P));
   assert.equal(yours.perDay, 2);
   assert.equal(yours.perDayAdjusted, 2);
-  assert.equal(yours.daysToSell, 0.5);
-  const m = flip(evaluateFlip(input({ sells: { ...market, per_day: 2 } }), P));
+  assert.equal(yours.daysToSell, 2.5); // (1 + 4 competing) ÷ 2
+  const m = flip(evaluateFlip(input({ sells: { ...market, per_day: 2 } }), { ...P, maxDaysToSell: 10 })); // 5 ÷ 1.2 days
   assert.ok(Math.abs(m.perDayAdjusted - 1.2) < 1e-9);
 });
 
@@ -498,4 +502,81 @@ test("topRejections: most discounted first, unknown discounts last, at most MAX_
   assert.equal(capped.length, MAX_REJECTED);
   assert.equal(capped[0].itemKey, `k${MAX_REJECTED + 19}`);
   assert.ok(capped.every((r) => r.discount !== null));
+});
+
+/** Reference for the competing-units rule: every prefix k of the unit list, scanned from scratch. */
+function bruteForcePlans(runs: [number, number][], cap: number, band: number, adjusted: number) {
+  const prices = runs.flatMap(([price, qty]) => Array<number>(qty).fill(price));
+  const plans: { k: number; competing: number; relist: number; profit: number; days: number }[] = [];
+  let cost = 0;
+  for (let k = 1; k <= prices.length; k++) {
+    cost += prices[k - 1];
+    if (prices[k - 1] >= cap) break;
+    const relist = Math.floor(k === prices.length ? cap : Math.min(cap, prices[k] - 1));
+    const threshold = relist * (1 + band);
+    let lo = 0, hi = prices.length; // first index priced above the threshold, by bisection
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (prices[mid] <= threshold) lo = mid + 1; else hi = mid; }
+    const atOrBelow = lo;
+    const competing = Math.max(0, atOrBelow - k);
+    plans.push({ k, competing, relist, profit: Math.floor(k * relist * 0.95 - cost), days: (k + competing) / adjusted });
+  }
+  return plans;
+}
+
+test("competing units: units left in [relist_at, relist_at × (1 + competing_band)] after the plan", () => {
+  const f = flip(evaluateFlip(input({ ladder: ladder([100, 2], [200, 3], [215, 4], [230, 5]), median7d: 1000 }), P));
+  assert.equal(f.units, 2);
+  assert.equal(f.relistAt, 199);
+  assert.equal(f.competingUnits, 7); // 3 at 200 and 4 at 215 (≤ 218.9); the 230s are out of the band
+  assert.equal(f.daysToSell, (2 + 7) / f.perDayAdjusted);
+});
+
+test("competing units: k + competing never falls as k grows", () => {
+  let seed = 12345;
+  const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) % 2147483648; return 1 + (seed >> 8) % n; };
+  const wide: FlipParams = { ...P, maxDaysToSell: 10 };
+  for (let round = 0; round < 25; round++) {
+    let price = 50;
+    const runs: [number, number][] = Array.from({ length: 4 + rnd(8) }, () => [price += rnd(120), rnd(4)]);
+    const cap = 1000;
+    const plans = bruteForcePlans(runs, cap, wide.competingBand, 3);
+    for (let i = 1; i < plans.length; i++) {
+      assert.ok(plans[i].k + plans[i].competing >= plans[i - 1].k + plans[i - 1].competing, `round ${round}, k ${plans[i].k}`);
+    }
+    const ok = plans.filter((pl) => pl.days <= wide.maxDaysToSell && pl.profit >= 0);
+    const best = ok.reduce<(typeof ok)[number] | undefined>((b, pl) => (!b || pl.profit > b.profit ? pl : b), undefined);
+    const got = evaluateFlip(input({ ladder: ladder(...runs), median7d: cap, series: flat(cap) }), wide);
+    if (!best) { assert.ok(isRejection(got), `round ${round}`); continue; }
+    const f = flip(got);
+    assert.equal(f.units, best.k, `round ${round}`);
+    assert.equal(f.competingUnits, best.competing, `round ${round}`);
+    assert.equal(f.relistAt, best.relist, `round ${round}`);
+    assert.equal(f.daysToSell, best.days, `round ${round}`);
+  }
+});
+
+test("too_slow: the 1-unit numbers include competing units", () => {
+  // Craftsman's Writ shape: one cheap unit under a wall of 162 at 5000.
+  const r = rejection(evaluateFlip(input({
+    ladder: ladder([4000, 1], [5000, 162]), series: flat(6000), median7d: 6000, median30d: 6000, sells: { ...market, per_day: 50 },
+  }), P));
+  assert.equal(r.reason, "too_slow");
+  assert.equal(r.numbers.competing_1, 162);
+  assert.equal(r.numbers.days_1, 163 / 30);
+});
+
+test("competing units on a commodity ladder of 50,000 units in one pass", () => {
+  const runs: [number, number][] = Array.from({ length: 500 }, (_, i) => [1000 + 2 * i, 100]);
+  const inp = input({
+    ladder: ladder(...runs), series: flat(1_000_000), median7d: 1_000_000, median30d: 1_000_000,
+    sells: { ...market, per_day: 1_000_000 },
+  });
+  const wide: FlipParams = { ...P, maxDaysToSell: 1000 };
+  const t0 = performance.now();
+  const f = flip(evaluateFlip(inp, wide));
+  assert.ok(performance.now() - t0 < 1000, "O(n) scan");
+  const plans = bruteForcePlans(runs, 1_000_000, wide.competingBand, 600_000);
+  const best = plans.reduce((b, pl) => (pl.profit > b.profit ? pl : b));
+  assert.equal(f.units, best.k);
+  assert.equal(f.competingUnits, best.competing);
 });
