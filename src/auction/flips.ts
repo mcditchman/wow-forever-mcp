@@ -14,6 +14,14 @@ export interface FlipParams {
   maxSupplyGrowth: number;
   minDiscount: number;
   salesAdjust: number;
+  /** Reject `spike` when the relist cap is above this multiple of the 30-day median. */
+  maxSpikeRatio: number;
+  /** History days the spike check needs; with fewer the flip is flagged no_30d_baseline. */
+  spikeBaselineDays: number;
+  /** Probably-sold auctions in 30 days a single-listing market needs. */
+  minSoldCount: number;
+  /** Competing units are those priced in [relist_at, relist_at × (1 + band)]. */
+  competingBand: number;
 }
 
 export const FLIP_DEFAULTS: FlipParams = {
@@ -26,6 +34,10 @@ export const FLIP_DEFAULTS: FlipParams = {
   maxSupplyGrowth: 2,
   minDiscount: 0.25,
   salesAdjust: 0.6,
+  maxSpikeRatio: 1.5,
+  spikeBaselineDays: 14,
+  minSoldCount: 2,
+  competingBand: 0.1,
 };
 
 export const MAX_REJECTED = 100;
@@ -45,14 +57,23 @@ export interface FlipInput {
   historyDays: number;
   sells: Sells | null;
   anchorMs: number;
+  /** Probably-sold auctions over the last 30 days: their median unit price and count. Absent: no sale data (count 0). */
+  sold?: { median: number | null; count: number };
 }
 
 export type RejectReason =
-  | "short_history" | "falling" | "supply_flooding" | "no_discount" | "no_sales_data"
+  | "short_history" | "falling" | "supply_flooding" | "spike" | "no_sale_evidence" | "no_discount" | "no_sales_data"
   | "over_budget" | "too_slow" | "low_profit";
 
-/** no_trend_data: no change_3d or supply_growth (nothing listed 3 days ago), so the falling and flooding gates had no evidence. */
-export type FlipFlag = "unknown_quantity" | "single_listing_market" | "short_sales_window" | "no_trend_data";
+/**
+ * no_trend_data: no change_3d or supply_growth (nothing listed 3 days ago), so the falling and flooding gates had no
+ * evidence. no_30d_baseline: too few history days (or no 30-day median) for the spike check, so it was skipped.
+ * trend_from_previous_window: every listed unit is at or below the trend cutoff (the buy target), so the trend's "now"
+ * is the previous 24 hours and change_1d is unknown.
+ */
+export type FlipFlag =
+  | "unknown_quantity" | "single_listing_market" | "short_sales_window" | "no_trend_data" | "no_30d_baseline"
+  | "trend_from_previous_window";
 
 export interface Flip {
   itemKey: string;
@@ -60,7 +81,7 @@ export interface Flip {
   steps: { price: number; qty: number }[];
   totalCost: number;
   relistAt: number;
-  relistBasis: "recent_48h" | "median_7d";
+  relistBasis: "recent_48h" | "median_7d" | "sold_30d";
   profitTotal: number;
   profitEach: number;
   roi: number;
@@ -72,6 +93,11 @@ export interface Flip {
   median7d: number | null;
   median30d: number | null;
   historyDays: number;
+  /** relist cap ÷ 30-day median; null when the spike check was skipped (no_30d_baseline). */
+  spikeRatio: number | null;
+  /** Median unit price and count of the probably-sold auctions over 30 days (information only outside single-listing markets). */
+  soldMedian30d: number | null;
+  soldCount30d: number;
   flags: FlipFlag[];
 }
 
@@ -130,15 +156,34 @@ const planAt = (k: number, cost: number, next: number | undefined, cap: number, 
   return { k, cost, relist, profit: Math.floor(k * relist * (1 - AH_CUT) - cost), days: k / adjusted, guessed };
 };
 
+/** Mean quantity listed over the 7 days up to the anchor: trendStats' avgQuantity7d, which its exclusion leaves alone. */
+function avgQuantity7d(series: SeriesPoint[], anchorMs: number): number | null {
+  const xs = series.filter((pt) => pt.at <= anchorMs && pt.at > anchorMs - 7 * 86_400_000);
+  return xs.length ? xs.reduce((a, pt) => a + pt.quantity, 0) / xs.length : null;
+}
+
 export function evaluateFlip(input: FlipInput, p: FlipParams): Flip | Rejection {
   const { itemKey, ladder, series, anchorMs, historyDays, sells } = input;
-  const trend = trendStats(series, anchorMs);
+  const soldMedian = input.sold?.median ?? null;
+  const soldCount = input.sold?.count ?? 0;
   const recent48h = recentMedian(series, anchorMs);
   const caps = [recent48h, input.median7d].filter((x): x is number => x !== null);
-  const cap = caps.length ? Math.min(...caps) : null;
-  const relistBasis: Flip["relistBasis"] = recent48h !== null && (input.median7d === null || recent48h <= input.median7d)
+  let cap = caps.length ? Math.min(...caps) : null;
+  let relistBasis: Flip["relistBasis"] = recent48h !== null && (input.median7d === null || recent48h <= input.median7d)
     ? "recent_48h"
     : "median_7d";
+  // A single-listing market is relisted no higher than what its probably-sold auctions fetched.
+  const avgQty = avgQuantity7d(series, anchorMs);
+  const singleListing = avgQty !== null && avgQty <= SINGLE_LISTING_MAX_AVG;
+  if (singleListing && soldCount >= p.minSoldCount && soldMedian !== null && cap !== null && soldMedian < cap) {
+    cap = soldMedian;
+    relistBasis = "sold_30d";
+  }
+  // The trend leaves the units being bought (at or below the discount line, the no_discount gate's complement) out of "now".
+  const trend = trendStats(series, anchorMs, cap !== null ? { ladder, cutoff: cap * (1 - p.minDiscount) } : undefined);
+  const spikeRatio = cap !== null && historyDays >= p.spikeBaselineDays && input.median30d !== null && input.median30d > 0
+    ? cap / input.median30d
+    : null;
   const cheapest = ladder.length ? ladder[0].price : null;
   const discount = cap !== null && cap > 0 && cheapest !== null ? 1 - cheapest / cap : null;
   const numbers: Record<string, number | null> = {
@@ -149,6 +194,9 @@ export function evaluateFlip(input: FlipInput, p: FlipParams): Flip | Rejection 
     supply_growth: trend.supplyGrowth,
     history_days: historyDays,
     per_day: sells?.per_day ?? null,
+    spike_ratio: spikeRatio,
+    sold_median_30d: soldMedian,
+    sold_count_30d: soldCount,
   };
   const reject = (reason: RejectReason, extra: Record<string, number | null> = {}): Rejection =>
     ({ itemKey, reason, discount, numbers: { ...numbers, ...extra } });
@@ -156,6 +204,9 @@ export function evaluateFlip(input: FlipInput, p: FlipParams): Flip | Rejection 
   const warning = warningFor(trend, historyDays, p);
   if (warning) return reject(warning);
   if (cap === null) return reject("short_history");
+  // A spike (a positive finding) before no sale evidence (an absence).
+  if (spikeRatio !== null && spikeRatio > p.maxSpikeRatio) return reject("spike");
+  if (singleListing && soldCount < p.minSoldCount) return reject("no_sale_evidence");
   if (cheapest === null || cheapest > cap * (1 - p.minDiscount)) return reject("no_discount");
   if (!sells || !(sells.per_day > 0)) return reject("no_sales_data");
 
@@ -200,9 +251,11 @@ export function evaluateFlip(input: FlipInput, p: FlipParams): Flip | Rejection 
   }
   const flags: FlipFlag[] = [];
   if (best.guessed) flags.push("unknown_quantity");
-  if (trend.avgQuantity7d !== null && trend.avgQuantity7d <= SINGLE_LISTING_MAX_AVG) flags.push("single_listing_market");
+  if (singleListing) flags.push("single_listing_market");
   if (sells.days < SHORT_SALES_DAYS) flags.push("short_sales_window");
   if (noTrendData(trend)) flags.push("no_trend_data");
+  if (spikeRatio === null) flags.push("no_30d_baseline");
+  if (trend.trendFromPreviousWindow) flags.push("trend_from_previous_window");
 
   return {
     itemKey,
@@ -222,6 +275,9 @@ export function evaluateFlip(input: FlipInput, p: FlipParams): Flip | Rejection 
     median7d: input.median7d,
     median30d: input.median30d,
     historyDays,
+    spikeRatio,
+    soldMedian30d: soldMedian,
+    soldCount30d: soldCount,
     flags,
   };
 }
@@ -234,12 +290,22 @@ const median = (xs: number[]): number | null => {
 };
 
 /**
- * Whether the series alone already decides that evaluateFlip rejects the key, whatever its 30-day stats: it is
- * falling or flooding (too little history can only change the reason to short_history), or its cheapest listing is not
- * `minDiscount` below the 48-hour median or, when `week` (the caller guarantees `series` holds every point of the
- * 7-day median evaluateFlip would get), the 7-day median of the series: evaluateFlip's cap is the lower of the two.
- * Returns an upper bound on the rejection's discount (Infinity when unknown), or undefined when the key needs
- * evaluateFlip. Mirrors evaluateFlip's gates, so a change there needs one here (flips.test.ts checks they agree).
+ * Whether the series alone already decides that evaluateFlip rejects the key, whatever its 30-day stats and sale data:
+ * it is falling or flooding (too little history, a spike or no sale evidence can only change the reason), or its
+ * cheapest listing is not `minDiscount` below the 48-hour median or, when `week` (the caller guarantees `series` holds
+ * every point of the 7-day median evaluateFlip would get), the 7-day median of the series: evaluateFlip's cap is the
+ * lower of the two, lowered further by a sold median. Returns an upper bound on the rejection's discount (Infinity when
+ * unknown), or undefined when the key needs evaluateFlip. Mirrors evaluateFlip's gates, so a change there needs one here
+ * (flips.test.ts checks they agree).
+ *
+ * The trend leaves out units at or below this cap × (1 − minDiscount), as evaluateFlip's does with its own cap. This cap
+ * is never below evaluateFlip's (it lacks only the sold median, which can only lower the cap), so neither is its
+ * cutoff. With a lower cutoff evaluateFlip keeps every unit kept here plus some cheaper ones, so its ladder "now" is at
+ * or below the one here and so are its price changes: a key falling here with units left above the cutoff falls there
+ * too (or, when evaluateFlip leaves nothing out, it has no unit at or below its cutoff and is rejected no_discount).
+ * When no unit is left above the cutoff here (or the cap is unknown, so the cutoff is), "now" falls back to the
+ * previous window, which evaluateFlip may not, so falling is not screened then. Supply figures do not depend on the
+ * cutoff, so flooding always is. Keys with no unit at or below the cutoff fail the no-discount test below.
  */
 export function screenedOut(ladder: LadderStep[], series: SeriesPoint[], anchorMs: number, p: FlipParams, week: boolean): number | undefined {
   if (ladder.length === 0) return undefined;
@@ -248,9 +314,12 @@ export function screenedOut(ladder: LadderStep[], series: SeriesPoint[], anchorM
   const caps = [recent, week7d].filter((c): c is number => c !== null);
   const cap = caps.length ? Math.min(...caps) : null;
   const cheapest = ladder[0].price;
-  // evaluateFlip's cap is this cap (week) or at most it (the 48h median alone), so its discount is at most this.
+  // evaluateFlip's cap is this cap (week) or at most it (the 48h median alone, the sold median), so its discount is at most this.
   const bound = cap !== null && cap > 0 ? 1 - cheapest / cap : Infinity;
-  const w = warningFor(trendStats(series, anchorMs), Number.POSITIVE_INFINITY, p);
+  const t = trendStats(series, anchorMs, cap !== null ? { ladder, cutoff: cap * (1 - p.minDiscount) } : undefined);
+  const fallingKnown = cap !== null && !t.trendFromPreviousWindow;
+  // Without a trustworthy "now", ask warningFor about flooding alone (no drop is large enough to count as falling).
+  const w = warningFor(t, Number.POSITIVE_INFINITY, fallingKnown ? p : { ...p, maxDrop3d: Infinity, maxDrop5d: Infinity });
   if (w === "falling" || w === "supply_flooding") return bound;
   if (cap !== null && cheapest > cap * (1 - p.minDiscount)) return bound;
   return undefined;

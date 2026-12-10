@@ -1136,7 +1136,8 @@ test("find_flips returns a flip with its buy plan, your deposit per unit and the
   assert.ok(f.history_days >= 7);
   assert.equal(f.vendor_sell_price, fmt.money(25));
   assert.equal(f.deposit_per_unit, fmt.money(300));
-  assert.deepEqual(f.flags, ["short_sales_window"]);
+  // 7 history days are under spike_baseline_days (14): the spike check is skipped and flagged.
+  assert.deepEqual(f.flags, ["short_sales_window", "no_30d_baseline"]);
   // Without a recorded deposit or a vendor price: the fields are left out and the flag says so.
   const bare = setup();
   hourlySeries(bare.store, 7 * 24, () => 2_000_000, [[1_000_000, 1], [2_000_000, 9]]);
@@ -1148,7 +1149,7 @@ test("find_flips returns a flip with its buy plan, your deposit per unit and the
   const b: any = await findFlips(bare.deps, { house: 113 });
   assert.equal(b.flips[0].deposit_per_unit, undefined);
   assert.equal(b.flips[0].vendor_sell_price, undefined);
-  assert.deepEqual(b.flips[0].flags, ["short_sales_window", "no_deposit_data"]);
+  assert.deepEqual(b.flips[0].flags, ["short_sales_window", "no_30d_baseline", "no_deposit_data"]);
 });
 
 test("find_flips gives the same answer when hourly rows may be pruned inside the week (no series shortcut)", async () => {

@@ -658,6 +658,10 @@ function flipParams(a: FlipsArgs): FlipParams {
     maxSupplyGrowth: a.max_supply_growth ?? d.maxSupplyGrowth,
     minDiscount: a.min_discount ?? d.minDiscount,
     salesAdjust: a.sales_adjust ?? d.salesAdjust,
+    maxSpikeRatio: d.maxSpikeRatio,
+    spikeBaselineDays: d.spikeBaselineDays,
+    minSoldCount: d.minSoldCount,
+    competingBand: d.competingBand,
   };
 }
 

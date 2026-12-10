@@ -218,7 +218,7 @@
     "anchorMs": 1796840591000
    },
    "expect": [
-    "flip"
+    "falling"
    ]
   },
   {
@@ -2510,7 +2510,7 @@
     "anchorMs": 1796840591000
    },
    "expect": [
-    "falling"
+    "no_sale_evidence"
    ]
   }
  ]

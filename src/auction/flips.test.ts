@@ -7,6 +7,7 @@ import {
 import type { LadderStep } from "./summarize.js";
 import type { SeriesPoint } from "./store.js";
 import type { Sells } from "./sales.js";
+import { trendStats } from "./trend.js";
 
 const H = 3_600_000;
 const ANCHOR = Date.UTC(2026, 11, 9, 12);
@@ -15,18 +16,21 @@ const hourly = (n: number, med: (i: number) => number, qty: (i: number) => numbe
   Array.from({ length: n }, (_, i) => ({ at: ANCHOR - (n - 1 - i) * H, low: med(i) - 1, median: med(i), quantity: qty(i) }));
 const WEEK = 7 * 24;
 const flat = (price = 1000, qty = 10) => hourly(WEEK, () => price, () => qty);
+/** Integer quantities 1-2 per point whose running mean is about `m` (a single-listing market's 7-day mean). */
+const meanQty = (m: number) => (i: number) => Math.floor((i + 1) * m) - Math.floor(i * m);
 const ladder = (...steps: [number, number][]): LadderStep[] => steps.map(([price, quantity]) => ({ price, quantity }));
 const market: Sells = { source: "market", per_day: 5, share: 0.3, days: 8, note: "" };
 /** Tests use copper amounts of a few hundred, so the 10g default minimum profit is lifted unless a test is about it. */
 const P: FlipParams = { ...FLIP_DEFAULTS, minProfit: 0 };
 
+/** Enough history days for the spike check (spike_baseline_days 14), so a default flip has no no_30d_baseline flag. */
 const input = (over: Partial<FlipInput> = {}): FlipInput => ({
   itemKey: "2840",
   ladder: ladder([600, 1], [1000, 4]),
   series: flat(),
   median7d: 1100,
   median30d: 1200,
-  historyDays: 7,
+  historyDays: 20,
   sells: market,
   anchorMs: ANCHOR,
   ...over,
@@ -45,7 +49,8 @@ const rejection = (r: Flip | Rejection): Rejection => {
 test("defaults are the Global Constraints values", () => {
   assert.deepEqual(FLIP_DEFAULTS, {
     budget: undefined, minProfit: 100000, maxDaysToSell: 3, minHistoryDays: 5, maxDrop3d: 0.2, maxDrop5d: 0.2,
-    maxSupplyGrowth: 2, minDiscount: 0.25, salesAdjust: 0.6,
+    maxSupplyGrowth: 2, minDiscount: 0.25, salesAdjust: 0.6, maxSpikeRatio: 1.5, spikeBaselineDays: 14, minSoldCount: 2,
+    competingBand: 0.1,
   });
   assert.equal(MAX_REJECTED, 100);
   assert.deepEqual(CANDIDATE_SAMPLE_HOURS, [6, 18, 30, 42, 54]);
@@ -68,7 +73,7 @@ test("a discounted single listing is a flip relisting at the 48h median", () => 
   assert.equal(f.recent48h, 1000);
   assert.equal(f.median7d, 1100);
   assert.equal(f.median30d, 1200);
-  assert.equal(f.historyDays, 7);
+  assert.equal(f.historyDays, 20);
   assert.equal(f.trend.change1d, 0);
   assert.deepEqual(f.flags, []);
 });
@@ -124,7 +129,8 @@ test("rejections name the failing gate", () => {
   const cases: [string, FlipInput, FlipParams, Rejection["reason"]][] = [
     ["history", input({ historyDays: 3 }), P, "short_history"],
     ["no medians", input({ series: [], median7d: null }), P, "short_history"],
-    ["falling", input({ series: hourly(WEEK, (i) => (i >= WEEK - 24 ? 750 : 1000)) }), P, "falling"],
+    // Nothing at or below the cutoff (cap 1000 × 0.75): the trend is the 24-hour median's.
+    ["falling", input({ ladder: ladder([800, 1], [1000, 4]), series: hourly(WEEK, (i) => (i >= WEEK - 24 ? 750 : 1000)) }), P, "falling"],
     ["flood", input({ series: hourly(WEEK, () => 1000, (i) => (i >= WEEK - 24 ? 10 : 4)) }), P, "supply_flooding"],
     ["discount", input({ ladder: ladder([900, 1], [1000, 4]), median7d: 1000 }), P, "no_discount"],
     ["no sales", input({ sells: null }), P, "no_sales_data"],
@@ -149,9 +155,10 @@ test("rejection numbers carry the cap, discount, trend and k=1 plan", () => {
   assert.equal(nd.numbers.per_day, 5);
   assert.equal(nd.numbers.cost_1, undefined);
 
-  const falling = rejection(evaluateFlip(input({ series: hourly(WEEK, (i) => (i >= WEEK - 24 ? 750 : 1000)) }), P));
+  const falling = rejection(evaluateFlip(input({ ladder: ladder([800, 1], [1000, 4]), series: hourly(WEEK, (i) => (i >= WEEK - 24 ? 750 : 1000)) }), P));
   assert.ok(falling.numbers.change_3d !== null && Math.abs(falling.numbers.change_3d! + 0.25) < 1e-9);
   assert.ok("change_5d" in falling.numbers && "supply_growth" in falling.numbers);
+  for (const k of ["spike_ratio", "sold_median_30d", "sold_count_30d"]) assert.ok(k in falling.numbers, k);
 
   const none = rejection(evaluateFlip(input({ series: [], median7d: null }), P));
   assert.equal(none.discount, null);
@@ -191,9 +198,12 @@ test("yours sales rate is not adjusted", () => {
 });
 
 test("flags: single_listing_market and short_sales_window", () => {
-  const single = flip(evaluateFlip(input({ series: flat(1000, 1) }), P));
+  // Sale evidence above the cap: enough for a single-listing market, and it leaves the cap alone.
+  const sold = { median: 5000, count: 2 };
+  const single = flip(evaluateFlip(input({ series: flat(1000, 1), sold }), P));
   assert.deepEqual(single.flags, ["single_listing_market"]);
-  const twoLeft = flip(evaluateFlip(input({ series: flat(1000, 2) }), P));
+  assert.equal(single.relistBasis, "recent_48h");
+  const twoLeft = flip(evaluateFlip(input({ series: flat(1000, 2), sold }), P));
   assert.deepEqual(twoLeft.flags, ["single_listing_market"]);
   const shortWindow = flip(evaluateFlip(input({ sells: { ...market, days: 2 } }), P));
   assert.deepEqual(shortWindow.flags, ["short_sales_window"]);
@@ -213,6 +223,171 @@ test("flags: no_trend_data when the 3-days-ago window is empty; the flip is stil
   assert.deepEqual(flip(evaluateFlip(input({ series: [], median7d: 1000 }), P)).flags, ["no_trend_data"]);
   // A full week is not flagged.
   assert.deepEqual(flip(evaluateFlip(input(), P)).flags, []);
+});
+
+test("spike: rejected when the cap is over max_spike_ratio × the 30-day median", () => {
+  // F§1, the Dec 9 numbers: relist cap, 30-day median, 7-day mean quantity (Battlefell and the Gloves are single-listing
+  // markets without sale data: the spike, a positive finding, comes before no_sale_evidence).
+  const cases: [string, number, number, number][] = [
+    ["Battlefell Sabre of the Boar", 521900, 100400, 1.23],
+    ["Sacrificial Kris of Agility", 101900, 31100, 10],
+    ["Recipe: Transmute Earth to Life", 229400, 100000, 10],
+    ["Potent Gloves of the Tiger", 72200, 44500, 1.94],
+  ];
+  for (const [name, cap, d30, meanQ] of cases) {
+    const series = hourly(WEEK, () => cap, meanQty(meanQ));
+    const single = trendStats(series, ANCHOR).avgQuantity7d!;
+    assert.ok(meanQ > 2 || Math.abs(single - meanQ) < 0.01, `${name}: mean quantity ${single}`);
+    const inp = input({ ladder: ladder([Math.floor(cap / 2), 1], [cap, 1]), series, median7d: cap, median30d: d30, historyDays: 20 });
+    const r = rejection(evaluateFlip(inp, P));
+    assert.equal(r.reason, "spike", name);
+    assert.equal(r.numbers.relist_cap, cap, name);
+    assert.ok(Math.abs(r.numbers.spike_ratio! - cap / d30) < 1e-9, `${name}: spike_ratio ${r.numbers.spike_ratio}`);
+    assert.equal(r.numbers.sold_median_30d, null, name);
+    assert.equal(r.numbers.sold_count_30d, 0, name);
+  }
+  // At max_spike_ratio exactly (cap 1500, 30-day median 1000): not a spike. The ratio is a parameter.
+  const atRatio = input({ ladder: ladder([600, 1], [1500, 4]), series: flat(1500), median7d: 1500, median30d: 1000 });
+  assert.equal(flip(evaluateFlip(atRatio, P)).spikeRatio, 1.5);
+  assert.equal(rejection(evaluateFlip(atRatio, { ...P, maxSpikeRatio: 1.4 })).reason, "spike");
+});
+
+test("spike: not checked below spike_baseline_days; the flip is flagged no_30d_baseline with spike_ratio null", () => {
+  // The cap 1000 is 5× the 30-day median 200, but 13 history days are too few to judge it.
+  const f = flip(evaluateFlip(input({ median30d: 200, historyDays: 13 }), P));
+  assert.equal(f.spikeRatio, null);
+  assert.deepEqual(f.flags, ["no_30d_baseline"]);
+  const r = rejection(evaluateFlip(input({ median30d: 200, historyDays: 13, sells: null }), P));
+  assert.equal(r.reason, "no_sales_data");
+  assert.equal(r.numbers.spike_ratio, null);
+  // No 30-day median, or a zero one: no baseline either.
+  for (const median30d of [null, 0]) {
+    const g = flip(evaluateFlip(input({ median30d, historyDays: 20 }), P));
+    assert.equal(g.spikeRatio, null, `median30d ${median30d}`);
+    assert.deepEqual(g.flags, ["no_30d_baseline"], `median30d ${median30d}`);
+  }
+  // spike_baseline_days days are enough, and the threshold is a parameter.
+  assert.equal(rejection(evaluateFlip(input({ median30d: 200, historyDays: 14 }), P)).reason, "spike");
+  assert.equal(rejection(evaluateFlip(input({ median30d: 200, historyDays: 13 }), { ...P, spikeBaselineDays: 13 })).reason, "spike");
+  // With a baseline the flip shows its ratio and no flag.
+  const ok = flip(evaluateFlip(input(), P));
+  assert.ok(Math.abs(ok.spikeRatio! - 1000 / 1200) < 1e-9);
+  assert.deepEqual(ok.flags, []);
+});
+
+test("no_sale_evidence: a single-listing market with fewer than min_sold_count sales", () => {
+  // Rageclaw Bracers of Arcane Wrath (F§2): 356800 on the 48h, 7-day and 30-day medians, one listed, 22 history days.
+  const rageclaw = {
+    ladder: ladder([200000, 1]), series: flat(356800, 1), median7d: 356800, median30d: 356800, historyDays: 22,
+  };
+  const r = rejection(evaluateFlip(input({ ...rageclaw, sold: { median: null, count: 0 } }), P));
+  assert.equal(r.reason, "no_sale_evidence");
+  assert.equal(r.numbers.relist_cap, 356800);
+  assert.equal(r.numbers.spike_ratio, 1);
+  assert.equal(r.numbers.sold_median_30d, null);
+  assert.equal(r.numbers.sold_count_30d, 0);
+  // No sale data at all counts as none sold; one sale is fewer than 2.
+  assert.equal(rejection(evaluateFlip(input(rageclaw), P)).reason, "no_sale_evidence");
+  const one = rejection(evaluateFlip(input({ ...rageclaw, sold: { median: 356800, count: 1 } }), P));
+  assert.equal(one.reason, "no_sale_evidence");
+  assert.equal(one.numbers.sold_count_30d, 1);
+  assert.equal(one.numbers.sold_median_30d, 356800);
+  // Two sales are enough (a sold median at the cap leaves the basis), and the count is a parameter.
+  const two = flip(evaluateFlip(input({ ...rageclaw, sold: { median: 356800, count: 2 } }), P));
+  assert.equal(two.relistBasis, "recent_48h");
+  assert.equal(two.relistAt, 356800);
+  flip(evaluateFlip(input({ ...rageclaw, sold: { median: 356800, count: 1 } }), { ...P, minSoldCount: 1 }));
+  // A market of more than 2 listed on average needs no sale evidence.
+  flip(evaluateFlip(input({ ...rageclaw, series: flat(356800, 3) }), P));
+});
+
+test("a single-listing market with enough sales relists at the sold median when it is lowest", () => {
+  // Cap 1000 (the 48h median; 7-day 1100) is 1.67× the 30-day median 600.
+  const single = { ladder: ladder([500, 1]), series: flat(1000, 1), median7d: 1100, median30d: 600 };
+  const f = flip(evaluateFlip(input({ ...single, sold: { median: 800, count: 2 } }), P));
+  assert.equal(f.relistBasis, "sold_30d");
+  assert.ok(f.relistAt <= 800);
+  assert.equal(f.relistAt, 800);
+  assert.equal(f.profitTotal, Math.floor(800 * 0.95 - 500));
+  // The spike is judged on the sold-adjusted cap: 800 / 600, not 1000 / 600.
+  assert.ok(Math.abs(f.spikeRatio! - 800 / 600) < 1e-9);
+  assert.equal(f.soldMedian30d, 800);
+  assert.equal(f.soldCount30d, 2);
+  // The one listing is the buy target, under the cutoff 600: the trend falls back to the previous window.
+  assert.deepEqual(f.flags, ["single_listing_market", "trend_from_previous_window"]);
+  // A sold median above the cap leaves it, so the spike stands.
+  const high = rejection(evaluateFlip(input({ ...single, sold: { median: 1100, count: 3 } }), P));
+  assert.equal(high.reason, "spike");
+  assert.equal(high.numbers.relist_cap, 1000);
+  // The sold-adjusted cap also sets the trend cutoff and the discount: 700 is not 25% under 800.
+  const r = rejection(evaluateFlip(input({ ...single, ladder: ladder([700, 1]), median30d: 1000, sold: { median: 800, count: 2 } }), P));
+  assert.equal(r.reason, "no_discount");
+  assert.equal(r.numbers.relist_cap, 800);
+  assert.ok(r.discount !== null && Math.abs(r.discount - (1 - 700 / 800)) < 1e-9);
+});
+
+test("sale data outside a single-listing market is information only", () => {
+  const sold = { median: 300, count: 5 };
+  const f = flip(evaluateFlip(input({ sold }), P)); // 7-day mean quantity 10
+  assert.equal(f.relistBasis, "recent_48h");
+  assert.equal(f.relistAt, 999);
+  assert.equal(f.soldMedian30d, 300);
+  assert.equal(f.soldCount30d, 5);
+  assert.deepEqual(f.flags, []);
+  const r = rejection(evaluateFlip(input({ sold, sells: null }), P));
+  assert.equal(r.numbers.relist_cap, 1000);
+  assert.equal(r.numbers.sold_median_30d, 300);
+  assert.equal(r.numbers.sold_count_30d, 5);
+  // Without sale data: null and 0.
+  const none = flip(evaluateFlip(input(), P));
+  assert.equal(none.soldMedian30d, null);
+  assert.equal(none.soldCount30d, 0);
+});
+
+test("falling ignores the listings being bought", () => {
+  // Ornate Circlet of the Boar (F§3): the one cheap listing (150) is the lower median of the 2 listed, so the last
+  // 24 hours' median is 150, −85% against 1000 three days ago; the other listing (980) is near that median.
+  const series = hourly(WEEK, (i) => (i >= WEEK - 24 ? 150 : 1000), (i) => (i >= WEEK - 24 ? 2 : 3));
+  assert.ok(Math.abs(trendStats(series, ANCHOR).change3d! + 0.85) < 1e-9, "falling on the 24-hour median");
+  const inp = input({ ladder: ladder([150, 1], [980, 1]), series, median7d: 1000 });
+  const f = flip(evaluateFlip(inp, P));
+  assert.ok(Math.abs(f.trend.change3d! - (980 / 1000 - 1)) < 1e-9, `change3d ${f.trend.change3d}`);
+  assert.equal(f.trend.trendFromPreviousWindow, false);
+  assert.equal(f.units, 1);
+  assert.equal(f.relistAt, 979);
+  for (const week of [true, false]) assert.equal(screenedOut(inp.ladder, series, ANCHOR, P, week), undefined, `week ${week}`);
+});
+
+test("trend_from_previous_window: flagged when every listing is under the cutoff", () => {
+  // Cap 1000, cutoff 750: both units are left out, so "now" is the 24 hours before the last 24.
+  const f = flip(evaluateFlip(input({ ladder: ladder([600, 2]) }), P));
+  assert.deepEqual(f.flags, ["trend_from_previous_window"]);
+  assert.equal(f.trend.trendFromPreviousWindow, true);
+  assert.equal(f.trend.change1d, null);
+  assert.equal(f.trend.change3d, 0);
+  assert.equal(f.relistAt, 1000);
+  // The cutoff is inclusive: a unit at 750 is left out too.
+  assert.deepEqual(flip(evaluateFlip(input({ ladder: ladder([600, 1], [750, 1]) }), P)).flags, ["trend_from_previous_window"]);
+  // A unit above it keeps the ladder's "now".
+  const kept = flip(evaluateFlip(input({ ladder: ladder([600, 2], [990, 1]) }), P));
+  assert.deepEqual(kept.flags, []);
+  assert.ok(Math.abs(kept.trend.change1d! - (990 / 1000 - 1)) < 1e-9);
+});
+
+test("rejection order: spike after supply_flooding and before no_sale_evidence and no_discount", () => {
+  const spiky = { median30d: 500 }; // the cap 1000 is 2× the 30-day median
+  const flooding = hourly(WEEK, () => 1000, (i) => (i >= WEEK - 24 ? 10 : 4));
+  const falling = hourly(WEEK, (i) => (i >= WEEK - 24 ? 750 : 1000));
+  const cases: [string, FlipInput, Rejection["reason"]][] = [
+    ["short history and a spike", input({ ...spiky, historyDays: 3 }), "short_history"],
+    ["falling and a spike", input({ ...spiky, series: falling, ladder: ladder([800, 1], [1000, 4]) }), "falling"],
+    ["flooding and a spike", input({ ...spiky, series: flooding }), "supply_flooding"],
+    ["a spike in a single-listing market without sales", input({ ...spiky, series: flat(1000, 1) }), "spike"],
+    ["a spike without a discount", input({ ...spiky, ladder: ladder([900, 1], [1000, 4]) }), "spike"],
+    ["no sale evidence without a discount", input({ series: flat(1000, 1), ladder: ladder([900, 1], [1000, 4]) }), "no_sale_evidence"],
+    ["no sale evidence without sales data", input({ series: flat(1000, 1), sells: null }), "no_sale_evidence"],
+  ];
+  for (const [name, inp, reason] of cases) assert.equal(rejection(evaluateFlip(inp, P)).reason, reason, name);
 });
 
 test("rankFlips orders by profit per day of waiting", () => {
@@ -248,40 +423,64 @@ test("screenedOut: whenever it screens a key out, evaluateFlip rejects it with a
     rising: hourly(WEEK, (i) => (i < WEEK - 54 ? 500 : 1000)), // recent 48h median 1000, 7-day median 500
     thin: hourly(30, () => 1000),
     dip: hourly(WEEK, (i) => (i >= WEEK - 6 ? 700 : 1000)), // only the last 6 hours are low: the 48h median ignores them
+    // The cheap listing being bought drags the last 24 hours' median down (the Ornate Circlet case).
+    dragged: hourly(WEEK, (i) => (i >= WEEK - 24 ? 300 : 1000)),
+    // Single-listing markets (7-day mean quantity at most 2), steady and falling.
+    single: flat(1000, 1),
+    singleFalling: hourly(WEEK, (i) => (i < WEEK - 120 ? 1000 : Math.round(1000 - (400 * (i - (WEEK - 120))) / 120)), () => 1),
   };
+  const ladders: Record<string, (cheapest: number) => LadderStep[]> = {
+    above: (c) => ladder([c, 1], [2000, 4]), // the rest well above
+    target: (c) => ladder([c, 1], [980, 4]), // the cheap unit is the buy target, the rest near the old median
+    low: (c) => ladder([c, 1], [620, 4]), // the rest is low too
+    allCheap: (c) => ladder([c, 3]), // every unit at one price: entirely under the cutoff when it is cheap
+  };
+  const solds: (FlipInput["sold"])[] = [undefined, { median: null, count: 0 }, { median: 700, count: 3 }, { median: 1500, count: 2 }];
   let screened = 0;
   let checked = 0;
   for (const [shape, series] of Object.entries(shapes)) {
-    for (const cheapest of [300, 600, 740, 760, 900, 1200]) {
-      for (const historyDays of [2, 7]) {
-        for (const week of [true, false]) {
-          for (const minDiscount of [0.1, 0.25, 0.5]) {
-            const p = { ...P, minDiscount };
-            // week: the 7-day median is what the series holds (the condition screenedOut's caller guarantees).
-            const median7d = week ? weekMedian(series) : 1100;
-            const inp = input({ ladder: ladder([cheapest, 1], [2000, 4]), series, median7d, historyDays });
-            const bound = screenedOut(inp.ladder, series, ANCHOR, p, week);
-            const r = evaluateFlip(inp, p);
-            checked++;
-            if (bound === undefined) continue;
-            screened++;
-            const what = `${shape} cheapest ${cheapest} history ${historyDays} week ${week} min_discount ${minDiscount}`;
-            const rej = rejection(r);
-            assert.ok(rej.reason !== "no_sales_data" && rej.reason !== "low_profit" && rej.reason !== "too_slow" && rej.reason !== "over_budget", `${what}: ${rej.reason} needs the full evaluation`);
-            assert.ok(rej.discount === null || rej.discount <= bound + 1e-12, `${what}: discount ${rej.discount} > bound ${bound}`);
+    for (const [ladderName, mk] of Object.entries(ladders)) {
+      for (const cheapest of [300, 600, 740, 760, 900, 1200]) {
+        for (const historyDays of [2, 7, 20]) {
+          for (const week of [true, false]) {
+            for (const minDiscount of [0.1, 0.25, 0.5]) {
+              const p = { ...P, minDiscount };
+              // week: the 7-day median is what the series holds (the condition screenedOut's caller guarantees).
+              const median7d = week ? weekMedian(series) : 1100;
+              const l = mk(cheapest);
+              const bound = screenedOut(l, series, ANCHOR, p, week);
+              for (const sold of solds) {
+                const r = evaluateFlip(input({ ladder: l, series, median7d, historyDays, sold }), p);
+                checked++;
+                if (bound === undefined) continue;
+                screened++;
+                const what = `${shape} ${ladderName} cheapest ${cheapest} history ${historyDays} week ${week} min_discount ${minDiscount} sold ${JSON.stringify(sold)}`;
+                const rej = rejection(r);
+                assert.ok(rej.reason !== "no_sales_data" && rej.reason !== "low_profit" && rej.reason !== "too_slow" && rej.reason !== "over_budget", `${what}: ${rej.reason} needs the full evaluation`);
+                assert.ok(rej.discount === null || rej.discount <= bound + 1e-12, `${what}: discount ${rej.discount} > bound ${bound}`);
+              }
+            }
           }
         }
       }
     }
   }
-  assert.ok(screened > 50 && screened < checked, `screened ${screened} of ${checked}`);
+  assert.ok(screened > 500 && screened < checked, `screened ${screened} of ${checked}`);
   // Each kind of screen fires: falling, flooding, no discount vs the 48h median, and vs the 7-day median (week only).
-  const sOut = (series: SeriesPoint[], cheapest: number, week = true) => screenedOut(ladder([cheapest, 1], [2000, 4]), series, ANCHOR, P, week);
-  assert.notEqual(sOut(shapes.falling, 300), undefined);
+  const sOut = (series: SeriesPoint[], l: LadderStep[] | number, week = true) =>
+    screenedOut(typeof l === "number" ? ladder([l, 1], [2000, 4]) : l, series, ANCHOR, P, week);
+  assert.notEqual(sOut(shapes.falling, ladder([300, 1], [620, 4])), undefined);
   assert.notEqual(sOut(shapes.flooding, 300), undefined);
   assert.notEqual(sOut(shapes.flat, 800), undefined);
   assert.notEqual(sOut(shapes.rising, 600), undefined);
   assert.equal(sOut(shapes.rising, 600, false), undefined, "without the week the 7-day median is unknown");
+  // The cheap unit being bought does not make the key falling, for the screen either.
+  assert.equal(sOut(shapes.falling, 300), undefined, "the rest of the ladder (2000) is not falling");
+  assert.equal(sOut(shapes.dragged, ladder([300, 1], [980, 4])), undefined);
+  // Every unit under the cutoff: the screen leaves falling to evaluateFlip, but still screens flooding.
+  assert.equal(sOut(shapes.falling, ladder([300, 3])), undefined);
+  assert.equal(rejection(evaluateFlip(input({ ladder: ladder([300, 3]), series: shapes.falling, median7d: weekMedian(shapes.falling) }), P)).reason, "falling");
+  assert.notEqual(sOut(shapes.flooding, ladder([300, 3])), undefined);
   // A real flip is never screened out.
   for (const week of [true, false]) {
     const inp = input({ median7d: week ? weekMedian(flat()) : 1100 });
