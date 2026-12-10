@@ -945,8 +945,9 @@ function flipRow(
 /**
  * find_flips with `items`: every named item (or version) through checkFlip, whatever its discount, with every check's
  * numbers. Ladders are read for the item's keys only (the same ladders the normal mode reads, capture overlay included).
- * A key without a ladder is not listed; an input that names no item is unresolved. Sales are read for every listed key,
- * so the sales and plan checks are real.
+ * Only keys with a ladder (listed now) get an entry; the item's first entry carries not_listed_variants (its other keys,
+ * when there are any) and keysFor's note. An item with no key listed is one not_listed entry; an input that names no
+ * item is unresolved. Sales are read for every listed key, so the sales and plan checks are real.
  */
 async function checkItems(
   deps: AuctionDeps,
@@ -986,19 +987,23 @@ async function checkItems(
       continue;
     }
     const note = x.note ? { note: x.note } : {};
-    if (x.keys.length === 0) out.push({ ...head(x.id), result: "not_listed", ...note });
-    for (const key of x.keys) {
-      const c = checked.get(key);
-      if (!c) {
-        out.push({ ...head(x.id, key), result: "not_listed", ...note });
-        continue;
-      }
+    const shown = x.keys.filter((key) => checked.has(key));
+    if (shown.length === 0) {
+      out.push({ ...head(x.id), result: "not_listed", ...note });
+      continue;
+    }
+    // The note and the count of unlisted versions go on the item's first entry only.
+    const unlisted = x.keys.length - shown.length;
+    const first = { ...(unlisted > 0 ? { not_listed_variants: unlisted } : {}), ...note };
+    for (const [i, key] of shown.entries()) {
+      const c = checked.get(key)!;
       const checks = c.checks.map((k) => ({ gate: k.gate, pass: k.pass, ...formatCheckValues(k.values) }));
+      const extra = i === 0 ? first : {};
       if (isFlip(c.result)) {
         const row = flipRow(c.result, head(x.id, key), sells.get(key), vendorSell.get(x.id), deposits.get(key), unknownVariant(key), compact);
-        out.push({ ...head(x.id, key), result: "flip", flip: row, checks, ...note });
+        out.push({ ...head(x.id, key), result: "flip", flip: row, checks, ...extra });
       } else {
-        out.push({ ...head(x.id, key), result: c.result.reason, checks, ...note });
+        out.push({ ...head(x.id, key), result: c.result.reason, checks, ...extra });
       }
     }
   }
@@ -1413,7 +1418,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
       limit: z.number().int().min(1).optional().describe(`Max flips (default ${FLIPS_DEFAULT_LIMIT})`),
       include_rejected: z.boolean().optional().describe(`Also return rejected candidates (most discounted first) with the reason and the numbers it was decided on`),
       compact: z.boolean().optional().describe(`Smaller output (default true): buy plans show their first ${COMPACT_STEPS} steps and one summary step, and rejected rows only the numbers their reason was decided on. false gives every step and every rejected number`),
-      items: z.array(z.union([z.string(), z.number().int()])).min(1).max(20).optional().describe("Check these items instead of searching: names (a suffix like 'of the Bear' picks that version) or ids, every version of an id. Each gets its verdict (flip, the first failing check, not_listed or unresolved) and every check with its numbers, whatever its discount; include_rejected, limit and rejected_limit have no effect"),
+      items: z.array(z.union([z.string(), z.number().int()])).min(1).max(20).optional().describe("Check these items instead of searching: names (a suffix like 'of the Bear' picks that version) or ids, every version of an id. Each listed version gets its verdict (flip or the first failing check) and every check with its numbers, whatever its discount; the item's first entry has not_listed_variants, the count of its versions seen before but not listed now; an item with no version listed is one not_listed entry, a name that matches no item is unresolved; include_rejected, limit and rejected_limit have no effect"),
       rejected_limit: REJECTED_LIMIT.optional().describe(`Rejected rows returned with include_rejected (default ${COMPACT_REJECTED_LIMIT} when compact, ${MAX_REJECTED} when not; at most ${MAX_REJECTED})`),
       ...houseShape,
     },

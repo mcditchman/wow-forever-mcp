@@ -1538,6 +1538,51 @@ test("items: every variant of an item, or only the named suffix", async () => {
   const unseen: any = await findFlips(deps, { house: 113, items: ["Copper Bar of the Bear"], max_days_to_sell: 7 });
   assert.equal(unseen.items.length, 2);
   assert.match(unseen.items[0].note, /no "of the bear" version/i);
+  assert.equal(unseen.items[1].note, undefined, "the note appears once per item");
+});
+
+/** One commodities snapshot well before hourlyItems' series: its keys are seen on the house but not listed now. */
+const seenEarlier = (store: AuctionStore, keys: string[]) =>
+  store.saveSnapshot(113, "commodities", Date.now() - 400 * HOUR, {
+    items: keys.map((k) => ({ itemKey: k, itemId: parseInt(k, 10), low: 500, median: 500, quantity: 1, listings: 1 })),
+    ladders: new Map(keys.map((k) => [k, [{ price: 500, quantity: 1 }]])),
+  });
+
+test("items: only listed variants get an entry; the first counts the unlisted ones", async () => {
+  const { deps, store } = setup();
+  mergeSuffixes(store, { "12718": { name: "of the Defender", stats: { Stamina: 5 } }, "12719": { name: "of the Bear", stats: { Stamina: 5 } } });
+  seenEarlier(store, ["2840:12719", "2840:12720"]);
+  const ladder: [number, number][] = [[1_000_000, 1], [2_000_000, 9]];
+  hourlyItems(store, 7 * 24, [
+    { key: "2840:12718", median: () => 2_000_000, lastLadder: ladder },
+    { key: "2840", median: () => 2_000_000, lastLadder: ladder },
+  ]);
+  seedYourSales(store);
+  // The key is known on the house (keysFor returns it) but has no current ladder.
+  assert.ok(store.itemKeysForItem(113, 2840).includes("2840:12719"));
+  assert.equal(store.ladders(113, ["2840:12719"]).get("2840:12719"), undefined);
+  const r: any = await findFlips(deps, { house: 113, items: [2840], max_days_to_sell: 7 });
+  assert.equal(r.items.length, 2);
+  assert.ok(r.items.every((e: any) => e.result !== "not_listed"));
+  assert.equal(r.items[0].not_listed_variants, 2);
+  assert.equal(r.items[1].not_listed_variants, undefined);
+  // A named suffix seen on the house but not listed now: one not_listed entry for the item.
+  const bear: any = await findFlips(deps, { house: 113, items: ["Copper Bar of the Bear"], max_days_to_sell: 7 });
+  assert.deepEqual(bear.items, [{ name: "Copper Bar", id: 2840, result: "not_listed" }]);
+});
+
+test("items: an item none of whose variants is listed gives one not_listed entry", async () => {
+  const { deps, store } = setup();
+  mergeSuffixes(store, { "12718": { name: "of the Defender", stats: { Stamina: 5 } }, "12799": { name: "of the Bear", stats: { Stamina: 5 } } });
+  seenEarlier(store, ["2840", "2840:12718", "2840:12719"]);
+  hourlyItems(store, 7 * 24, [{ key: "5", median: () => 1000, lastLadder: [[1000, 1]] }]);
+  const r: any = await findFlips(deps, { house: 113, items: [2840] });
+  assert.deepEqual(r.items, [{ name: "Copper Bar", id: 2840, result: "not_listed" }]);
+  const named: any = await findFlips(deps, { house: 113, items: ["Copper Bar of the Bear"] });
+  assert.equal(named.items.length, 1);
+  assert.equal(named.items[0].result, "not_listed");
+  assert.equal(named.items[0].variant, undefined);
+  assert.match(named.items[0].note, /no "of the bear" version/i);
 });
 
 test("items: unknown names, unlisted items and unseen suffixes give an entry, not an error", async () => {
