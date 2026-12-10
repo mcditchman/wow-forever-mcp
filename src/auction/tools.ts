@@ -811,12 +811,7 @@ async function evaluateCandidates(
   }
   const shown = new Set(includeRejected ? topRejections(settled, rejectedLimit).map((r) => r.itemKey) : []);
   const sells = await sellsFor(deps, house, [...pending, ...shown].map((k) => ({ itemId: itemIdOf(k), itemKey: k })), nowMs);
-  for (const r of settled) {
-    if (!shown.has(r.itemKey)) continue;
-    const perDay = sells.get(r.itemKey)?.per_day ?? null;
-    r.numbers.per_day = perDay;
-    if (r.check.gate === "no_sales_data") r.check.values.per_day = perDay;
-  }
+  for (const r of settled) if (shown.has(r.itemKey)) r.numbers.per_day = sells.get(r.itemKey)?.per_day ?? null;
   const flips: Flip[] = [];
   const rejected = settled;
   for (const k of pending) {
