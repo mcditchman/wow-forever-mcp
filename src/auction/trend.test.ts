@@ -51,6 +51,7 @@ const th: WarnThresholds = { minHistoryDays: 7, maxDrop3d: 0.2, maxDrop5d: 0.2, 
 const base: Trend = {
   change1d: null, change3d: null, change5d: null,
   supplyNow: null, supply3dAgo: null, supplyGrowth: null, quantityLatest: null, avgQuantity7d: null,
+  trendFromPreviousWindow: false,
 };
 
 test("warningFor: short_history, then falling, then supply_flooding", () => {
@@ -79,4 +80,53 @@ test("change is null when a window median is zero or a window is empty", () => {
   const stale = trendStats(hourly(48, () => 100), ANCHOR + 2 * DAY);
   assert.equal(stale.change1d, null);
   assert.equal(stale.supplyNow, null);
+});
+
+// 144 hourly points: the last 24 h median is 100, the day before 150, three days ago 200.
+const exSeries = () => hourly(144, (i) => (i >= 120 ? 100 : i >= 96 ? 150 : i >= 48 && i < 72 ? 200 : 120));
+const L = (...s: ({ price: number; quantity: number; unknown?: true })[]) => s;
+
+test("exclude: nothing at or below the cutoff leaves the trend exactly as without it", () => {
+  const ex = { ladder: L({ price: 80, quantity: 2 }, { price: 90, quantity: 1 }), cutoff: 60 };
+  assert.deepEqual(trendStats(exSeries(), ANCHOR, ex), trendStats(exSeries(), ANCHOR));
+  assert.equal(trendStats(exSeries(), ANCHOR, ex).trendFromPreviousWindow, false);
+});
+
+test("exclude: now is the lower qty-weighted median of the ladder units above the cutoff", () => {
+  const ex = { ladder: L({ price: 50, quantity: 1 }, { price: 180, quantity: 1 }, { price: 190, quantity: 3 }), cutoff: 60 };
+  const t = trendStats(exSeries(), ANCHOR, ex);
+  close(t.change3d, 190 / 200 - 1);
+  assert.equal(t.trendFromPreviousWindow, false);
+  close(trendStats(exSeries(), ANCHOR).change3d, 100 / 200 - 1);
+});
+
+test("exclude: the cutoff is inclusive", () => {
+  const ex = { ladder: L({ price: 60, quantity: 5 }, { price: 180, quantity: 1 }), cutoff: 60 };
+  close(trendStats(exSeries(), ANCHOR, ex).change3d, 180 / 200 - 1);
+});
+
+test("exclude: unknown-quantity steps count one unit", () => {
+  const ex = { ladder: L({ price: 50, quantity: 99, unknown: true }, { price: 180, quantity: 1 }), cutoff: 60 };
+  close(trendStats(exSeries(), ANCHOR, ex).change3d, 180 / 200 - 1);
+  const ex2 = { ladder: L({ price: 50, quantity: 99, unknown: true }, { price: 70, quantity: 99, unknown: true }, { price: 180, quantity: 1 }), cutoff: 60 };
+  close(trendStats(exSeries(), ANCHOR, ex2).change3d, 70 / 200 - 1); // two units, lower median
+});
+
+test("exclude: every unit under the cutoff falls back to the previous 24 h window", () => {
+  const ex = { ladder: L({ price: 50, quantity: 3 }, { price: 60, quantity: 1 }), cutoff: 60 };
+  const t = trendStats(exSeries(), ANCHOR, ex);
+  assert.equal(t.trendFromPreviousWindow, true);
+  assert.equal(t.change1d, null);
+  close(t.change3d, 150 / 200 - 1);
+});
+
+test("exclude: supply figures are unchanged", () => {
+  const series = hourly(144, () => 100, (i) => (i >= 120 ? 10 : 4));
+  const plain = trendStats(series, ANCHOR);
+  for (const ladder of [L({ price: 50, quantity: 3 }), L({ price: 50, quantity: 1 }, { price: 180, quantity: 1 })]) {
+    const t = trendStats(series, ANCHOR, { ladder, cutoff: 60 });
+    assert.equal(t.supplyNow, plain.supplyNow);
+    assert.equal(t.supplyGrowth, plain.supplyGrowth);
+    assert.equal(t.avgQuantity7d, plain.avgQuantity7d);
+  }
 });

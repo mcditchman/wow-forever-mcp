@@ -1,4 +1,5 @@
 import type { SeriesPoint } from "./store.js";
+import { weightedPercentile, type LadderStep } from "./summarize.js";
 
 const H = 3_600_000;
 const DAY = 24 * H;
@@ -12,6 +13,8 @@ export interface Trend {
   supplyGrowth: number | null;
   quantityLatest: number | null;
   avgQuantity7d: number | null;
+  /** "now" is the previous 24 h window's median because every listed unit was at or below the exclusion cutoff. */
+  trendFromPreviousWindow: boolean;
 }
 
 export type Warning = "short_history" | "falling" | "supply_flooding";
@@ -42,10 +45,26 @@ const window24 = (series: SeriesPoint[], end: number): SeriesPoint[] =>
 const ratio = (now: number | null, then: number | null): number | null =>
   now === null || then === null || then === 0 ? null : now / then;
 
-export function trendStats(series: SeriesPoint[], anchorMs: number): Trend {
+/**
+ * `exclude` leaves the cheap listings out of "now": units priced at or below `cutoff` are dropped and now is the lower
+ * quantity-weighted median of the rest (an unknown-quantity step counts one unit). When every unit is at or below the
+ * cutoff, now falls back to the previous 24 h window's median and change_1d is null.
+ */
+export function trendStats(series: SeriesPoint[], anchorMs: number, exclude?: { ladder: LadderStep[]; cutoff: number }): Trend {
   const med = (daysAgo: number) => median(window24(series, anchorMs - daysAgo * DAY).map((p) => p.median));
   const qty = (daysAgo: number) => mean(window24(series, anchorMs - daysAgo * DAY).map((p) => p.quantity));
-  const now = med(0);
+  let now = med(0);
+  let fromPrevious = false;
+  if (exclude) {
+    const units = exclude.ladder.map((s) => ({ price: s.price, quantity: s.unknown ? 1 : s.quantity }));
+    const kept = units.filter((s) => s.price > exclude.cutoff);
+    if (kept.length === 0 && units.length > 0) {
+      now = med(1);
+      fromPrevious = true;
+    } else if (kept.length < units.length) {
+      now = weightedPercentile(kept, kept.reduce((a, s) => a + s.quantity, 0), 0.5);
+    }
+  }
   const change = (d: number) => {
     const then = med(d);
     return now === null || then === null || now <= 0 || then <= 0 ? null : now / then - 1;
@@ -54,7 +73,7 @@ export function trendStats(series: SeriesPoint[], anchorMs: number): Trend {
   const supply3dAgo = qty(3);
   const upToAnchor = series.filter((p) => p.at <= anchorMs);
   return {
-    change1d: change(1),
+    change1d: fromPrevious ? null : change(1),
     change3d: change(3),
     change5d: change(5),
     supplyNow,
@@ -62,6 +81,7 @@ export function trendStats(series: SeriesPoint[], anchorMs: number): Trend {
     supplyGrowth: ratio(supplyNow, supply3dAgo),
     quantityLatest: upToAnchor.length ? upToAnchor[upToAnchor.length - 1].quantity : null,
     avgQuantity7d: mean(upToAnchor.filter((p) => p.at > anchorMs - 7 * DAY).map((p) => p.quantity)),
+    trendFromPreviousWindow: fromPrevious,
   };
 }
 
