@@ -86,10 +86,23 @@ test("change is null when a window median is zero or a window is empty", () => {
 const exSeries = () => hourly(144, (i) => (i >= 120 ? 100 : i >= 96 ? 150 : i >= 48 && i < 72 ? 200 : 120));
 const L = (...s: ({ price: number; quantity: number; unknown?: true })[]) => s;
 
-test("exclude: nothing at or below the cutoff leaves the trend exactly as without it", () => {
+test("exclude: nothing at or below the cutoff makes now the ladder median, and leaves supply and the then-windows alone", () => {
+  // The stored 24 h median (100) may hold a cheap listing bought since; the ladder (80, 80, 90) is what is listed now.
   const ex = { ladder: L({ price: 80, quantity: 2 }, { price: 90, quantity: 1 }), cutoff: 60 };
-  assert.deepEqual(trendStats(exSeries(), ANCHOR, ex), trendStats(exSeries(), ANCHOR));
-  assert.equal(trendStats(exSeries(), ANCHOR, ex).trendFromPreviousWindow, false);
+  const t = trendStats(exSeries(), ANCHOR, ex);
+  const plain = trendStats(exSeries(), ANCHOR);
+  close(t.change1d, 80 / 150 - 1);
+  close(t.change3d, 80 / 200 - 1);
+  close(t.change5d, 80 / 120 - 1);
+  close(plain.change3d, 100 / 200 - 1);
+  assert.equal(t.trendFromPreviousWindow, false);
+  for (const k of ["supplyNow", "supply3dAgo", "supplyGrowth", "quantityLatest", "avgQuantity7d"] as const) {
+    assert.equal(t[k], plain[k], k);
+  }
+});
+
+test("exclude: an empty ladder leaves the trend exactly as without it", () => {
+  assert.deepEqual(trendStats(exSeries(), ANCHOR, { ladder: [], cutoff: 60 }), trendStats(exSeries(), ANCHOR));
 });
 
 test("exclude: now is the lower qty-weighted median of the ladder units above the cutoff", () => {

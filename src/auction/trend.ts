@@ -47,8 +47,17 @@ const ratio = (now: number | null, then: number | null): number | null =>
 
 /**
  * `exclude` leaves the cheap listings out of "now": units priced at or below `cutoff` are dropped and now is the lower
- * quantity-weighted median of the rest (an unknown-quantity step counts one unit). When every unit is at or below the
- * cutoff, now falls back to the previous 24 h window's median and change_1d is null.
+ * quantity-weighted median of the rest (an unknown-quantity step counts one unit). When nothing is at or below the
+ * cutoff, now is still the ladder's median rather than the stored 24 h median, which can hold a cheap listing bought
+ * since. When every unit is at or below the cutoff, now falls back to the previous 24 h window's median and change_1d is
+ * null. Without `exclude`, or with an empty ladder, now is the stored 24 h median. Supply figures and the earlier
+ * windows never depend on `exclude`.
+ *
+ * Why the nothing-excluded case may use the ladder: in find_flips the cutoff is the exact complement of the no_discount
+ * gate (a key with no unit at or below it fails no_discount), so only keys that fail no_discount anyway change, and only
+ * their reason can. Deals and snipes always have their own cheap steps at or below the cutoff, so they are unaffected.
+ * screenedOut's cutoff is at or above evaluateFlip's: when the screen excludes nothing, neither does evaluateFlip, and
+ * both reject no_discount at the latest.
  */
 export function trendStats(series: SeriesPoint[], anchorMs: number, exclude?: { ladder: LadderStep[]; cutoff: number }): Trend {
   const med = (daysAgo: number) => median(window24(series, anchorMs - daysAgo * DAY).map((p) => p.median));
@@ -58,10 +67,10 @@ export function trendStats(series: SeriesPoint[], anchorMs: number, exclude?: { 
   if (exclude) {
     const units = exclude.ladder.map((s) => ({ price: s.price, quantity: s.unknown ? 1 : s.quantity }));
     const kept = units.filter((s) => s.price > exclude.cutoff);
-    if (kept.length === 0 && units.length > 0) {
+    if (units.length > 0 && kept.length === 0) {
       now = med(1);
       fromPrevious = true;
-    } else if (kept.length < units.length) {
+    } else if (kept.length > 0) {
       now = weightedPercentile(kept, kept.reduce((a, s) => a + s.quantity, 0), 0.5);
     }
   }

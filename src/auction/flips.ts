@@ -384,14 +384,15 @@ const median = (xs: number[]): number | null => {
  * unknown), or undefined when the key needs evaluateFlip. Mirrors evaluateFlip's gates, so a change there needs one here
  * (flips.test.ts checks they agree).
  *
- * The trend leaves out units at or below this cap × (1 − minDiscount), as evaluateFlip's does with its own cap. This cap
- * is never below evaluateFlip's (it lacks only the sold median, which can only lower the cap), so neither is its
- * cutoff. With a lower cutoff evaluateFlip keeps every unit kept here plus some cheaper ones, so its ladder "now" is at
- * or below the one here and so are its price changes: a key falling here with units left above the cutoff falls there
- * too (or, when evaluateFlip leaves nothing out, it has no unit at or below its cutoff and is rejected no_discount).
- * When no unit is left above the cutoff here (or the cap is unknown, so the cutoff is), "now" falls back to the
- * previous window, which evaluateFlip may not, so falling is not screened then. Supply figures do not depend on the
- * cutoff, so flooding always is. Keys with no unit at or below the cutoff fail the no-discount test below.
+ * The trend leaves out units at or below this cap × (1 − minDiscount), as evaluateFlip's does with its own cap, and its
+ * "now" is the ladder median of the units above the cutoff even when none is left out (trendStats). This cap is never
+ * below evaluateFlip's (it lacks only the sold median, which can only lower the cap), so neither is its cutoff. When
+ * nothing is left out here, nothing is there either, and both reject the key as no_discount at the latest (the test
+ * below here). Otherwise, with a lower cutoff evaluateFlip keeps every unit kept here plus perhaps some cheaper ones, so
+ * its ladder "now" is at or below the one here and so are its price changes: a key falling here with units left above
+ * the cutoff falls there too. When no unit is left above the cutoff here (or the cap is unknown, so the cutoff is),
+ * "now" falls back to the previous window (or the stored 24 h median), which evaluateFlip's may not, so falling is not
+ * screened then. Supply figures do not depend on the cutoff, so flooding always is.
  */
 export function screenedOut(ladder: LadderStep[], series: SeriesPoint[], anchorMs: number, p: FlipParams, week: boolean): number | undefined {
   if (ladder.length === 0) return undefined;

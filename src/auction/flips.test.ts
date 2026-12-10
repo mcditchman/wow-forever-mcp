@@ -132,8 +132,8 @@ test("rejections name the failing gate", () => {
   const cases: [string, FlipInput, FlipParams, Rejection["reason"]][] = [
     ["history", input({ historyDays: 3 }), P, "short_history"],
     ["no medians", input({ series: [], median7d: null }), P, "short_history"],
-    // Nothing at or below the cutoff (cap 1000 × 0.75): the trend is the 24-hour median's.
-    ["falling", input({ ladder: ladder([800, 1], [1000, 4]), series: hourly(WEEK, (i) => (i >= WEEK - 24 ? 750 : 1000)) }), P, "falling"],
+    // Nothing at or below the cutoff (cap 1000 × 0.75): "now" is the whole ladder's median, 780.
+    ["falling", input({ ladder: ladder([760, 1], [780, 4]), series: hourly(WEEK, (i) => (i >= WEEK - 24 ? 750 : 1000)) }), P, "falling"],
     ["flood", input({ series: hourly(WEEK, () => 1000, (i) => (i >= WEEK - 24 ? 10 : 4)) }), P, "supply_flooding"],
     ["discount", input({ ladder: ladder([900, 1], [1000, 4]), median7d: 1000 }), P, "no_discount"],
     ["no sales", input({ sells: null }), P, "no_sales_data"],
@@ -158,8 +158,8 @@ test("rejection numbers carry the cap, discount, trend and k=1 plan", () => {
   assert.equal(nd.numbers.per_day, 5);
   assert.equal(nd.numbers.cost_1, undefined);
 
-  const falling = rejection(evaluateFlip(input({ ladder: ladder([800, 1], [1000, 4]), series: hourly(WEEK, (i) => (i >= WEEK - 24 ? 750 : 1000)) }), P));
-  assert.ok(falling.numbers.change_3d !== null && Math.abs(falling.numbers.change_3d! + 0.25) < 1e-9);
+  const falling = rejection(evaluateFlip(input({ ladder: ladder([760, 1], [780, 4]), series: hourly(WEEK, (i) => (i >= WEEK - 24 ? 750 : 1000)) }), P));
+  assert.ok(falling.numbers.change_3d !== null && Math.abs(falling.numbers.change_3d! - (780 / 1000 - 1)) < 1e-9);
   assert.ok("change_5d" in falling.numbers && "supply_growth" in falling.numbers);
   for (const k of ["spike_ratio", "sold_median_30d", "sold_count_30d"]) assert.ok(k in falling.numbers, k);
 
@@ -323,11 +323,15 @@ test("a single-listing market with enough sales relists at the sold median when 
   const high = rejection(evaluateFlip(input({ ...single, sold: { median: 1100, count: 3 } }), P));
   assert.equal(high.reason, "spike");
   assert.equal(high.numbers.relist_cap, 1000);
-  // The sold-adjusted cap also sets the trend cutoff and the discount: 700 is not 25% under 800.
-  const r = rejection(evaluateFlip(input({ ...single, ladder: ladder([700, 1]), median30d: 1000, sold: { median: 800, count: 2 } }), P));
-  assert.equal(r.reason, "no_discount");
+  // The sold-adjusted cap also sets the trend cutoff and the discount: 700 is not 25% under 800, so it stays in "now"
+  // (700 against 1000 three days ago, falling) and fails no_discount too.
+  const { result, checks } = checkFlip(input({ ...single, ladder: ladder([700, 1]), median30d: 1000, sold: { median: 800, count: 2 } }), P);
+  const r = rejection(result);
+  assert.equal(r.reason, "falling");
+  assert.ok(Math.abs(r.numbers.change_3d! - (700 / 1000 - 1)) < 1e-9);
   assert.equal(r.numbers.relist_cap, 800);
   assert.ok(r.discount !== null && Math.abs(r.discount - (1 - 700 / 800)) < 1e-9);
+  assert.equal(checks.find((c) => c.gate === "no_discount")!.pass, false);
 });
 
 test("sale data outside a single-listing market is information only", () => {
@@ -404,7 +408,7 @@ test("rejection order: spike after supply_flooding and before no_sale_evidence a
   const falling = hourly(WEEK, (i) => (i >= WEEK - 24 ? 750 : 1000));
   const cases: [string, FlipInput, Rejection["reason"]][] = [
     ["short history and a spike", input({ ...spiky, historyDays: 3 }), "short_history"],
-    ["falling and a spike", input({ ...spiky, series: falling, ladder: ladder([800, 1], [1000, 4]) }), "falling"],
+    ["falling and a spike", input({ ...spiky, series: falling, ladder: ladder([760, 1], [780, 4]) }), "falling"],
     ["flooding and a spike", input({ ...spiky, series: flooding }), "supply_flooding"],
     ["a spike in a single-listing market without sales", input({ ...spiky, series: flat(1000, 1) }), "spike"],
     ["a spike without a discount", input({ ...spiky, ladder: ladder([900, 1], [1000, 4]) }), "spike"],
@@ -505,6 +509,12 @@ test("screenedOut: whenever it screens a key out, evaluateFlip rejects it with a
   assert.equal(sOut(shapes.falling, ladder([300, 3])), undefined);
   assert.equal(rejection(evaluateFlip(input({ ladder: ladder([300, 3]), series: shapes.falling, median7d: weekMedian(shapes.falling) }), P)).reason, "falling");
   assert.notEqual(sOut(shapes.flooding, ladder([300, 3])), undefined);
+  // Nothing at or below the cutoff: "now" is the whole ladder (980, not the dragged 300), so the key is not falling but
+  // fails no_discount, in the screen and in evaluateFlip alike.
+  assert.notEqual(sOut(shapes.dragged, ladder([900, 1], [980, 4])), undefined);
+  const undiscounted = checkFlip(input({ ladder: ladder([900, 1], [980, 4]), series: shapes.dragged, median7d: weekMedian(shapes.dragged) }), P);
+  assert.equal(rejection(undiscounted.result).reason, "no_discount");
+  assert.ok(Math.abs(undiscounted.checks.find((c) => c.gate === "falling")!.values.change_3d! - (980 / 1000 - 1)) < 1e-9);
   // A real flip is never screened out.
   for (const week of [true, false]) {
     const inp = input({ median7d: week ? weekMedian(flat()) : 1100 });
@@ -654,7 +664,7 @@ const REJECTION_CASES = (): [string, FlipInput, FlipParams, RejectReason | "any"
   const cases: [string, FlipInput, FlipParams, RejectReason | "any"][] = [
     ["history", input({ historyDays: 3 }), P, "short_history"],
     ["no medians", input({ series: [], median7d: null }), P, "short_history"],
-    ["falling", input({ ladder: ladder([800, 1], [1000, 4]), series: fallingSeries }), P, "falling"],
+    ["falling", input({ ladder: ladder([760, 1], [780, 4]), series: fallingSeries }), P, "falling"],
     ["flood", input({ series: flooding }), P, "supply_flooding"],
     ["discount", input({ ladder: ladder([900, 1], [1000, 4]), median7d: 1000 }), P, "no_discount"],
     ["no sales", input({ sells: null }), P, "no_sales_data"],
@@ -673,10 +683,10 @@ const REJECTION_CASES = (): [string, FlipInput, FlipParams, RejectReason | "any"
     ["rageclaw, no sale data", input(rageclaw), P, "no_sale_evidence"],
     ["rageclaw, one sold", input({ ...rageclaw, sold: { median: 356800, count: 1 } }), P, "no_sale_evidence"],
     ["sold median above the cap", input({ ...single, sold: { median: 1100, count: 3 } }), P, "spike"],
-    ["sold-adjusted cap", input({ ...single, ladder: ladder([700, 1]), median30d: 1000, sold: { median: 800, count: 2 } }), P, "no_discount"],
+    ["sold-adjusted cap", input({ ...single, ladder: ladder([700, 1]), median30d: 1000, sold: { median: 800, count: 2 } }), P, "falling"],
     ["sale data, no sales", input({ sold: { median: 300, count: 5 }, sells: null }), P, "no_sales_data"],
     ["short history and a spike", input({ ...spiky, historyDays: 3 }), P, "short_history"],
-    ["falling and a spike", input({ ...spiky, series: fallingSeries, ladder: ladder([800, 1], [1000, 4]) }), P, "falling"],
+    ["falling and a spike", input({ ...spiky, series: fallingSeries, ladder: ladder([760, 1], [780, 4]) }), P, "falling"],
     ["flooding and a spike", input({ ...spiky, series: flooding }), P, "supply_flooding"],
     ["a spike in a single-listing market without sales", input({ ...spiky, series: flat(1000, 1) }), P, "spike"],
     ["a spike without a discount", input({ ...spiky, ladder: ladder([900, 1], [1000, 4]) }), P, "spike"],
@@ -781,16 +791,18 @@ test("checkFlip: every gate is listed once, in the rejection order", () => {
 });
 
 test("checkFlip: gates after a failure are still computed where they can be", () => {
-  // Falling, with sales: the discount and the 1-unit plan are still known. This key's one unit is above the cutoff 750.
-  const falling = input({ ladder: ladder([800, 1], [1000, 4]), series: hourly(WEEK, (i) => (i >= WEEK - 24 ? 750 : 1000)) });
+  // Falling, with sales: the discount and the 1-unit plan are still known. This key's units are all above the cutoff 750,
+  // so "now" is the ladder's median, 780.
+  const falling = input({ ladder: ladder([760, 1], [780, 4]), series: hourly(WEEK, (i) => (i >= WEEK - 24 ? 750 : 1000)) });
   const { result, checks } = checkFlip(falling, P);
   assert.equal(rejection(result).reason, "falling");
-  assert.deepEqual(checkOf(checks, "no_discount"), { gate: "no_discount", pass: false, values: { cheapest: 800, relist_cap: 1000, min_discount: 0.25 } });
+  assert.deepEqual(checkOf(checks, "no_discount"), { gate: "no_discount", pass: false, values: { cheapest: 760, relist_cap: 1000, min_discount: 0.25 } });
   assert.equal(checkOf(checks, "no_sales_data").pass, true);
+  // The plan gates read the best plan: all five units, relisted at the cap 1000.
   const slow = checkOf(checks, "too_slow");
-  assert.deepEqual(slow.values, { days_to_sell: 5 / 3, competing_units: 4, max_days_to_sell: 3 });
+  assert.deepEqual(slow.values, { days_to_sell: 5 / 3, competing_units: 0, max_days_to_sell: 3 });
   assert.equal(slow.pass, true);
-  assert.equal(checkOf(checks, "over_budget").values.cost, 800);
+  assert.equal(checkOf(checks, "over_budget").values.cost, 760 + 4 * 780);
   // Falling with every unit under the cutoff: it has a discount.
   const steepFall = hourly(WEEK, (i) => (i < WEEK - 120 ? 1000 : Math.round(1000 - (400 * (i - (WEEK - 120))) / 120)));
   const under = checkFlip(input({ ladder: ladder([300, 3]), series: steepFall, median7d: weekMedian(steepFall) }), P);

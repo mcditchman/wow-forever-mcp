@@ -43,6 +43,11 @@ const TODO: Record<string, string> = {
  *   or below the cutoff (cap 11,001,200 × 0.75 = 8,250,900), so "now" is the previous 24-hour window (9,900,000) against
  *   17,001,200 five days ago: change_5d -41.8% (it was -17.6% on the 24-hour median, 14,001,200). The ladder is left as
  *   captured.
+ * - Plans: Sageblade, falling -> no_discount (final review: with nothing at or below the cutoff, "now" is the ladder's
+ *   median, not the stored 24-hour median). Every listing (1,450,000-1,490,097) is above the cap 1,179,998, let alone the
+ *   cutoff 884,998.5, so it fails no_discount either way. The 24-hour median (1,000,098) held cheaper listings since gone
+ *   and read change_5d -32.9% (falling); the ladder median 1,490,097 reads change_3d +35.5%, change_5d +0.0%.
+ *   Black Dragonscale Shoulders and Master's Bracers keep falling on the ladder median (change_3d -36.8% / -20.2%).
  */
 
 test("fixture covers every R§7 item", () => {
