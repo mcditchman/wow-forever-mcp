@@ -1312,6 +1312,33 @@ test("find_flips relists a single-listing item at its recorded sale price", asyn
   assert.ok(r.flips[0].flags.includes("single_listing_market"));
 });
 
+test("find_flips gives sales_recorded_since and notes a sale record younger than 30 days", async () => {
+  const { deps, store } = setup();
+  hourlySeries(store, 7 * 24, () => 2_000_000, [[1_000_000, 1], [2_000_000, 9]]);
+  const none: any = await findFlips(deps, { house: 113 });
+  assert.equal(none.sales_recorded_since, null);
+  assert.ok("sales_recorded_since" in none);
+  assert.match(none.note, /No sale prices are recorded for this house yet, so sold_count_30d/);
+  seedSold(store, "2840", 1_500_000, 1, 3);
+  const day = new Date(Math.floor((Date.now() - 3 * DAYMS + HOUR) / DAYMS) * DAYMS).toISOString().slice(0, 10);
+  for (const args of [{ house: 113 }, { house: 113, items: [2840] }]) {
+    const r: any = await findFlips(deps, args);
+    assert.equal(r.sales_recorded_since, day, JSON.stringify(args));
+    assert.ok(r.note.includes(`recorded only since ${day}`), r.note);
+    assert.match(r.note, /sold_count_30d and no_sale_evidence/);
+    assert.match(r.note, /2 recorded sales of that exact variant/);
+  }
+  const strict: any = await findFlips(deps, { house: 113, min_sold_count: 3 });
+  assert.match(strict.note, /3 recorded sales of that exact variant/);
+  // A record reaching back 30 days or more: no such note.
+  const back = setup();
+  hourlySeries(back.store, 7 * 24, () => 2_000_000, [[1_000_000, 1], [2_000_000, 9]]);
+  seedSold(back.store, "2840", 1_500_000, 1, 31);
+  const old: any = await findFlips(back.deps, { house: 113 });
+  assert.equal(old.sales_recorded_since, new Date(Math.floor((Date.now() - 31 * DAYMS + HOUR) / DAYMS) * DAYMS).toISOString().slice(0, 10));
+  assert.ok(!old.note.includes("recorded only since"), old.note);
+});
+
 test("find_flips flags unknown_variant for a bonus set the suffix catalog lacks", async () => {
   const { deps, store } = setup();
   mergeSuffixes(store, { "12718": { name: "of the Defender", stats: { Stamina: 5 } } });

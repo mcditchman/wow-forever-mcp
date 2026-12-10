@@ -1020,6 +1020,21 @@ function flipNotes(p: FlipParams): string[] {
   ];
 }
 
+/**
+ * How far back the house's sale prices go (the sold figures read the anchor's UTC day and the 29 before): the oldest
+ * recorded day as an ISO date (null when none), and a note when the record is shorter than those 30 days.
+ */
+function salesRecord(store: AuctionStore, house: number, anchorMs: number, p: FlipParams): { since: string | null; note?: string } {
+  const day = store.oldestSoldDay(house);
+  const since = day === null ? null : iso(day * DAY).slice(0, 10);
+  if (day !== null && day <= Math.floor(anchorMs / DAY) - 29) return { since };
+  const what = since === null ? "No sale prices are recorded for this house yet" : `Sale prices are recorded only since ${since}`;
+  return {
+    since,
+    note: `${what}, so sold_count_30d and no_sale_evidence cover a shorter record than 30 days, and single-listing items need ${p.minSoldCount} recorded sales of that exact variant to pass.`,
+  };
+}
+
 /** The parameters in effect, echoed in the answer. */
 function paramsOut(p: FlipParams, limit: number, compact: boolean, rejectedLimit: number) {
   return {
@@ -1062,6 +1077,8 @@ export async function findFlips(deps: AuctionDeps, args: FlipsArgs): Promise<unk
   const rejectedLimit = args.rejected_limit ?? (compact ? COMPACT_REJECTED_LIMIT : MAX_REJECTED);
   const suffixes = loadSuffixes(store);
   const overlay = store.cheapestOverlay(house.id);
+  const sales = salesRecord(store, house.id, anchor, p);
+  const notes = [...flipNotes(p), ...(sales.note ? [sales.note] : [])];
   if (args.items) {
     const entries = await checkItems(deps, house.id, args.items, anchor, now, p, compact, suffixes);
     return {
@@ -1069,9 +1086,10 @@ export async function findFlips(deps: AuctionDeps, args: FlipsArgs): Promise<unk
       as_of: iso(anchor),
       prices_from: pricesFrom(store, house.id, now, overlay),
       next_blizzard_prices: nextBlizzardPrices(store, house.id, now),
+      sales_recorded_since: sales.since,
       params: { ...paramsOut(p, limit, compact, rejectedLimit), items: args.items },
       items: entries,
-      note: flipNotes(p).join(" "),
+      note: notes.join(" "),
     };
   }
   const ladders = store.allLadders(house.id, overlay);
@@ -1091,13 +1109,13 @@ export async function findFlips(deps: AuctionDeps, args: FlipsArgs): Promise<unk
   const rows = top.map((f) =>
     flipRow(f, head(f.itemKey), sells.get(f.itemKey), vendorSell.get(itemIdOf(f.itemKey)), deposits.get(f.itemKey), unknownVariant(f.itemKey), compact),
   );
-  const notes = flipNotes(p);
   if (top.length === 0 && !includeRejected && candidates.length > 0) notes.push(`${candidates.length} candidates were rejected; include_rejected shows why.`);
   return {
     house: houseOut,
     as_of: iso(anchor),
     prices_from: pricesFrom(store, house.id, now, overlay),
     next_blizzard_prices: nextBlizzardPrices(store, house.id, now),
+    sales_recorded_since: sales.since,
     params: paramsOut(p, limit, compact, rejectedLimit),
     flips: rows,
     ...(includeRejected ? { rejected: shown.map((r) => (compact ? { ...head(r.itemKey), ...compactRejection(r) } : { ...head(r.itemKey), reason: r.reason, key_numbers: keyNumbers(r) })) } : {}),
@@ -1400,7 +1418,7 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
   const d = FLIP_DEFAULTS;
   tool(
     "find_flips",
-    "Find flips that make money now: items listed well below a recent resale price that are not falling, not flooding with new supply, not a price spike, and have enough history. Each flip has a buy plan (the cheapest units, which you must buy out so nobody undercuts you: steps, units, total cost), the relist price (the lower of the median from 54 to 6 hours ago and the 7-day median, and relist_basis, which one; in a single-listing market it is also capped at the median price its probably-sold auctions fetched over 30 days, basis sold_30d), total and per-unit profit after the 5% AH cut (the deposit is refunded on sale, so it is left out), ROI, days to sell (counting competing_units: listings priced just above your relist that sell first), sells per day (raw and adjusted), the 1/3/5-day change of the 24-hour median, supply now vs 3 days ago (the trend leaves out the listings you would buy, so a discount does not read as a fall), medians, history days, spike_ratio (relist price ÷ 30-day median), sold_median_30d and sold_count_30d (auctions recorded as probably sold), the vendor sell price, your deposit per unit when the addon recorded you posting it, and flags (unknown_quantity, single_listing_market, short_sales_window, no_trend_data: nothing listed 3 days ago so change_3d or supply_growth is unknown and the falling and flooding gates had no evidence, no_30d_baseline: too little history for the spike check, trend_from_previous_window: every listing is a buy target so the trend uses the previous 24 hours, unknown_variant: the suffix catalog lacks this bonus set, no_deposit_data). Ranked by profit per day of waiting. Days to sell use the market sells per_day times sales_adjust, because the market figure counts cancels as sales (its share counts cancels too, so it cannot correct this); your own record's rate is used as is. include_rejected also lists rejected candidates with the reason (short_history, falling, supply_flooding, spike, no_sale_evidence: a single-listing market with too few recorded sales, no_discount, no_sales_data, over_budget, too_slow, low_profit) and the numbers behind it. compact (default) trims buy plans to 5 steps plus a summary and rejected rows to the numbers their reason was decided on, 25 rows (rejected_limit); compact false gives everything, 100 rows. items checks named items instead: the answer has items (each with result and all ten checks with their numbers) in place of flips and rejected. " + SELLS_DESCRIPTION,
+    "Find flips that make money now: items listed well below a recent resale price that are not falling, not flooding with new supply, not a price spike, and have enough history. Each flip has a buy plan (the cheapest units, which you must buy out so nobody undercuts you: steps, units, total cost), the relist price (the lower of the median from 54 to 6 hours ago and the 7-day median, and relist_basis, which one; in a single-listing market it is also capped at the median price its probably-sold auctions fetched over 30 days, basis sold_30d), total and per-unit profit after the 5% AH cut (the deposit is refunded on sale, so it is left out), ROI, days to sell (counting competing_units: listings priced just above your relist that sell first), sells per day (raw and adjusted), the 1/3/5-day change of the 24-hour median, supply now vs 3 days ago (the trend leaves out the listings you would buy, so a discount does not read as a fall), medians, history days, spike_ratio (relist price ÷ 30-day median), sold_median_30d and sold_count_30d (auctions recorded as probably sold; the top-level sales_recorded_since is the oldest day of that record), the vendor sell price, your deposit per unit when the addon recorded you posting it, and flags (unknown_quantity, single_listing_market, short_sales_window, no_trend_data: nothing listed 3 days ago so change_3d or supply_growth is unknown and the falling and flooding gates had no evidence, no_30d_baseline: too little history for the spike check, trend_from_previous_window: every listing is a buy target so the trend uses the previous 24 hours, unknown_variant: the suffix catalog lacks this bonus set, no_deposit_data). Ranked by profit per day of waiting. Days to sell use the market sells per_day times sales_adjust, because the market figure counts cancels as sales (its share counts cancels too, so it cannot correct this); your own record's rate is used as is. include_rejected also lists rejected candidates with the reason (short_history, falling, supply_flooding, spike, no_sale_evidence: a single-listing market with too few recorded sales, no_discount, no_sales_data, over_budget, too_slow, low_profit) and the numbers behind it. compact (default) trims buy plans to 5 steps plus a summary and rejected rows to the numbers their reason was decided on, 25 rows (rejected_limit); compact false gives everything, 100 rows. items checks named items instead: the answer has items (each with result and all ten checks with their numbers) in place of flips and rejected. " + SELLS_DESCRIPTION,
     {
       budget_copper: z.number().int().min(0).optional().describe("Most copper to spend on one item's buy plan (default: no cap)"),
       min_profit_copper: z.number().int().min(0).optional().describe(`Minimum total profit of the buy plan after the cut, copper (default ${d.minProfit}, ${fmt.money(d.minProfit)})`),

@@ -1,7 +1,7 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { mkdirSync, existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import type { ItemSummary, LadderStep, SnapshotSummary } from "./summarize.js";
+import { weightedPercentile, type ItemSummary, type LadderStep, type SnapshotSummary } from "./summarize.js";
 import type { CommodityFlag } from "./gameFormat.js";
 import { overlayLadder, type CheapestRow, type MappedRow } from "./cheapest.js";
 import { SALES_DDL, SalesTables } from "./salesStore.js";
@@ -343,6 +343,7 @@ export const STORE_SQL = {
   soldSince: `SELECT k.item_key AS item_key, s.price AS price, SUM(s.qty) AS qty, SUM(s.auctions) AS auctions
     FROM keys k JOIN left_sold_daily s ON s.key_id=k.id AND s.day>=?2
     WHERE k.house=?1 AND k.item_key IN (SELECT value FROM json_each(?3)) GROUP BY k.id, s.price ORDER BY k.id, s.price`,
+  oldestSoldDay: "SELECT MIN(s.day) AS d FROM keys k JOIN left_sold_daily s ON s.key_id=k.id WHERE k.house=?1",
   pruneLeftDays: "DELETE FROM left_days WHERE house=?1 AND day<?2",
   /** Rolls closed day ?2 (rows in [?3, ?4)) of house ?1 into left_daily / left_days; replaces what is there. */
   leftRollDaily: `INSERT OR REPLACE INTO left_daily (key_id, day, early_qty, early_listings, early_cheap_qty, late_qty, late_listings, partial_qty)
@@ -1427,30 +1428,26 @@ export class AuctionStore {
   soldSince(house: number, itemKeys: string[], fromDay: number): Map<string, { median: number; count: number }> {
     const out = new Map<string, { median: number; count: number }>();
     if (itemKeys.length === 0) return out;
-    const rows = new Map<string, { price: number; qty: number }[]>();
+    const rows = new Map<string, LadderStep[]>();
     const counts = new Map<string, number>();
     for (const r of this.st(STORE_SQL.soldSince).iterate(house, fromDay, JSON.stringify(itemKeys)) as Iterable<Row>) {
       const key = String(r.item_key);
       let steps = rows.get(key);
       if (!steps) rows.set(key, (steps = []));
-      steps.push({ price: Number(r.price), qty: Number(r.qty) });
+      steps.push({ price: Number(r.price), quantity: Number(r.qty) });
       counts.set(key, (counts.get(key) ?? 0) + Number(r.auctions));
     }
     for (const [key, steps] of rows) {
-      const total = steps.reduce((n, s) => n + s.qty, 0);
-      const rank = Math.max(1, Math.ceil(total * 0.5));
-      let seen = 0;
-      let med = steps[steps.length - 1].price;
-      for (const s of steps) {
-        seen += s.qty;
-        if (seen >= rank) {
-          med = s.price;
-          break;
-        }
-      }
-      out.set(key, { median: med, count: counts.get(key)! });
+      const total = steps.reduce((n, s) => n + s.quantity, 0);
+      out.set(key, { median: weightedPercentile(steps, total, 0.5), count: counts.get(key)! });
     }
     return out;
+  }
+
+  /** The house's oldest UTC day with a recorded sale price (left_sold_daily), or null when it has none. */
+  oldestSoldDay(house: number): number | null {
+    const r = this.st(STORE_SQL.oldestSoldDay).get(house) as Row | undefined;
+    return r?.d === null || r?.d === undefined ? null : Number(r.d);
   }
 
   /** What the comparison has seen so far: oldest interval (ms), interval and long-gap counts, and the bucket-rule check. */

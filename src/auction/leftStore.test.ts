@@ -319,6 +319,18 @@ test("soldSince gives the lower quantity-weighted median and auction count since
   });
 });
 
+test("oldestSoldDay is the house's first UTC day with a recorded sale price, else null", () => {
+  withStore((_p, open) => {
+    const s = open();
+    assert.equal(s.oldestSoldDay(110), null);
+    s.saveLeftInterval(110, "main", D0 + HOUR, [auc(1)], "first");
+    s.saveLeftInterval(110, "main", D0 + DAY + HOUR, [auc(2)], soldCmp("2840", [[100, 1, 1]]));
+    s.saveLeftInterval(110, "main", D0 + 3 * DAY, [auc(3)], soldCmp("6000", [[300, 3, 1]]));
+    assert.equal(s.oldestSoldDay(110), Math.floor(D0 / DAY) + 1);
+    assert.equal(s.oldestSoldDay(111), null);
+  });
+});
+
 test("a re-rolled day does not double-count sold rows", () => {
   withStore((_p, open) => {
     const s = open();
