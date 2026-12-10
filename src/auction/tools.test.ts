@@ -1051,8 +1051,8 @@ test("find_flips rejects a falling item with include_rejected", async () => {
 
 test("deals and snipes rows carry change_3d, change_5d, supply_growth and warning", async () => {
   const { deps, store } = setup();
-  // 1000 until three days ago, 700 since; the last snapshot lists 2 at 300 under 5 at 1000.
-  hourlySeries(store, 7 * 24, (h) => (h > 72 ? 1000 : 700), [[300, 2], [1000, 5]], 5);
+  // 1000 until three days ago, 700 since; the last snapshot lists 2 at 300 under 5 at 700 (the 300s are left out of "now").
+  hourlySeries(store, 7 * 24, (h) => (h > 72 ? 1000 : 700), [[300, 2], [700, 5]], 5);
   const d: any = await findAuctionDeals(deps, { house: 113 });
   assert.equal(d.deals.length, 1);
   const s: any = await findAuctionSnipes(deps, { house: 113 });
@@ -1071,6 +1071,54 @@ test("deals and snipes rows carry change_3d, change_5d, supply_growth and warnin
   assert.equal(sn.snipes[0].change_3d, null);
   assert.equal(sn.snipes[0].supply_growth, null);
   assert.equal(sn.snipes[0].warning, "short_history");
+});
+
+/** 1000 for six days, then `low` for the last 24 hours: the series median follows the cheap listing. */
+const dipSeries = (store: AuctionStore, lastLadder: [number, number][], low = 600) =>
+  hourlySeries(store, 7 * 24, (h) => (h < 24 ? low : 1000), lastLadder, 10);
+
+test("find_auction_snipes: the snipe's own cheap listing does not make it falling", async () => {
+  const { deps, store } = setup();
+  // The last 24 h median is the one cheap listing (600); the rest sit at the 3-days-ago median (1000).
+  hourlySeries(store, 7 * 24, (h) => (h > 72 ? 1000 : 600), [[600, 1], [1000, 9]]);
+  const s: any = await findAuctionSnipes(deps, { house: 113 });
+  assert.equal(s.snipes.length, 1);
+  assert.equal(s.snipes[0].change_3d, "+0%");
+  assert.notEqual(s.snipes[0].warning, "falling");
+  assert.equal(s.snipes[0].trend_from_previous_window, undefined);
+});
+
+test("find_auction_deals: the qualifying steps are left out of the warning's trend", async () => {
+  const { deps, store } = setup();
+  // median_7d 1000, threshold 0.3: cutoff 700, inclusive, so the 600 and 700 listings are left out of "now".
+  hourlySeries(store, 7 * 24, (h) => (h > 72 ? 1000 : 600), [[600, 1], [700, 1], [1000, 8]]);
+  const d: any = await findAuctionDeals(deps, { house: 113 });
+  assert.equal(d.deals.length, 1);
+  assert.equal(d.deals[0].change_3d, "+0%");
+  assert.notEqual(d.deals[0].warning, "falling");
+  assert.equal(d.deals[0].trend_from_previous_window, undefined);
+  // A listing just over the cutoff stays in: now is the median of 710 and 1000 listings, still falling.
+  const over = setup();
+  hourlySeries(over.store, 7 * 24, (h) => (h > 72 ? 1000 : 600), [[600, 1], [710, 9]]);
+  const o: any = await findAuctionDeals(over.deps, { house: 113 });
+  assert.equal(o.deals[0].change_3d, "-29%");
+  assert.equal(o.deals[0].warning, "falling");
+});
+
+test("trend_from_previous_window appears only when every listing is under the cutoff", async () => {
+  const everyUnder = setup();
+  dipSeries(everyUnder.store, [[600, 5]]);
+  const d: any = await findAuctionDeals(everyUnder.deps, { house: 113 });
+  assert.equal(d.deals.length, 1);
+  assert.equal(d.deals[0].trend_from_previous_window, true);
+  assert.notEqual(d.deals[0].warning, "falling");
+  const s: any = await findAuctionSnipes(everyUnder.deps, { house: 113 });
+  if (s.snipes.length) assert.ok(s.snipes[0].trend_from_previous_window === undefined || s.snipes[0].trend_from_previous_window === true);
+  const some = setup();
+  dipSeries(some.store, [[600, 1], [1000, 9]]);
+  const d2: any = await findAuctionDeals(some.deps, { house: 113 });
+  assert.equal(d2.deals.length, 1);
+  assert.ok(!("trend_from_previous_window" in d2.deals[0]));
 });
 
 test("TREND_DESCRIPTION states the warning thresholds find_flips' defaults use, and no_trend_data", () => {

@@ -473,7 +473,10 @@ export async function findAuctionDeals(deps: AuctionDeps, args: DealsArgs): Prom
   const top = deals.slice(0, limit);
   const names = await items.names([...new Set(top.map((d) => d.itemId))]);
   const sells = await sellsFor(deps, house.id, top.map((d) => ({ itemId: d.itemId, itemKey: d.itemKey })), now);
-  const trends = trendColumns(store, house.id, top.map((d) => d.itemKey), last);
+  const trends = trendColumns(
+    store, house.id, top.map((d) => d.itemKey), last,
+    new Map(top.map((d) => [d.itemKey, { ladder: ladders.get(d.itemKey) ?? [], cutoff: d.median7d * (1 - threshold) }])),
+  );
   const out: Record<string, unknown> = {
     house: houseOut,
     as_of: iso(last),
@@ -550,7 +553,10 @@ export async function findAuctionSnipes(deps: AuctionDeps, args: SnipesArgs): Pr
   const top = snipes.slice(0, args.limit ?? 20);
   const names = await items.names([...new Set(top.map((s) => s.itemId))]);
   const sells = await sellsFor(deps, house.id, top.map((s) => ({ itemId: s.itemId, itemKey: s.itemKey })), now);
-  const trends = trendColumns(store, house.id, top.map((s) => s.itemKey), last);
+  const trends = trendColumns(
+    store, house.id, top.map((s) => s.itemKey), last,
+    new Map(top.map((s) => [s.itemKey, { ladder: ladders.get(s.itemKey) ?? [], cutoff: Math.max(...s.cheapSteps.map((c) => c.price)) }])),
+  );
   const notes = [SELLS_NOTE];
   const blizzard = (["main", "commodities"] as const).some((ep) => store.currentSource(house.id, ep)?.kind === "blizzard");
   if (blizzard) notes.push("Blizzard data is up to an hour old; a snipe may already be bought (see prices_from).");
@@ -599,7 +605,9 @@ export const TREND_DESCRIPTION =
   "Each row also has change_3d and change_5d (24-hour median now vs 3 and 5 days ago), supply_growth (quantity listed now vs 3 days ago) and warning: " +
   `short_history (under ${FLIP_DEFAULTS.minHistoryDays} days of data), falling (${fallingText(FLIP_DEFAULTS)}), ` +
   `supply_flooding (over ×${FLIP_DEFAULTS.maxSupplyGrowth} with ${FLOOD_MIN_QUANTITY}+ listed), or, when none of those applies, ` +
-  "no_trend_data (nothing listed 3 days ago, so change_3d or supply_growth is null and the falling and flooding checks had no evidence); null when none. Rows are flagged, never filtered.";
+  "no_trend_data (nothing listed 3 days ago, so change_3d or supply_growth is null and the falling and flooding checks had no evidence); null when none. " +
+  "The trend leaves out the row's own cheap listings (the deal's qualifying steps, the snipe's cheap steps), so a bargain does not read as a fall; " +
+  "trend_from_previous_window: true marks a row where every listing is one of them, so the trend's \"now\" is the previous 24 hours. Rows are flagged, never filtered.";
 
 export interface TrendColumns {
   change_3d: string | null;
@@ -607,26 +615,37 @@ export interface TrendColumns {
   supply_growth: string | null;
   /** The first R§6 warning, else no_trend_data when change_3d or supply_growth is missing, else null. */
   warning: Warning | "no_trend_data" | null;
+  /** Every listed unit is under the cutoff, so "now" is the previous 24 h window; present only then. */
+  trend_from_previous_window?: true;
 }
 
 /**
  * R§6 warning columns for the rows a tool returns: the 24-hour-window changes over 3 and 5 days, supply growth over 3
  * days and the first warning at find_flips' default thresholds (history days from the 30-day median), or no_trend_data
  * when none applies but the 3-day evidence is missing. Flags only; one series read and one median read over the given keys.
+ * `exclude` leaves a key's cheap listings (its ladder's units priced at or below the cutoff) out of "now"; other keys are unchanged.
  */
-export function trendColumns(store: AuctionStore, house: number, keys: string[], anchorMs: number): Map<string, TrendColumns> {
+export function trendColumns(
+  store: AuctionStore,
+  house: number,
+  keys: string[],
+  anchorMs: number,
+  exclude?: Map<string, { ladder: LadderStep[]; cutoff: number }>,
+): Map<string, TrendColumns> {
   const out = new Map<string, TrendColumns>();
   if (keys.length === 0) return out;
   const series = store.baselineSeriesFor(house, keys, anchorMs - TREND_READ_DAYS * DAY);
   const history = store.medianSince(house, keys, anchorMs - 30 * DAY);
   for (const key of keys) {
-    const t = trendStats(series.get(key) ?? [], anchorMs);
-    out.set(key, {
+    const t = trendStats(series.get(key) ?? [], anchorMs, exclude?.get(key));
+    const cols: TrendColumns = {
       change_3d: signedOrNull(t.change3d),
       change_5d: signedOrNull(t.change5d),
       supply_growth: growthText(t.supplyGrowth),
       warning: warningFor(t, history.get(key)?.days ?? 0, FLIP_DEFAULTS) ?? (noTrendData(t) ? "no_trend_data" : null),
-    });
+    };
+    if (t.trendFromPreviousWindow) cols.trend_from_previous_window = true;
+    out.set(key, cols);
   }
   return out;
 }
