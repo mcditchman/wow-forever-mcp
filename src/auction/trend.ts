@@ -96,10 +96,16 @@ export function recentMedian(series: SeriesPoint[], anchorMs: number): number | 
  */
 export const noTrendData = (t: Trend): boolean => t.change3d === null || t.supplyGrowth === null;
 
+/** warningFor's gates one by one; an unknown change or supply growth passes its gate. */
+export const isShortHistory = (historyDays: number, th: WarnThresholds): boolean => historyDays < th.minHistoryDays;
+export const isFalling = (t: Trend, th: WarnThresholds): boolean =>
+  (t.change3d !== null && t.change3d < -th.maxDrop3d) || (t.change5d !== null && t.change5d < -th.maxDrop5d);
+export const isFlooding = (t: Trend, th: WarnThresholds): boolean =>
+  t.supplyGrowth !== null && t.supplyGrowth > th.maxSupplyGrowth && (t.quantityLatest ?? 0) >= FLOOD_MIN_QUANTITY;
+
 export function warningFor(t: Trend, historyDays: number, th: WarnThresholds): Warning | undefined {
-  if (historyDays < th.minHistoryDays) return "short_history";
-  if ((t.change3d !== null && t.change3d < -th.maxDrop3d) || (t.change5d !== null && t.change5d < -th.maxDrop5d)) return "falling";
-  if (t.supplyGrowth !== null && t.supplyGrowth > th.maxSupplyGrowth && (t.quantityLatest ?? 0) >= FLOOD_MIN_QUANTITY)
-    return "supply_flooding";
+  if (isShortHistory(historyDays, th)) return "short_history";
+  if (isFalling(t, th)) return "falling";
+  if (isFlooding(t, th)) return "supply_flooding";
   return undefined;
 }

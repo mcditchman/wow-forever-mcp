@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   CANDIDATE_SAMPLE_HOURS, FLIP_DEFAULTS, MAX_REJECTED, evaluateFlip, isCandidate, rankFlips, screenedOut, topRejections,
-  type Flip, type FlipInput, type FlipParams, type Rejection,
+  checkFlip, type Flip, type FlipCheck, type FlipInput, type FlipParams, type RejectReason, type Rejection,
 } from "./flips.js";
 import type { LadderStep } from "./summarize.js";
 import type { SeriesPoint } from "./store.js";
@@ -494,7 +494,7 @@ test("screenedOut: whenever it screens a key out, evaluateFlip rejects it with a
 });
 
 test("topRejections: most discounted first, unknown discounts last, at most MAX_REJECTED", () => {
-  const rej = (itemKey: string, discount: number | null): Rejection => ({ itemKey, reason: "falling", discount, numbers: {} });
+  const rej = (itemKey: string, discount: number | null): Rejection => ({ itemKey, reason: "falling", discount, numbers: {}, check: { gate: "falling", pass: false, values: {} } });
   const top = topRejections([rej("a", 0.3), rej("n", null), rej("b", 0.9), rej("c", -0.2), rej("d", 0.5)]);
   assert.deepEqual(top.map((r) => r.itemKey), ["b", "d", "a", "c", "n"]);
   const many = Array.from({ length: MAX_REJECTED + 20 }, (_, i) => rej(`k${i}`, i / 1000));
@@ -579,4 +579,217 @@ test("competing units on a commodity ladder of 50,000 units in one pass", () => 
   const best = plans.reduce((b, pl) => (pl.profit > b.profit ? pl : b));
   assert.equal(f.units, best.k);
   assert.equal(f.competingUnits, best.competing);
+});
+
+const GATES: RejectReason[] = [
+  "short_history", "falling", "supply_flooding", "spike", "no_sale_evidence", "no_discount", "no_sales_data",
+  "over_budget", "too_slow", "low_profit",
+];
+/** The value names of each gate's check (output names, limits included). */
+const GATE_VALUES: Record<RejectReason, string[]> = {
+  short_history: ["history_days", "min_history_days"],
+  falling: ["change_3d", "max_drop_3d", "change_5d", "max_drop_5d"],
+  supply_flooding: ["supply_growth", "quantity_latest", "max_supply_growth"],
+  spike: ["spike_ratio", "relist_cap", "median_30d", "max_spike_ratio"],
+  no_sale_evidence: ["sold_count_30d", "min_sold_count", "avg_quantity_7d"],
+  no_discount: ["cheapest", "relist_cap", "min_discount"],
+  no_sales_data: ["per_day"],
+  over_budget: ["cost", "budget"],
+  too_slow: ["days_to_sell", "competing_units", "max_days_to_sell"],
+  low_profit: ["profit", "min_profit"],
+};
+const checkOf = (checks: FlipCheck[], gate: RejectReason): FlipCheck => {
+  const c = checks.find((x) => x.gate === gate);
+  assert.ok(c, gate);
+  return c;
+};
+
+/** Every rejection this file's other tests build, with the reason they expect, plus a grid of any outcome. */
+const REJECTION_CASES = (): [string, FlipInput, FlipParams, RejectReason | "any"][] => {
+  const fallingSeries = hourly(WEEK, (i) => (i >= WEEK - 24 ? 750 : 1000));
+  const flooding = hourly(WEEK, () => 1000, (i) => (i >= WEEK - 24 ? 10 : 4));
+  const steepFall = hourly(WEEK, (i) => (i < WEEK - 120 ? 1000 : Math.round(1000 - (400 * (i - (WEEK - 120))) / 120)));
+  const rageclaw = { ladder: ladder([200000, 1]), series: flat(356800, 1), median7d: 356800, median30d: 356800, historyDays: 22 };
+  const single = { ladder: ladder([500, 1]), series: flat(1000, 1), median7d: 1100, median30d: 600 };
+  const spiky = { median30d: 500 };
+  const cases: [string, FlipInput, FlipParams, RejectReason | "any"][] = [
+    ["history", input({ historyDays: 3 }), P, "short_history"],
+    ["no medians", input({ series: [], median7d: null }), P, "short_history"],
+    ["falling", input({ ladder: ladder([800, 1], [1000, 4]), series: fallingSeries }), P, "falling"],
+    ["flood", input({ series: flooding }), P, "supply_flooding"],
+    ["discount", input({ ladder: ladder([900, 1], [1000, 4]), median7d: 1000 }), P, "no_discount"],
+    ["no sales", input({ sells: null }), P, "no_sales_data"],
+    ["zero sales", input({ sells: { ...market, per_day: 0 } }), P, "no_sales_data"],
+    ["budget", input(), { ...P, budget: 100 }, "over_budget"],
+    ["slow", input({ sells: { ...market, per_day: 0.1 } }), P, "too_slow"],
+    ["profit", input(), FLIP_DEFAULTS, "low_profit"],
+    ["budget below every profitable prefix", input({ ladder: ladder([500, 3], [1000, 5]) }), { ...P, budget: 1000 }, "low_profit"],
+    ["relists just above cost", input({ ladder: ladder([700, 1], [701, 1000]) }), { ...P, budget: 1000, maxDaysToSell: 1000 }, "low_profit"],
+    ["only zero-quantity steps", input({ ladder: ladder([600, 0]) }), P, "low_profit"],
+    ["spike at a lower ratio", input({ ladder: ladder([600, 1], [1500, 4]), series: flat(1500), median7d: 1500, median30d: 1000 }), { ...P, maxSpikeRatio: 1.4 }, "spike"],
+    ["no baseline, no sales", input({ median30d: 200, historyDays: 13, sells: null }), P, "no_sales_data"],
+    ["spike at spike_baseline_days", input({ median30d: 200, historyDays: 14 }), P, "spike"],
+    ["spike_baseline_days lowered", input({ median30d: 200, historyDays: 13 }), { ...P, spikeBaselineDays: 13 }, "spike"],
+    ["rageclaw, none sold", input({ ...rageclaw, sold: { median: null, count: 0 } }), P, "no_sale_evidence"],
+    ["rageclaw, no sale data", input(rageclaw), P, "no_sale_evidence"],
+    ["rageclaw, one sold", input({ ...rageclaw, sold: { median: 356800, count: 1 } }), P, "no_sale_evidence"],
+    ["sold median above the cap", input({ ...single, sold: { median: 1100, count: 3 } }), P, "spike"],
+    ["sold-adjusted cap", input({ ...single, ladder: ladder([700, 1]), median30d: 1000, sold: { median: 800, count: 2 } }), P, "no_discount"],
+    ["sale data, no sales", input({ sold: { median: 300, count: 5 }, sells: null }), P, "no_sales_data"],
+    ["short history and a spike", input({ ...spiky, historyDays: 3 }), P, "short_history"],
+    ["falling and a spike", input({ ...spiky, series: fallingSeries, ladder: ladder([800, 1], [1000, 4]) }), P, "falling"],
+    ["flooding and a spike", input({ ...spiky, series: flooding }), P, "supply_flooding"],
+    ["a spike in a single-listing market without sales", input({ ...spiky, series: flat(1000, 1) }), P, "spike"],
+    ["a spike without a discount", input({ ...spiky, ladder: ladder([900, 1], [1000, 4]) }), P, "spike"],
+    ["no sale evidence without a discount", input({ series: flat(1000, 1), ladder: ladder([900, 1], [1000, 4]) }), P, "no_sale_evidence"],
+    ["no sale evidence without sales data", input({ series: flat(1000, 1), sells: null }), P, "no_sale_evidence"],
+    ["every unit under the cutoff, falling", input({ ladder: ladder([300, 3]), series: steepFall, median7d: weekMedian(steepFall) }), P, "falling"],
+    ["a wall of competing units", input({ ladder: ladder([4000, 1], [5000, 162]), series: flat(6000), median7d: 6000, median30d: 6000, sells: { ...market, per_day: 50 } }), P, "too_slow"],
+    // Falling on the series, but no cap (nothing 6-54 hours back, no 7-day median): too little history comes first.
+    ["falling without a cap", input({ series: hourly(WEEK, (i) => (i >= WEEK - 6 ? 500 : 1000)).filter((pt) => pt.at > ANCHOR - 6 * H || pt.at < ANCHOR - 54 * H), median7d: null }), P, "short_history"],
+  ];
+  // The screenedOut shapes and ladders, with and without sales, a slow market and the default minimum profit.
+  const shapes = { falling: steepFall, flooding, flat: flat(), single: flat(1000, 1), dragged: hourly(WEEK, (i) => (i >= WEEK - 24 ? 300 : 1000)) };
+  const params: [string, FlipParams][] = [["P", P], ["defaults", FLIP_DEFAULTS], ["budget", { ...P, budget: 700 }]];
+  const sellsOf: Sells[] = [market, { ...market, per_day: 0.5 }];
+  for (const [shape, series] of Object.entries(shapes)) {
+    for (const cheapest of [300, 600, 740, 760, 900]) {
+      for (const rest of [980, 2000]) {
+        for (const historyDays of [2, 7, 20]) {
+          for (const sells of [null, ...sellsOf]) {
+            for (const [pn, pp] of params) {
+              const inp = input({ ladder: ladder([cheapest, 1], [rest, 4]), series, historyDays, sells, sold: { median: 700, count: 2 } });
+              cases.push([`${shape} cheapest ${cheapest} rest ${rest} history ${historyDays} per_day ${sells?.per_day} ${pn}`, inp, pp, "any"]);
+            }
+          }
+        }
+      }
+    }
+  }
+  return cases;
+};
+
+test("checkFlip: the first failing check is the rejection reason", () => {
+  let rejections = 0;
+  const seen = new Set<RejectReason>();
+  for (const [name, inp, params, reason] of REJECTION_CASES()) {
+    const { result, checks } = checkFlip(inp, params);
+    assert.deepEqual(result, evaluateFlip(inp, params), name);
+    if (reason !== "any") assert.equal(rejection(result).reason, reason, name);
+    if (!isRejection(result)) {
+      assert.ok(checks.every((c) => c.pass), name);
+      continue;
+    }
+    rejections++;
+    seen.add(result.reason);
+    const failing = checks.find((c) => !c.pass);
+    assert.ok(failing, name);
+    assert.equal(failing.gate, result.reason, name);
+    assert.deepEqual(result.check, failing, name);
+  }
+  assert.ok(rejections > 1000, `rejections ${rejections}`);
+  assert.deepEqual([...seen].sort(), [...GATES].sort());
+});
+
+test("checkFlip: a flip passes every check", () => {
+  const sold = { median: 800, count: 2 };
+  const flips: [string, FlipInput][] = [
+    ["default", input()],
+    ["no 30-day baseline", input({ median30d: 200, historyDays: 13 })],
+    ["single-listing market at the sold median", input({ ladder: ladder([500, 1]), series: flat(1000, 1), median7d: 1100, median30d: 600, sold })],
+    ["three units", input({ ladder: ladder([500, 1], [520, 1], [900, 1], [1000, 5]) })],
+    ["no trend data", input({ series: [], median7d: 1000 })],
+  ];
+  for (const [name, inp] of flips) {
+    const { result, checks } = checkFlip(inp, P);
+    const f = flip(result);
+    for (const c of checks) assert.ok(c.pass, `${name}: ${c.gate} ${JSON.stringify(c.values)}`);
+    // The plan checks show the chosen plan.
+    assert.equal(checkOf(checks, "over_budget").values.cost, f.totalCost, name);
+    assert.equal(checkOf(checks, "too_slow").values.days_to_sell, f.daysToSell, name);
+    assert.equal(checkOf(checks, "too_slow").values.competing_units, f.competingUnits, name);
+    assert.equal(checkOf(checks, "low_profit").values.profit, f.profitTotal, name);
+    assert.equal(checkOf(checks, "spike").values.spike_ratio, f.spikeRatio, name);
+  }
+});
+
+test("checkFlip: every gate is listed once, in the rejection order", () => {
+  const inputs: [FlipInput, FlipParams][] = [
+    [input(), P],
+    [input({ series: [], median7d: null }), P],
+    [input({ sells: null }), P],
+    [input(), FLIP_DEFAULTS],
+  ];
+  for (const [inp, params] of inputs) {
+    const { checks } = checkFlip(inp, params);
+    assert.deepEqual(checks.map((c) => c.gate), GATES);
+    for (const c of checks) assert.deepEqual(Object.keys(c.values), GATE_VALUES[c.gate], c.gate);
+  }
+  // The limits are the parameters.
+  const { checks } = checkFlip(input(), { ...P, budget: 5000 });
+  assert.deepEqual(checkOf(checks, "short_history").values, { history_days: 20, min_history_days: 5 });
+  assert.deepEqual(checkOf(checks, "falling").values, { change_3d: 0, max_drop_3d: 0.2, change_5d: 0, max_drop_5d: 0.2 });
+  assert.deepEqual(checkOf(checks, "supply_flooding").values, { supply_growth: 1, quantity_latest: 10, max_supply_growth: 2 });
+  assert.deepEqual(checkOf(checks, "spike").values, { spike_ratio: 1000 / 1200, relist_cap: 1000, median_30d: 1200, max_spike_ratio: 1.5 });
+  assert.deepEqual(checkOf(checks, "no_sale_evidence").values, { sold_count_30d: 0, min_sold_count: 2, avg_quantity_7d: 10 });
+  assert.deepEqual(checkOf(checks, "no_discount").values, { cheapest: 600, relist_cap: 1000, min_discount: 0.25 });
+  assert.deepEqual(checkOf(checks, "no_sales_data").values, { per_day: 5 });
+  assert.deepEqual(checkOf(checks, "over_budget").values, { cost: 600, budget: 5000 });
+  assert.deepEqual(checkOf(checks, "too_slow").values, { days_to_sell: 5 / 3, competing_units: 4, max_days_to_sell: 3 });
+  assert.deepEqual(checkOf(checks, "low_profit").values, { profit: Math.floor(999 * 0.95 - 600), min_profit: 0 });
+  // No budget: no limit.
+  assert.equal(checkOf(checkFlip(input(), P).checks, "over_budget").values.budget, null);
+});
+
+test("checkFlip: gates after a failure are still computed where they can be", () => {
+  // Falling, with sales: the discount and the 1-unit plan are still known. This key's one unit is above the cutoff 750.
+  const falling = input({ ladder: ladder([800, 1], [1000, 4]), series: hourly(WEEK, (i) => (i >= WEEK - 24 ? 750 : 1000)) });
+  const { result, checks } = checkFlip(falling, P);
+  assert.equal(rejection(result).reason, "falling");
+  assert.deepEqual(checkOf(checks, "no_discount"), { gate: "no_discount", pass: false, values: { cheapest: 800, relist_cap: 1000, min_discount: 0.25 } });
+  assert.equal(checkOf(checks, "no_sales_data").pass, true);
+  const slow = checkOf(checks, "too_slow");
+  assert.deepEqual(slow.values, { days_to_sell: 5 / 3, competing_units: 4, max_days_to_sell: 3 });
+  assert.equal(slow.pass, true);
+  assert.equal(checkOf(checks, "over_budget").values.cost, 800);
+  // Falling with every unit under the cutoff: it has a discount.
+  const steepFall = hourly(WEEK, (i) => (i < WEEK - 120 ? 1000 : Math.round(1000 - (400 * (i - (WEEK - 120))) / 120)));
+  const under = checkFlip(input({ ladder: ladder([300, 3]), series: steepFall, median7d: weekMedian(steepFall) }), P);
+  const r = rejection(under.result);
+  assert.equal(r.reason, "falling");
+  assert.deepEqual(checkOf(under.checks, "no_discount"), { gate: "no_discount", pass: true, values: { cheapest: 300, relist_cap: r.numbers.relist_cap, min_discount: 0.25 } });
+  assert.ok(checkOf(under.checks, "low_profit").values.profit! > 0);
+
+  // No cap: the gates that need it are not computed (fail, null value); the others are.
+  const noCap = checkFlip(input({ series: [], median7d: null }), P).checks;
+  assert.deepEqual(checkOf(noCap, "short_history"), { gate: "short_history", pass: false, values: { history_days: 20, min_history_days: 5 } });
+  for (const gate of ["spike", "no_discount", "over_budget", "too_slow", "low_profit"] as const) assert.equal(checkOf(noCap, gate).pass, false, gate);
+  assert.equal(checkOf(noCap, "spike").values.spike_ratio, null);
+  assert.equal(checkOf(noCap, "no_discount").values.relist_cap, null);
+  assert.equal(checkOf(noCap, "too_slow").values.days_to_sell, null);
+  assert.equal(checkOf(noCap, "no_sale_evidence").pass, true);
+  assert.equal(checkOf(noCap, "no_sales_data").pass, true);
+
+  // No sales: the plan is not computed.
+  const noSales = checkFlip(input({ sells: null }), P).checks;
+  assert.deepEqual(checkOf(noSales, "no_sales_data"), { gate: "no_sales_data", pass: false, values: { per_day: null } });
+  assert.deepEqual(checkOf(noSales, "low_profit"), { gate: "low_profit", pass: false, values: { profit: null, min_profit: 0 } });
+
+  // A 1-unit plan at a loss fails low_profit with its numbers.
+  const loss = checkFlip(input({ ladder: ladder([700, 1], [701, 1000]) }), { ...P, budget: 1000, maxDaysToSell: 1000 }).checks;
+  assert.equal(checkOf(loss, "over_budget").pass, true);
+  assert.equal(checkOf(loss, "too_slow").pass, true);
+  assert.deepEqual(checkOf(loss, "low_profit"), { gate: "low_profit", pass: false, values: { profit: Math.floor(700 * 0.95 - 700), min_profit: 0 } });
+  // No plan qualifies though the 1-unit plan passes every plan gate (its unit is at the cap, so not buyable): low_profit
+  // fails, today's fallback.
+  const atCap = checkFlip(input({ ladder: ladder([1000, 1]) }), { ...P, minDiscount: 0, minProfit: -1000 });
+  assert.equal(rejection(atCap.result).reason, "low_profit");
+  assert.equal(checkOf(atCap.checks, "over_budget").pass, true);
+  assert.equal(checkOf(atCap.checks, "too_slow").pass, true);
+  assert.deepEqual(checkOf(atCap.checks, "low_profit"), { gate: "low_profit", pass: false, values: { profit: Math.floor(1000 * 0.95 - 1000), min_profit: -1000 } });
+  // Nothing to buy (only zero-quantity steps): no plan; low_profit fails with no profit, the other plan gates pass.
+  const none = checkFlip(input({ ladder: ladder([600, 0]) }), P);
+  assert.equal(rejection(none.result).reason, "low_profit");
+  assert.deepEqual(checkOf(none.checks, "over_budget"), { gate: "over_budget", pass: true, values: { cost: null, budget: null } });
+  assert.deepEqual(checkOf(none.checks, "low_profit"), { gate: "low_profit", pass: false, values: { profit: null, min_profit: 0 } });
 });

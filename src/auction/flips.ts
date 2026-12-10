@@ -2,7 +2,7 @@ import { AH_CUT } from "./config.js";
 import type { Sells } from "./sales.js";
 import type { SeriesPoint } from "./store.js";
 import type { LadderStep } from "./summarize.js";
-import { noTrendData, recentMedian, trendStats, warningFor, type Trend } from "./trend.js";
+import { isFalling, isFlooding, isShortHistory, noTrendData, recentMedian, trendStats, warningFor, type Trend } from "./trend.js";
 
 export interface FlipParams {
   budget?: number;
@@ -103,12 +103,24 @@ export interface Flip {
   flags: FlipFlag[];
 }
 
+/**
+ * One gate of evaluateFlip, in the rejection order, with the values it read (output names, its limits included). A gate
+ * that cannot be computed (no cap, no sales, so no plan) fails with null values for what it lacks.
+ */
+export interface FlipCheck {
+  gate: RejectReason;
+  pass: boolean;
+  values: Record<string, number | null>;
+}
+
 export interface Rejection {
   itemKey: string;
   reason: RejectReason;
   /** 1 − cheapest / relist cap; null when the cap is unknown. */
   discount: number | null;
   numbers: Record<string, number | null>;
+  /** The first failing check: the one `reason` names. */
+  check: FlipCheck;
 }
 
 /** A 7-day average of at most this many listings means the market is one or two sellers. */
@@ -170,6 +182,14 @@ function avgQuantity7d(series: SeriesPoint[], anchorMs: number): number | null {
 }
 
 export function evaluateFlip(input: FlipInput, p: FlipParams): Flip | Rejection {
+  return checkFlip(input, p).result;
+}
+
+/**
+ * The result of evaluateFlip and every check it makes, from one pass: the result is the first failing check's rejection,
+ * else the flip. Each check is computed whatever an earlier one found, where its inputs allow.
+ */
+export function checkFlip(input: FlipInput, p: FlipParams): { result: Flip | Rejection; checks: FlipCheck[] } {
   const { itemKey, ladder, series, anchorMs, historyDays, sells } = input;
   const soldMedian = input.sold?.median ?? null;
   const soldCount = input.sold?.count ?? 0;
@@ -186,77 +206,125 @@ export function evaluateFlip(input: FlipInput, p: FlipParams): Flip | Rejection 
     cap = soldMedian;
     relistBasis = "sold_30d";
   }
-  // The trend leaves the units being bought (at or below the discount line, the no_discount gate's complement) out of "now".
-  const trend = trendStats(series, anchorMs, cap !== null ? { ladder, cutoff: cap * (1 - p.minDiscount) } : undefined);
+  // The discount line: the no_discount gate buys at or below it, so the trend leaves those units out of "now".
+  const cutoff = cap !== null ? cap * (1 - p.minDiscount) : null;
+  const trend = trendStats(series, anchorMs, cutoff !== null ? { ladder, cutoff } : undefined);
   const spikeRatio = cap !== null && historyDays >= p.spikeBaselineDays && input.median30d !== null && input.median30d > 0
     ? cap / input.median30d
     : null;
   const cheapest = ladder.length ? ladder[0].price : null;
   const discount = cap !== null && cap > 0 && cheapest !== null ? 1 - cheapest / cap : null;
-  const numbers: Record<string, number | null> = {
-    cheapest,
-    relist_cap: cap,
-    change_3d: trend.change3d,
-    change_5d: trend.change5d,
-    supply_growth: trend.supplyGrowth,
-    history_days: historyDays,
-    per_day: sells?.per_day ?? null,
-    spike_ratio: spikeRatio,
-    sold_median_30d: soldMedian,
-    sold_count_30d: soldCount,
-  };
-  const reject = (reason: RejectReason, extra: Record<string, number | null> = {}): Rejection =>
-    ({ itemKey, reason, discount, numbers: { ...numbers, ...extra } });
+  const adjusted = sells && sells.per_day > 0 ? (sells.source === "yours" ? sells.per_day : sells.per_day * p.salesAdjust) : null;
 
-  const warning = warningFor(trend, historyDays, p);
-  if (warning) return reject(warning);
-  if (cap === null) return reject("short_history");
-  // A spike (a positive finding) before no sale evidence (an absence).
-  if (spikeRatio !== null && spikeRatio > p.maxSpikeRatio) return reject("spike");
-  if (singleListing && soldCount < p.minSoldCount) return reject("no_sale_evidence");
-  if (cheapest === null || cheapest > cap * (1 - p.minDiscount)) return reject("no_discount");
-  if (!sells || !(sells.per_day > 0)) return reject("no_sales_data");
-
-  const adjusted = sells.source === "yours" ? sells.per_day : sells.per_day * p.salesAdjust;
-  const qualifies = (pl: Plan) =>
-    (p.budget === undefined || pl.cost <= p.budget) && pl.days <= p.maxDaysToSell && pl.profit >= p.minProfit;
-
-  const expanded = expand(ladder, input.blizzardLadder);
+  // The buy plan, wherever there is a cap and a sales rate to plan with.
+  let planned = false;
+  let expanded: ExpandedLadder = { runs: [] };
   let first: Plan | undefined;
   let best: Plan | undefined;
-  let k = 0;
-  let cost = 0;
-  let guessed = false;
-  // The relist only rises with k, so the band's upper edge does too: one forward pointer over the runs counts the units
-  // priced at or below it.
-  let edge = 0;
-  let atOrBelowEdge = 0;
-  for (const u of unitsWithNext(expanded)) {
-    k++;
-    cost += u.price;
-    guessed ||= u.guessed;
-    const relist = relistFor(u.next, cap);
-    const bandTop = relist * (1 + p.competingBand);
-    while (edge < expanded.runs.length && expanded.runs[edge].price <= bandTop) atOrBelowEdge += expanded.runs[edge++].qty;
-    const plan = planAt(k, cost, relist, Math.max(0, atOrBelowEdge - k), adjusted, guessed);
-    first ??= plan;
-    // Cost and days only grow with k: once either limit is passed no longer prefix qualifies.
-    if ((p.budget !== undefined && cost > p.budget) || plan.days > p.maxDaysToSell) break;
-    if (u.price >= cap) break; // only units below the cap are buyable
-    if (qualifies(plan) && (!best || plan.profit > best.profit)) best = plan; // ties keep fewer units
+  if (cap !== null && adjusted !== null) {
+    planned = true;
+    expanded = expand(ladder, input.blizzardLadder);
+    const qualifies = (pl: Plan) =>
+      (p.budget === undefined || pl.cost <= p.budget) && pl.days <= p.maxDaysToSell && pl.profit >= p.minProfit;
+    let k = 0;
+    let cost = 0;
+    let guessed = false;
+    // The relist only rises with k, so the band's upper edge does too: one forward pointer over the runs counts the units
+    // priced at or below it.
+    let edge = 0;
+    let atOrBelowEdge = 0;
+    for (const u of unitsWithNext(expanded)) {
+      k++;
+      cost += u.price;
+      guessed ||= u.guessed;
+      const relist = relistFor(u.next, cap);
+      const bandTop = relist * (1 + p.competingBand);
+      while (edge < expanded.runs.length && expanded.runs[edge].price <= bandTop) atOrBelowEdge += expanded.runs[edge++].qty;
+      const plan = planAt(k, cost, relist, Math.max(0, atOrBelowEdge - k), adjusted, guessed);
+      first ??= plan;
+      // Cost and days only grow with k: once either limit is passed no longer prefix qualifies.
+      if ((p.budget !== undefined && cost > p.budget) || plan.days > p.maxDaysToSell) break;
+      if (u.price >= cap) break; // only units below the cap are buyable
+      if (qualifies(plan) && (!best || plan.profit > best.profit)) best = plan; // ties keep fewer units
+    }
   }
+  // The plan gates read the best plan, else the 1-unit plan; without a cap or sales there is no plan to read.
+  const shown = best ?? first;
 
-  if (!best) {
-    if (!first) return reject("low_profit"); // only zero-quantity steps: nothing to buy
-    const f = first;
-    const extra = { cost_1: f.cost, days_1: f.days, profit_1: f.profit, competing_1: f.competing };
-    if (p.budget !== undefined && f.cost > p.budget) return reject("over_budget", extra);
-    if (f.days > p.maxDaysToSell) return reject("too_slow", extra);
-    return reject("low_profit", extra);
+  const checks: FlipCheck[] = [
+    {
+      gate: "short_history",
+      pass: !isShortHistory(historyDays, p) && cap !== null,
+      values: { history_days: historyDays, min_history_days: p.minHistoryDays },
+    },
+    {
+      gate: "falling",
+      pass: !isFalling(trend, p),
+      values: { change_3d: trend.change3d, max_drop_3d: p.maxDrop3d, change_5d: trend.change5d, max_drop_5d: p.maxDrop5d },
+    },
+    {
+      gate: "supply_flooding",
+      pass: !isFlooding(trend, p),
+      values: { supply_growth: trend.supplyGrowth, quantity_latest: trend.quantityLatest, max_supply_growth: p.maxSupplyGrowth },
+    },
+    {
+      // A spike (a positive finding) before no sale evidence (an absence). Without a 30-day baseline it is not judged.
+      gate: "spike",
+      pass: cap !== null && (spikeRatio === null || spikeRatio <= p.maxSpikeRatio),
+      values: { spike_ratio: spikeRatio, relist_cap: cap, median_30d: input.median30d, max_spike_ratio: p.maxSpikeRatio },
+    },
+    {
+      gate: "no_sale_evidence",
+      pass: !(singleListing && soldCount < p.minSoldCount),
+      values: { sold_count_30d: soldCount, min_sold_count: p.minSoldCount, avg_quantity_7d: avgQty },
+    },
+    {
+      gate: "no_discount",
+      pass: cutoff !== null && cheapest !== null && cheapest <= cutoff,
+      values: { cheapest, relist_cap: cap, min_discount: p.minDiscount },
+    },
+    { gate: "no_sales_data", pass: adjusted !== null, values: { per_day: sells?.per_day ?? null } },
+    // With nothing to buy (only zero-quantity steps) no plan is over budget or slow; low_profit rejects it.
+    {
+      gate: "over_budget",
+      pass: planned && (shown === undefined || p.budget === undefined || shown.cost <= p.budget),
+      values: { cost: shown?.cost ?? null, budget: p.budget ?? null },
+    },
+    {
+      gate: "too_slow",
+      pass: planned && (shown === undefined || shown.days <= p.maxDaysToSell),
+      values: { days_to_sell: shown?.days ?? null, competing_units: shown?.competing ?? null, max_days_to_sell: p.maxDaysToSell },
+    },
+    // Only a qualifying plan passes: when none does though the 1-unit plan passes the two gates above, it is low_profit.
+    { gate: "low_profit", pass: best !== undefined, values: { profit: shown?.profit ?? null, min_profit: p.minProfit } },
+  ];
+
+  const failing = checks.find((c) => !c.pass);
+  if (failing) {
+    const numbers: Record<string, number | null> = {
+      cheapest,
+      relist_cap: cap,
+      change_3d: trend.change3d,
+      change_5d: trend.change5d,
+      supply_growth: trend.supplyGrowth,
+      history_days: historyDays,
+      per_day: sells?.per_day ?? null,
+      spike_ratio: spikeRatio,
+      sold_median_30d: soldMedian,
+      sold_count_30d: soldCount,
+    };
+    // A plan rejection carries the 1-unit plan.
+    if (first && PLAN_GATES.has(failing.gate)) {
+      Object.assign(numbers, { cost_1: first.cost, days_1: first.days, profit_1: first.profit, competing_1: first.competing });
+    }
+    return { result: { itemKey, reason: failing.gate, discount, numbers, check: failing }, checks };
   }
+  // Every check passed: low_profit only does with a best plan, no_sales_data only with sales.
+  const plan = best!;
+  const s = sells!;
 
   const steps: Flip["steps"] = [];
-  let left = best.k;
+  let left = plan.k;
   for (const run of expanded.runs) {
     if (left <= 0) break;
     const qty = Math.min(run.qty, left);
@@ -264,38 +332,41 @@ export function evaluateFlip(input: FlipInput, p: FlipParams): Flip | Rejection 
     left -= qty;
   }
   const flags: FlipFlag[] = [];
-  if (best.guessed) flags.push("unknown_quantity");
+  if (plan.guessed) flags.push("unknown_quantity");
   if (singleListing) flags.push("single_listing_market");
-  if (sells.days < SHORT_SALES_DAYS) flags.push("short_sales_window");
+  if (s.days < SHORT_SALES_DAYS) flags.push("short_sales_window");
   if (noTrendData(trend)) flags.push("no_trend_data");
   if (spikeRatio === null) flags.push("no_30d_baseline");
   if (trend.trendFromPreviousWindow) flags.push("trend_from_previous_window");
 
-  return {
+  const flip: Flip = {
     itemKey,
-    units: best.k,
+    units: plan.k,
     steps,
-    totalCost: best.cost,
-    relistAt: best.relist,
+    totalCost: plan.cost,
+    relistAt: plan.relist,
     relistBasis,
-    profitTotal: best.profit,
-    profitEach: Math.floor(best.profit / best.k),
-    roi: best.profit / best.cost,
-    daysToSell: best.days,
-    perDay: sells.per_day,
-    perDayAdjusted: adjusted,
+    profitTotal: plan.profit,
+    profitEach: Math.floor(plan.profit / plan.k),
+    roi: plan.profit / plan.cost,
+    daysToSell: plan.days,
+    perDay: s.per_day,
+    perDayAdjusted: adjusted!,
     trend,
     recent48h,
     median7d: input.median7d,
     median30d: input.median30d,
     historyDays,
-    competingUnits: best.competing,
+    competingUnits: plan.competing,
     spikeRatio,
     soldMedian30d: soldMedian,
     soldCount30d: soldCount,
     flags,
   };
+  return { result: flip, checks };
 }
+
+const PLAN_GATES = new Set<RejectReason>(["over_budget", "too_slow", "low_profit"]);
 
 const median = (xs: number[]): number | null => {
   if (xs.length === 0) return null;
