@@ -362,6 +362,26 @@ test("falling ignores the listings being bought", () => {
   for (const week of [true, false]) assert.equal(screenedOut(inp.ladder, series, ANCHOR, P, week), undefined, `week ${week}`);
 });
 
+test("falling ignores the listings being bought, Bonecaster's Crown of the Elder", () => {
+  // F§3, Dec 9 (its F§7 row moved by Dec 10): the one cheap listing (20,000) was the last 24 hours' median, -86% on
+  // 3 days and +55% on 5 days; the other listing sits near the median of 3 days ago.
+  const then3d = 142_857; // 20,000 ÷ 0.14
+  const then5d = 12_903; // 20,000 ÷ 1.55
+  const series = hourly(WEEK, (i) => (i >= WEEK - 24 ? 20_000 : i >= WEEK - 120 ? then3d : then5d), (i) => (i >= WEEK - 24 ? 2 : 1));
+  const raw = trendStats(series, ANCHOR);
+  assert.ok(Math.abs(raw.change3d! - (20_000 / then3d - 1)) < 1e-9 && raw.change3d! < -0.85, `change3d ${raw.change3d}`);
+  assert.ok(Math.abs(raw.change5d! - (20_000 / then5d - 1)) < 1e-9 && raw.change5d! > 0.54, `change5d ${raw.change5d}`);
+  const inp = input({ ladder: ladder([20_000, 1], [140_000, 1]), series, median7d: then3d, median30d: 20_000, historyDays: 25 });
+  // Cap 142,857 (the 48h median), cutoff 107,142.75: the 20,000 is left out and "now" is the 140,000 listing.
+  const { result, checks } = checkFlip(inp, P);
+  assert.notEqual(rejection(result).reason, "falling"); // it may fail another check: here the spike (7.1× the 30-day median)
+  const falling = checks.find((c) => c.gate === "falling")!;
+  assert.equal(falling.pass, true);
+  assert.ok(Math.abs(falling.values.change_3d! - (140_000 / then3d - 1)) < 1e-9, `change_3d ${falling.values.change_3d}`);
+  assert.ok(Math.abs(falling.values.change_5d! - (140_000 / then5d - 1)) < 1e-9, `change_5d ${falling.values.change_5d}`);
+  for (const week of [true, false]) assert.equal(screenedOut(inp.ladder, series, ANCHOR, P, week), undefined, `week ${week}`);
+});
+
 test("trend_from_previous_window: flagged when every listing is under the cutoff", () => {
   // Cap 1000, cutoff 750: both units are left out, so "now" is the 24 hours before the last 24.
   const f = flip(evaluateFlip(input({ ladder: ladder([600, 2]) }), P));
@@ -563,6 +583,25 @@ test("too_slow: the 1-unit numbers include competing units", () => {
   assert.equal(r.reason, "too_slow");
   assert.equal(r.numbers.competing_1, 162);
   assert.equal(r.numbers.days_1, 163 / 30);
+});
+
+test("competing units: Blackmaw Pouch, 658 bought with 117 competing", () => {
+  // F§4, Dec 9 (its F§7 row moved by Dec 10): the plan bought 658 of about 980 listed at 0.5 days to sell; 117 units sat
+  // within competing_band above the relist, so days to sell are (658 + 117) ÷ the same adjusted rate, about 0.6.
+  const adjusted = 658 / 0.5; // 1316 a day
+  const inp = input({
+    // The relist is 1c under the 7,000s, which are at the cap (7,000), so not bought: the plan stops at 658.
+    ladder: ladder([3000, 300], [3500, 358], [7000, 117], [9000, 205]),
+    series: flat(7000, 980), median7d: 7000, median30d: 7000,
+    sells: { ...market, per_day: adjusted / FLIP_DEFAULTS.salesAdjust },
+  });
+  const f = flip(evaluateFlip(inp, FLIP_DEFAULTS));
+  assert.equal(f.units, 658);
+  assert.equal(f.relistAt, 6999);
+  assert.equal(f.competingUnits, 117); // the 9,000s are above 6,999 × 1.1
+  assert.ok(Math.abs(f.perDayAdjusted - adjusted) < 1e-9);
+  assert.ok(Math.abs(f.daysToSell - 775 / adjusted) < 1e-9, `days ${f.daysToSell}`);
+  assert.ok(Math.abs(f.daysToSell - 0.6) < 0.05, `days ${f.daysToSell}`); // 0.59, up from 658 ÷ 1316 = 0.5
 });
 
 test("competing units on a commodity ladder of 50,000 units in one pass", () => {
