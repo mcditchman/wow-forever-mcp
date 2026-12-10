@@ -1051,10 +1051,11 @@ test("find_flips rejects a falling item with include_rejected", async () => {
 
 test("deals and snipes rows carry change_3d, change_5d, supply_growth and warning", async () => {
   const { deps, store } = setup();
-  // 1000 until three days ago, 700 since; the last snapshot lists 2 at 300 under 5 at 700 (the 300s are left out of "now").
+  // 1000 until three days ago, 700 since; the last snapshot lists 2 at 300 under 5 at 700 (the snipe leaves out the 300s; the deal's cutoff of 700 covers every listing, so its trend is from the previous window).
   hourlySeries(store, 7 * 24, (h) => (h > 72 ? 1000 : 700), [[300, 2], [700, 5]], 5);
   const d: any = await findAuctionDeals(deps, { house: 113 });
   assert.equal(d.deals.length, 1);
+  assert.equal(d.deals[0].trend_from_previous_window, true);
   const s: any = await findAuctionSnipes(deps, { house: 113 });
   assert.equal(s.snipes.length, 1);
   for (const row of [d.deals[0], s.snipes[0]]) {
@@ -1112,8 +1113,7 @@ test("trend_from_previous_window appears only when every listing is under the cu
   assert.equal(d.deals.length, 1);
   assert.equal(d.deals[0].trend_from_previous_window, true);
   assert.notEqual(d.deals[0].warning, "falling");
-  const s: any = await findAuctionSnipes(everyUnder.deps, { house: 113 });
-  if (s.snipes.length) assert.ok(s.snipes[0].trend_from_previous_window === undefined || s.snipes[0].trend_from_previous_window === true);
+  // No snipe case: a snipe's cutoff is its dearest cheap step and the next price up always stays in, so it never takes this path.
   const some = setup();
   dipSeries(some.store, [[600, 1], [1000, 9]]);
   const d2: any = await findAuctionDeals(some.deps, { house: 113 });
