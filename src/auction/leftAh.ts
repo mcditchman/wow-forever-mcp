@@ -118,6 +118,8 @@ export interface Comparison {
   gapS: number;
   perKey: Map<string, LeftCounts>;
   check: Map<string, [consistent: number, inconsistent: number]>;
+  /** Per key, per unit price: what early leavers (probably sold) were listed at. */
+  sold?: Map<string, Map<number, { qty: number; auctions: number }>>;
 }
 
 function emptyCounts(): LeftCounts {
@@ -168,6 +170,7 @@ export function compareSnapshots(
     return c;
   };
   const prevQty = new Map<string, number>();
+  const sold = new Map<string, Map<number, { qty: number; auctions: number }>>();
 
   for (const p of prev.auctions) {
     prevQty.set(p.key, (prevQty.get(p.key) ?? 0) + p.qty);
@@ -178,6 +181,12 @@ export function compareSnapshots(
         c.earlyQty += p.qty;
         c.earlyListings++;
         if (p.unitPrice <= (median.get(p.key) ?? Infinity)) c.earlyCheapQty += p.qty;
+        let prices = sold.get(p.key);
+        if (!prices) sold.set(p.key, (prices = new Map()));
+        const at = prices.get(p.unitPrice) ?? { qty: 0, auctions: 0 };
+        at.qty += p.qty;
+        at.auctions++;
+        prices.set(p.unitPrice, at);
       } else {
         c.lateQty += p.qty;
         c.lateListings++;
@@ -203,7 +212,7 @@ export function compareSnapshots(
       c.prevQty = prevQty.get(key) ?? 0;
     }
   }
-  return { gapS, perKey, check };
+  return { gapS, perKey, check, sold };
 }
 
 export interface LeftFigure {

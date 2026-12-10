@@ -46,6 +46,19 @@ test("a 1 h gap: gone LONG and VERY_LONG left early, gone SHORT and MEDIUM late"
   assert.equal(c.lateQty, 2);
 });
 
+test("compareSnapshots records early leavers' unit prices as sold, not late or partial ones", () => {
+  const prev = [
+    a(1, 3, 2, 100, "2840"),
+    a(2, 4, 1, 100, "2840"),
+    a(3, 1, 1, 150, "2840"),
+    a(4, 3, 10, 5, "6000"),
+  ];
+  const cur = [a(4, 3, 4, 5, "6000")];
+  const c = cmp(prev, cur, 3600, "commodities");
+  assert.deepEqual(c.sold!.get("2840"), new Map([[100, { qty: 3, auctions: 2 }]]));
+  assert.equal(c.sold!.has("6000"), false);
+});
+
 test("a gap equal to a bucket minimum is late", () => {
   const c = cmp([a(1, 3)], [], 7200).perKey.get("5")!;
   assert.equal(c.earlyListings, 0);
