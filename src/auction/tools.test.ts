@@ -1436,3 +1436,83 @@ test("compact output of a large call stays near the measured size (37.9 KB bound
   // target does not hold for it; by decision only buy plans and rejected rows are trimmed, so the bound is the measured size + 5%.
   assert.ok(size < 37_900, `${size} bytes`);
 });
+
+test("items: every check of a named item, pass or fail", async () => {
+  const { deps, store } = setup();
+  hourlySeries(store, 7 * 24, (h) => (h >= 120 ? 1000 : Math.round(600 + (400 * h) / 120)), [[400, 1], [700, 9]]);
+  const r: any = await findFlips(deps, { house: 113, items: ["Copper Bar"] });
+  assert.equal(r.flips, undefined);
+  assert.equal(r.rejected, undefined);
+  assert.deepEqual(r.params.items, ["Copper Bar"]);
+  assert.ok("as_of" in r && "prices_from" in r && "next_blizzard_prices" in r && r.note);
+  assert.equal(r.items.length, 1);
+  const e = r.items[0];
+  assert.equal(e.name, "Copper Bar");
+  assert.equal(e.id, 2840);
+  assert.equal(e.result, "falling");
+  assert.equal(e.checks.length, 10);
+  assert.equal(e.checks.find((c: any) => !c.pass).gate, "falling");
+  assert.match(e.checks.find((c: any) => c.gate === "falling").change_5d, /^-\d+%$/);
+});
+
+test("items: a flip by id gives its row and all checks passing", async () => {
+  const { deps, store } = setup();
+  hourlySeries(store, 7 * 24, () => 2_000_000, [[1_000_000, 1], [2_000_000, 9]]);
+  seedYourSales(store);
+  const r: any = await findFlips(deps, { house: 113, items: [2840], max_days_to_sell: 7 });
+  const e = r.items[0];
+  assert.equal(e.result, "flip");
+  assert.equal(e.flip.name, "Copper Bar");
+  assert.equal(e.flip.relist_at, fmt.money(1_999_999));
+  assert.ok(e.flip.buy.steps.length >= 1);
+  assert.equal(e.checks.length, 10);
+  assert.ok(e.checks.every((c: any) => c.pass));
+  const compact: any = await findFlips(deps, { house: 113, items: [2840], max_days_to_sell: 7, compact: false });
+  assert.equal(compact.items[0].result, "flip");
+});
+
+test("items: every variant of an item, or only the named suffix", async () => {
+  const { deps, store } = setup();
+  mergeSuffixes(store, { "12718": { name: "of the Defender", stats: { Stamina: 5 } }, "12719": { name: "of the Bear", stats: { Stamina: 5 } } });
+  const ladder: [number, number][] = [[1_000_000, 1], [2_000_000, 9]];
+  hourlyItems(store, 7 * 24, [
+    { key: "2840:12718", median: () => 2_000_000, lastLadder: ladder },
+    { key: "2840", median: () => 2_000_000, lastLadder: ladder },
+  ]);
+  seedYourSales(store);
+  const all: any = await findFlips(deps, { house: 113, items: [2840], max_days_to_sell: 7 });
+  assert.equal(all.items.length, 2);
+  assert.deepEqual(all.items.map((e: any) => e.variant).sort(), ["of the Defender (Stamina)", undefined].sort());
+  const one: any = await findFlips(deps, { house: 113, items: ["Copper Bar of the Defender"], max_days_to_sell: 7 });
+  assert.equal(one.items.length, 1);
+  assert.equal(one.items[0].variant, "of the Defender (Stamina)");
+  assert.equal(one.items[0].note, undefined);
+  const unseen: any = await findFlips(deps, { house: 113, items: ["Copper Bar of the Bear"], max_days_to_sell: 7 });
+  assert.equal(unseen.items.length, 2);
+  assert.match(unseen.items[0].note, /no "of the bear" version/i);
+});
+
+test("items: unknown names, unlisted items and unseen suffixes give an entry, not an error", async () => {
+  const { deps, store } = setup();
+  hourlySeries(store, 7 * 24, () => 2_000_000, [[1_000_000, 1], [2_000_000, 9]]);
+  const r: any = await findFlips(deps, { house: 113, items: ["No Such Thing", 99999, 2840] });
+  assert.equal(r.items.length, 3);
+  assert.deepEqual(r.items[0], { input: "No Such Thing", result: "unresolved" });
+  assert.equal(r.items[1].id, 99999);
+  assert.equal(r.items[1].result, "not_listed");
+  assert.equal(r.items[1].checks, undefined);
+  assert.equal(r.items[2].id, 2840);
+});
+
+test("items skips the candidate pass and limit", async () => {
+  const { deps, store } = setup();
+  hourlySeries(store, 7 * 24, () => 1000, [[1000, 1], [1000, 9]]);
+  const none: any = await findFlips(deps, { house: 113, include_rejected: true });
+  assert.deepEqual(none.rejected, []);
+  const r: any = await findFlips(deps, { house: 113, items: [2840], limit: 1, include_rejected: true, rejected_limit: 1 });
+  assert.equal(r.items.length, 1);
+  assert.equal(r.items[0].result, "no_discount");
+  assert.equal(r.flips, undefined);
+  assert.equal(r.rejected, undefined);
+  assert.equal(r.items[0].checks.length, 10);
+});
