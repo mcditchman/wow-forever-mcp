@@ -58,7 +58,7 @@ interface Group {
  * nearest-rank method over the conceptually expanded list. For even totals
  * the 50th percentile therefore yields the lower median.
  */
-function weightedPercentile(steps: LadderStep[], total: number, p: number): number {
+export function weightedPercentile(steps: LadderStep[], total: number, p: number): number {
   const rank = Math.max(1, Math.ceil(total * p));
   let seen = 0;
   for (const s of steps) {

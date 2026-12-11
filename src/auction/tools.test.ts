@@ -14,10 +14,12 @@ import {
   findFlips,
   findPriceMovers,
   findGearBySuffix,
+  formatCheckValues,
   gameImporter,
   getItemPrices,
   getPriceHistory,
   pricesFrom,
+  REJECTED_LIMIT,
   registerAuctionTools,
   findEnchantsAt,
   TREND_DESCRIPTION,
@@ -25,6 +27,7 @@ import {
 } from "./tools.js";
 import { ItemNames } from "./items.js";
 import { FLIP_DEFAULTS } from "./flips.js";
+import { mergeSuffixes } from "./suffixes.js";
 import { FLOOD_MIN_QUANTITY } from "./trend.js";
 
 const SELLS_NOTE = "sells: yours = your own AH record; market = left the AH: an estimate. Cancels count in it, and listings bought within an hour of posting don't.";
@@ -1025,7 +1028,7 @@ test("find_flips envelope: a discounted candidate with no sales record is reject
   assert.match(r.note, /sales_adjust/);
   assert.match(r.note, /market/);
   assert.match(r.note, /deposit/);
-  const w: any = await findFlips(deps, { house: 113, include_rejected: true });
+  const w: any = await findFlips(deps, { house: 113, include_rejected: true, compact: false });
   assert.equal(w.rejected.length, 1);
   assert.equal(w.rejected[0].name, "Copper Bar");
   assert.equal(w.rejected[0].id, 2840);
@@ -1041,7 +1044,7 @@ test("find_flips rejects a falling item with include_rejected", async () => {
   const { deps, store } = setup();
   // 1000 until five days ago, then a steady fall to 600 now.
   hourlySeries(store, 7 * 24, (h) => (h >= 120 ? 1000 : Math.round(600 + (400 * h) / 120)), [[400, 1], [700, 9]]);
-  const r: any = await findFlips(deps, { house: 113, include_rejected: true });
+  const r: any = await findFlips(deps, { house: 113, include_rejected: true, compact: false });
   assert.deepEqual(r.flips, []);
   assert.equal(r.rejected[0].reason, "falling");
   assert.match(r.rejected[0].key_numbers.change_5d, /^-\d+%$/);
@@ -1049,10 +1052,11 @@ test("find_flips rejects a falling item with include_rejected", async () => {
 
 test("deals and snipes rows carry change_3d, change_5d, supply_growth and warning", async () => {
   const { deps, store } = setup();
-  // 1000 until three days ago, 700 since; the last snapshot lists 2 at 300 under 5 at 1000.
-  hourlySeries(store, 7 * 24, (h) => (h > 72 ? 1000 : 700), [[300, 2], [1000, 5]], 5);
+  // 1000 until three days ago, 700 since; the last snapshot lists 2 at 300 under 5 at 700 (the snipe leaves out the 300s; the deal's cutoff of 700 covers every listing, so its trend is from the previous window).
+  hourlySeries(store, 7 * 24, (h) => (h > 72 ? 1000 : 700), [[300, 2], [700, 5]], 5);
   const d: any = await findAuctionDeals(deps, { house: 113 });
   assert.equal(d.deals.length, 1);
+  assert.equal(d.deals[0].trend_from_previous_window, true);
   const s: any = await findAuctionSnipes(deps, { house: 113 });
   assert.equal(s.snipes.length, 1);
   for (const row of [d.deals[0], s.snipes[0]]) {
@@ -1069,6 +1073,53 @@ test("deals and snipes rows carry change_3d, change_5d, supply_growth and warnin
   assert.equal(sn.snipes[0].change_3d, null);
   assert.equal(sn.snipes[0].supply_growth, null);
   assert.equal(sn.snipes[0].warning, "short_history");
+});
+
+/** 1000 for six days, then `low` for the last 24 hours: the series median follows the cheap listing. */
+const dipSeries = (store: AuctionStore, lastLadder: [number, number][], low = 600) =>
+  hourlySeries(store, 7 * 24, (h) => (h < 24 ? low : 1000), lastLadder, 10);
+
+test("find_auction_snipes: the snipe's own cheap listing does not make it falling", async () => {
+  const { deps, store } = setup();
+  // The last 24 h median is the one cheap listing (600); the rest sit at the 3-days-ago median (1000).
+  hourlySeries(store, 7 * 24, (h) => (h > 72 ? 1000 : 600), [[600, 1], [1000, 9]]);
+  const s: any = await findAuctionSnipes(deps, { house: 113 });
+  assert.equal(s.snipes.length, 1);
+  assert.equal(s.snipes[0].change_3d, "+0%");
+  assert.notEqual(s.snipes[0].warning, "falling");
+  assert.equal(s.snipes[0].trend_from_previous_window, undefined);
+});
+
+test("find_auction_deals: the qualifying steps are left out of the warning's trend", async () => {
+  const { deps, store } = setup();
+  // median_7d 1000, threshold 0.3: cutoff 700, inclusive, so the 600 and 700 listings are left out of "now".
+  hourlySeries(store, 7 * 24, (h) => (h > 72 ? 1000 : 600), [[600, 1], [700, 1], [1000, 8]]);
+  const d: any = await findAuctionDeals(deps, { house: 113 });
+  assert.equal(d.deals.length, 1);
+  assert.equal(d.deals[0].change_3d, "+0%");
+  assert.notEqual(d.deals[0].warning, "falling");
+  assert.equal(d.deals[0].trend_from_previous_window, undefined);
+  // A listing just over the cutoff stays in: now is the median of 710 and 1000 listings, still falling.
+  const over = setup();
+  hourlySeries(over.store, 7 * 24, (h) => (h > 72 ? 1000 : 600), [[600, 1], [710, 9]]);
+  const o: any = await findAuctionDeals(over.deps, { house: 113 });
+  assert.equal(o.deals[0].change_3d, "-29%");
+  assert.equal(o.deals[0].warning, "falling");
+});
+
+test("trend_from_previous_window appears only when every listing is under the cutoff", async () => {
+  const everyUnder = setup();
+  dipSeries(everyUnder.store, [[600, 5]]);
+  const d: any = await findAuctionDeals(everyUnder.deps, { house: 113 });
+  assert.equal(d.deals.length, 1);
+  assert.equal(d.deals[0].trend_from_previous_window, true);
+  assert.notEqual(d.deals[0].warning, "falling");
+  // No snipe case: a snipe's cutoff is its dearest cheap step and the next price up always stays in, so it never takes this path.
+  const some = setup();
+  dipSeries(some.store, [[600, 1], [1000, 9]]);
+  const d2: any = await findAuctionDeals(some.deps, { house: 113 });
+  assert.equal(d2.deals.length, 1);
+  assert.ok(!("trend_from_previous_window" in d2.deals[0]));
 });
 
 test("TREND_DESCRIPTION states the warning thresholds find_flips' defaults use, and no_trend_data", () => {
@@ -1118,7 +1169,8 @@ test("find_flips returns a flip with its buy plan, your deposit per unit and the
   })));
   const api = { get: async (path: string) => (path.includes("auctions/index") ? INDEX : { name: "Copper Bar", sell_price: 25 }) } as any;
   const items = new ItemNames(api, deps.cacheDir, { table: async () => [] });
-  const r: any = await findFlips({ ...deps, api, items }, { house: 113 });
+  // The 9 units at 2,000,000 are inside the band above the relist: (1 + 9) ÷ 1.5 days, so allow a week.
+  const r: any = await findFlips({ ...deps, api, items }, { house: 113, max_days_to_sell: 7 });
   assert.equal(r.flips.length, 1);
   const f = r.flips[0];
   assert.equal(f.name, "Copper Bar");
@@ -1129,14 +1181,15 @@ test("find_flips returns a flip with its buy plan, your deposit per unit and the
   assert.equal(f.profit_total, fmt.money(899_999));
   assert.equal(f.roi, "+90%");
   assert.deepEqual(f.sells_per_day, { raw: 1.5, adjusted: 1.5, source: "yours" }); // your own rate is not adjusted
-  assert.equal(f.days_to_sell, 0.7);
+  assert.equal(f.days_to_sell, 6.7);
   assert.deepEqual(f.trend, { change_1d: "+0%", change_3d: "+0%", change_5d: "+0%" });
   assert.deepEqual(f.supply, { now: 10, three_days_ago: 10, growth: "×1.0" });
   assert.equal(f.medians.d7, fmt.money(2_000_000));
   assert.ok(f.history_days >= 7);
   assert.equal(f.vendor_sell_price, fmt.money(25));
   assert.equal(f.deposit_per_unit, fmt.money(300));
-  assert.deepEqual(f.flags, ["short_sales_window"]);
+  // 7 history days are under spike_baseline_days (14): the spike check is skipped and flagged.
+  assert.deepEqual(f.flags, ["short_sales_window", "no_30d_baseline"]);
   // Without a recorded deposit or a vendor price: the fields are left out and the flag says so.
   const bare = setup();
   hourlySeries(bare.store, 7 * 24, () => 2_000_000, [[1_000_000, 1], [2_000_000, 9]]);
@@ -1145,10 +1198,10 @@ test("find_flips returns a flip with its buy plan, your deposit per unit and the
     account: "acc", character: "Hero", kind: "sold" as const, itemName: "Copper Bar", count: 1, money: 1_900_000, sentMs: now - DAYMS + i * HOUR, house: 113,
     itemId: 2840, link: null, other: null, bid: null, buyout: 2_000_000, deposit: null, cut: 100_000, invoice: true, firstSeenMs: now - DAYMS + i * HOUR,
   })));
-  const b: any = await findFlips(bare.deps, { house: 113 });
+  const b: any = await findFlips(bare.deps, { house: 113, max_days_to_sell: 7 });
   assert.equal(b.flips[0].deposit_per_unit, undefined);
   assert.equal(b.flips[0].vendor_sell_price, undefined);
-  assert.deepEqual(b.flips[0].flags, ["short_sales_window", "no_deposit_data"]);
+  assert.deepEqual(b.flips[0].flags, ["short_sales_window", "no_30d_baseline", "no_deposit_data"]);
 });
 
 test("find_flips gives the same answer when hourly rows may be pruned inside the week (no series shortcut)", async () => {
@@ -1175,7 +1228,7 @@ test("find_flips lists rejections most discounted first", async () => {
   const r: any = await findFlips(deps, { house: 113, include_rejected: true });
   assert.deepEqual(r.rejected.map((x: any) => x.id), [2840, 2842, 2841, 2843]);
   assert.ok(r.rejected.every((x: any) => x.reason === "falling"));
-  const ds = r.rejected.map((x: any) => -parseInt(x.key_numbers.discount, 10));
+  const ds = r.rejected.map((x: any) => -parseInt(x.discount, 10));
   assert.deepEqual(ds, [...ds].sort((a, b) => b - a));
 });
 
@@ -1192,9 +1245,412 @@ test("find_flips finds your deposit for a suffix variant from posts of the plain
     account: "acc", character: "Hero", kind: "sold" as const, itemName: "Copper Bar", count: 1, money: 1_900_000, sentMs: now - DAYMS + i * HOUR, house: 113,
     itemId: 2840, link: null, other: null, bid: null, buyout: 2_000_000, deposit: null, cut: 100_000, invoice: true, firstSeenMs: now - DAYMS + i * HOUR,
   })));
-  const r: any = await findFlips(deps, { house: 113 });
+  const r: any = await findFlips(deps, { house: 113, max_days_to_sell: 7 }); // 9 competing units at 1.5 a day
   assert.equal(r.flips.length, 1);
   assert.equal(r.flips[0].variant, "bonus 12742");
   assert.equal(r.flips[0].deposit_per_unit, fmt.money(400));
   assert.ok(!r.flips[0].flags.includes("no_deposit_data"));
+});
+
+/** Early leavers of `key` on house 113 `daysAgo` days back: `auctions` probably-sold auctions at `price`, recorded through saveLeftInterval. */
+function seedSold(store: AuctionStore, key: string, price: number, auctions: number, daysAgo = 2) {
+  const at = Date.now() - daysAgo * DAYMS;
+  store.saveLeftInterval(113, "commodities", at, [], "first");
+  const comparison = {
+    gapS: 3600,
+    perKey: new Map([[key, { earlyQty: auctions, earlyListings: auctions, earlyCheapQty: 0, lateQty: 0, lateListings: 0, partialQty: 0, prevQty: 0 }]]),
+    check: new Map(),
+    sold: new Map([[key, new Map([[price, { qty: auctions, auctions }]])]]),
+  };
+  store.saveLeftInterval(113, "commodities", at + HOUR, [], comparison as any);
+}
+
+/** Your record on house 113: three sold mails of item 2840 (1.5 a day over 2 days). */
+function seedYourSales(store: AuctionStore) {
+  const now = Date.now();
+  store.sales.saveMailRead("acc", [0, 1, 2].map((i) => ({
+    account: "acc", character: "Hero", kind: "sold" as const, itemName: "Copper Bar", count: 1, money: 1_900_000, sentMs: now - DAYMS + i * HOUR, house: 113,
+    itemId: 2840, link: null, other: null, bid: null, buyout: 2_000_000, deposit: null, cut: 100_000, invoice: true, firstSeenMs: now - DAYMS + i * HOUR,
+  })));
+}
+
+test("find_flips shows spike_ratio, sold figures and competing_units on a flip", async () => {
+  const { deps, store } = setup();
+  hourlySeries(store, 20 * 24, () => 2_000_000, [[1_000_000, 1], [2_000_000, 9]]);
+  seedYourSales(store);
+  seedSold(store, "2840", 1_900_000, 3);
+  const r: any = await findFlips(deps, { house: 113, max_days_to_sell: 7, max_spike_ratio: 1.2, spike_baseline_days: 10, min_sold_count: 3, competing_band: 0.2 });
+  assert.equal(r.flips.length, 1);
+  const f = r.flips[0];
+  assert.equal(f.spike_ratio, 1);
+  assert.equal(f.sold_median_30d, fmt.money(1_900_000));
+  assert.equal(f.sold_count_30d, 3);
+  assert.equal(f.competing_units, 9);
+  assert.ok(!f.flags.includes("no_30d_baseline"));
+  assert.equal(r.params.max_spike_ratio, 1.2);
+  assert.equal(r.params.spike_baseline_days, 10);
+  assert.equal(r.params.min_sold_count, 3);
+  assert.equal(r.params.competing_band, 0.2);
+  const d: any = await findFlips(deps, { house: 113, max_days_to_sell: 7 });
+  assert.equal(d.params.max_spike_ratio, 1.5);
+  assert.equal(d.params.spike_baseline_days, 14);
+  assert.equal(d.params.min_sold_count, 2);
+  assert.equal(d.params.competing_band, 0.1);
+  assert.match(d.note, /competing/);
+});
+
+test("find_flips relists a single-listing item at its recorded sale price", async () => {
+  const { deps, store } = setup();
+  hourlySeries(store, 20 * 24, () => 2_000_000, [[1_000_000, 1]], 1);
+  seedYourSales(store);
+  seedSold(store, "2840", 1_500_000, 1, 3);
+  seedSold(store, "2840", 1_500_000, 1, 2);
+  const r: any = await findFlips(deps, { house: 113, max_days_to_sell: 7 });
+  assert.equal(r.flips.length, 1);
+  assert.equal(r.flips[0].relist_basis, "sold_30d");
+  assert.equal(r.flips[0].relist_at, fmt.money(1_500_000));
+  assert.equal(r.flips[0].sold_count_30d, 2);
+  assert.ok(r.flips[0].flags.includes("single_listing_market"));
+});
+
+test("find_flips gives sales_recorded_since and notes a sale record younger than 30 days", async () => {
+  const { deps, store } = setup();
+  hourlySeries(store, 7 * 24, () => 2_000_000, [[1_000_000, 1], [2_000_000, 9]]);
+  const none: any = await findFlips(deps, { house: 113 });
+  assert.equal(none.sales_recorded_since, null);
+  assert.ok("sales_recorded_since" in none);
+  assert.match(none.note, /No sale prices are recorded for this house yet, so sold_count_30d/);
+  seedSold(store, "2840", 1_500_000, 1, 3);
+  const day = new Date(Math.floor((Date.now() - 3 * DAYMS + HOUR) / DAYMS) * DAYMS).toISOString().slice(0, 10);
+  for (const args of [{ house: 113 }, { house: 113, items: [2840] }]) {
+    const r: any = await findFlips(deps, args);
+    assert.equal(r.sales_recorded_since, day, JSON.stringify(args));
+    assert.ok(r.note.includes(`recorded only since ${day}`), r.note);
+    assert.match(r.note, /sold_count_30d and no_sale_evidence/);
+    assert.match(r.note, /2 recorded sales of that exact variant/);
+  }
+  const strict: any = await findFlips(deps, { house: 113, min_sold_count: 3 });
+  assert.match(strict.note, /3 recorded sales of that exact variant/);
+  // A record reaching back 30 days or more: no such note.
+  const back = setup();
+  hourlySeries(back.store, 7 * 24, () => 2_000_000, [[1_000_000, 1], [2_000_000, 9]]);
+  seedSold(back.store, "2840", 1_500_000, 1, 31);
+  const old: any = await findFlips(back.deps, { house: 113 });
+  assert.equal(old.sales_recorded_since, new Date(Math.floor((Date.now() - 31 * DAYMS + HOUR) / DAYMS) * DAYMS).toISOString().slice(0, 10));
+  assert.ok(!old.note.includes("recorded only since"), old.note);
+});
+
+test("find_flips flags unknown_variant for a bonus set the suffix catalog lacks", async () => {
+  const { deps, store } = setup();
+  mergeSuffixes(store, { "12718": { name: "of the Defender", stats: { Stamina: 5 } } });
+  const ladder: [number, number][] = [[1_000_000, 1], [2_000_000, 9]];
+  hourlyItems(store, 7 * 24, [
+    { key: "2840:13023", median: () => 2_000_000, lastLadder: ladder },
+    { key: "2840:12718", median: () => 2_000_000, lastLadder: ladder },
+    { key: "2840", median: () => 2_000_000, lastLadder: ladder },
+  ]);
+  seedYourSales(store);
+  const r: any = await findFlips(deps, { house: 113, max_days_to_sell: 7 });
+  assert.equal(r.flips.length, 3);
+  const by = (v: string | undefined) => r.flips.find((f: any) => f.variant === v);
+  assert.equal(by("bonus 13023").flags.includes("unknown_variant"), true);
+  assert.equal(by("of the Defender (Stamina)")?.flags.includes("unknown_variant"), false);
+  assert.equal(by(undefined).flags.includes("unknown_variant"), false);
+});
+
+test("find_flips rejects a spike with include_rejected", async () => {
+  const { deps, store } = setup();
+  // 1,000,000 until six days ago, 2,000,000 since: the cap is twice the 30-day median.
+  hourlySeries(store, 20 * 24, (h) => (h >= 6 * 24 ? 1_000_000 : 2_000_000), [[1_000_000, 1], [2_000_000, 9]]);
+  seedYourSales(store);
+  const r: any = await findFlips(deps, { house: 113, include_rejected: true, max_days_to_sell: 7, compact: false });
+  assert.deepEqual(r.flips, []);
+  assert.equal(r.rejected[0].reason, "spike");
+  assert.ok(r.rejected[0].key_numbers.spike_ratio > 1.5);
+  assert.equal(r.rejected[0].key_numbers.sold_count_30d, 0);
+  const loose: any = await findFlips(deps, { house: 113, max_spike_ratio: 3, max_days_to_sell: 7 });
+  assert.equal(loose.flips.length, 1);
+});
+
+/** Your sold mails of an item on house 113: three over 2 days (1.5 a day), and a post with a deposit when `deposit` is given. */
+function seedSalesOf(store: AuctionStore, itemId: number, deposit?: number) {
+  const now = Date.now();
+  store.sales.saveMailRead("acc", [0, 1, 2].map((i) => ({
+    account: "acc", character: "Hero", kind: "sold" as const, itemName: `Item ${itemId}`, count: 1, money: 570_000, sentMs: now - 2 * DAYMS + i * 16 * HOUR, house: 113,
+    itemId, link: null, other: null, bid: null, buyout: 600_000, deposit: null, cut: 30_000, invoice: true, firstSeenMs: now - 2 * DAYMS + i * 16 * HOUR,
+  })));
+  if (deposit !== undefined) {
+    store.sales.savePost({ account: "acc", character: "Hero", house: 113, itemId, itemKey: String(itemId), itemName: `Item ${itemId}`, link: `|Hitem:${itemId}|h`, unitPrice: 600_000, duration: 2, auctionId: null, commodity: true, postId: `p${itemId}`, quantity: 1, deposit, atMs: now - DAYMS });
+  }
+}
+
+/** An 8-step ladder (1,000,000 up by 1,000 a step) under two units at the 2,000,000 median. */
+const EIGHT_STEPS: [number, number][] = [...Array.from({ length: 8 }, (_, i): [number, number] => [1_000_000 + i * 1000, 1]), [2_000_000, 2]];
+
+test("compact buy plans show 5 steps and one summary step", async () => {
+  const { deps, store } = setup();
+  hourlySeries(store, 7 * 24, () => 2_000_000, EIGHT_STEPS);
+  seedYourSales(store);
+  const r: any = await findFlips(deps, { house: 113, max_days_to_sell: 30 });
+  assert.equal(r.flips.length, 1);
+  const steps = r.flips[0].buy.steps;
+  assert.equal(r.flips[0].buy.units, 8);
+  assert.equal(steps.length, 6);
+  assert.deepEqual(steps[0], { price: fmt.money(1_000_000), qty: 1 });
+  assert.equal(steps[5], `+3 more steps, 3 units, up to ${fmt.money(1_007_000)}`);
+  const full: any = await findFlips(deps, { house: 113, max_days_to_sell: 30, compact: false });
+  assert.equal(full.flips[0].buy.steps.length, 8);
+  assert.equal(full.flips[0].buy.steps[7].price, fmt.money(1_007_000));
+  assert.equal(r.params.compact, true);
+  assert.equal(full.params.compact, false);
+});
+
+test("compact rejected rows keep reason, discount and the failing check's values", async () => {
+  const { deps, store } = setup();
+  hourlySeries(store, 20 * 24, (h) => (h >= 6 * 24 ? 1_000_000 : 2_000_000), [[1_000_000, 1], [2_000_000, 9]]);
+  seedYourSales(store);
+  const r: any = await findFlips(deps, { house: 113, include_rejected: true, max_days_to_sell: 7 });
+  assert.equal(r.rejected[0].reason, "spike");
+  assert.deepEqual(Object.keys(r.rejected[0]), ["name", "id", "reason", "discount", "spike_ratio", "relist_cap", "median_30d", "max_spike_ratio"]);
+  assert.equal(r.rejected[0].discount, "-50%");
+  assert.equal(r.rejected[0].relist_cap, fmt.money(2_000_000));
+  assert.match(r.rejected[0].median_30d, /g/);
+  assert.equal(r.rejected[0].max_spike_ratio, 1.5);
+  assert.equal(r.rejected[0].key_numbers, undefined);
+  const full: any = await findFlips(deps, { house: 113, include_rejected: true, max_days_to_sell: 7, compact: false });
+  assert.equal(full.rejected[0].values, undefined);
+  assert.ok("sold_count_30d" in full.rejected[0].key_numbers && "spike_ratio" in full.rejected[0].key_numbers && "cheapest" in full.rejected[0].key_numbers);
+});
+
+test("compact rows print falling limits as percents, and a no_sales_data row shows a null per_day", async () => {
+  const { deps, store } = setup();
+  hourlySeries(store, 7 * 24, (h) => (h >= 120 ? 1000 : Math.round(600 + (400 * h) / 120)), [[400, 1], [700, 9]]);
+  const r: any = await findFlips(deps, { house: 113, include_rejected: true });
+  assert.equal(r.rejected[0].reason, "falling");
+  assert.equal(r.rejected[0].max_drop_3d, "-20%");
+  assert.equal(r.rejected[0].max_drop_5d, "-20%");
+  assert.match(r.rejected[0].change_5d, /^-\d+%$/);
+  const none = setup();
+  hourlySeries(none.store, 7 * 24, () => 1000, [[600, 1], [1000, 9]]);
+  const n: any = await findFlips(none.deps, { house: 113, include_rejected: true });
+  assert.equal(n.rejected[0].reason, "no_sales_data");
+  assert.equal(n.rejected[0].per_day, null);
+  // A no_sale_evidence row leaves out the 7-day mean listed (context, not the decision).
+  const single = setup();
+  hourlySeries(single.store, 7 * 24, () => 2_000_000, [[1_000_000, 1]], 1);
+  const s: any = await findFlips(single.deps, { house: 113, include_rejected: true });
+  assert.equal(s.rejected[0].reason, "no_sale_evidence");
+  assert.deepEqual(Object.keys(s.rejected[0]), ["name", "id", "reason", "discount", "sold_count_30d", "min_sold_count"]);
+});
+
+test("rejected_limit caps the rejected list; compact defaults to 25, full to 100", async () => {
+  const { deps, store } = setup();
+  const falling = (h: number) => (h >= 120 ? 1000 : Math.round(600 + (400 * h) / 120));
+  hourlyItems(store, 7 * 24, Array.from({ length: 110 }, (_, i) => ({ key: String(4000 + i), median: falling, lastLadder: [[100 + i, 1], [700, 9]] as [number, number][] })));
+  const a: any = await findFlips(deps, { house: 113, include_rejected: true });
+  assert.equal(a.rejected.length, 25);
+  assert.equal(a.params.rejected_limit, 25);
+  const b: any = await findFlips(deps, { house: 113, include_rejected: true, compact: false });
+  assert.equal(b.rejected.length, 100);
+  assert.equal(b.params.rejected_limit, 100);
+  const c: any = await findFlips(deps, { house: 113, include_rejected: true, rejected_limit: 3 });
+  assert.equal(c.rejected.length, 3);
+  assert.equal(c.params.rejected_limit, 3);
+  assert.deepEqual(c.rejected.map((x: any) => x.id), a.rejected.slice(0, 3).map((x: any) => x.id));
+  const off: any = await findFlips(deps, { house: 113, rejected_limit: 3 });
+  assert.equal(off.rejected, undefined);
+  assert.equal(off.params.rejected_limit, 3);
+  assert.ok(REJECTED_LIMIT.safeParse(100).success);
+  assert.ok(!REJECTED_LIMIT.safeParse(101).success);
+  assert.ok(!REJECTED_LIMIT.safeParse(0).success);
+});
+
+test("no flip row carries a sells note", async () => {
+  const { deps, store } = setup();
+  hourlySeries(store, 7 * 24, () => 2_000_000, EIGHT_STEPS);
+  seedYourSales(store);
+  for (const compact of [true, false]) {
+    const r: any = await findFlips(deps, { house: 113, max_days_to_sell: 30, compact });
+    assert.equal(r.flips.length, 1);
+    assert.ok(!JSON.stringify(r.flips).includes('"note"'));
+    assert.equal(r.flips[0].sells_per_day.note, undefined);
+  }
+});
+
+test("compact output of a large call stays near the measured size (37.9 KB bound)", async () => {
+  const { deps, store } = setup();
+  const api = { get: async (path: string) => (path.includes("auctions/index") ? INDEX : { name: "Copper Bar", sell_price: 2500 }) } as any;
+  const items = new ItemNames(api, deps.cacheDir, { table: async () => [] });
+  // Gold-range prices: flips relist near 60g, bought from 30g up; 12-step ladders.
+  const flipKeys = Array.from({ length: 24 }, (_, i) => String(3000 + i));
+  const flipLadder = [...Array.from({ length: 12 }, (_, i): [number, number] => [300_000 + i * 2000, 1]), [600_000, 2]] as [number, number][];
+  // 26 candidates of each rejected kind, discounts interleaved so the 25 shown mix them.
+  const cap = 500_000;
+  const kinds = ["falling", "spike", "too_slow", "no_discount", "no_sales_data"] as const;
+  const cheapAt = (k: number, i: number) => Math.round(cap * (1 - (0.5 + i * 0.0075 + k * 0.0015)));
+  const rej = kinds.flatMap((kind, k) =>
+    Array.from({ length: 26 }, (_, i) => {
+      const key = String(4000 + k * 100 + i);
+      const cheap = cheapAt(k, i);
+      switch (kind) {
+        case "falling": return { key, median: (h: number) => (h >= 120 ? cap * 1.6 : Math.round(cap + (cap * 0.6 * h) / 120)), lastLadder: [[cheap, 1], [cap, 9]] as [number, number][] };
+        case "spike": return { key, median: (h: number) => (h >= 6 * 24 ? cap / 2 : cap), lastLadder: [[cheap, 1], [cap, 9]] as [number, number][] };
+        case "too_slow": return { key, median: () => cap, lastLadder: [[cheap, 1], [cap, 300]] as [number, number][] };
+        case "no_discount": return { key, median: (h: number) => (h % 12 === 6 ? cap * 2 : cap), lastLadder: [[Math.round(cap * 0.9), 1], [cap, 9]] as [number, number][] };
+        default: return { key, median: () => cap, lastLadder: [[cheap, 1], [cap, 9]] as [number, number][] };
+      }
+    }),
+  );
+  hourlyItems(store, 20 * 24, [...flipKeys.map((key) => ({ key, median: () => 600_000, lastLadder: flipLadder })), ...rej]);
+  flipKeys.forEach((k, i) => seedSalesOf(store, parseInt(k, 10), i % 2 ? 4000 : undefined)); // half have a recorded deposit
+  for (const r of rej.filter((x) => parseInt(x.key, 10) % 100 < 26 && Math.floor((parseInt(x.key, 10) - 4000) / 100) === 2)) seedSalesOf(store, parseInt(r.key, 10)); // too_slow ones have sales
+  const r: any = await findFlips({ ...deps, api, items }, { house: 113, include_rejected: true, max_days_to_sell: 30, min_profit_copper: 1000 });
+  assert.equal(r.flips.length, 20);
+  assert.ok(r.flips.every((f: any) => f.buy.units === 12 && f.buy.steps.length === 6 && f.vendor_sell_price));
+  assert.ok(r.flips.some((f: any) => f.flags.length > 0) && r.flips.some((f: any) => f.deposit_per_unit));
+  assert.equal(r.rejected.length, 25);
+  const reasons = new Set(r.rejected.map((x: any) => x.reason));
+  // no_discount rows are rejected too but never reach the top 25: their discount is under min_discount, below every other row's.
+  for (const reason of ["falling", "spike", "too_slow", "no_sales_data"]) assert.ok(reasons.has(reason), `no ${reason} row`);
+  const size = JSON.stringify(r, null, 2).length;
+  console.log(`compact large find_flips result: ${size} bytes`);
+  // Measured 36,089 bytes on this realistic mix (20 flips of ~1.4 KB each, 25 mixed rejected rows). The spec's "about 30 KB / 35 KB"
+  // target does not hold for it; by decision only buy plans and rejected rows are trimmed, so the bound is the measured size + 5%.
+  assert.ok(size < 37_900, `${size} bytes`);
+});
+
+test("formatCheckValues prints supply growth and its limit alike", () => {
+  assert.deepEqual(formatCheckValues({ supply_growth: 2.44, quantity_latest: 6, max_supply_growth: 2 }), {
+    supply_growth: "×2.4",
+    quantity_latest: 6,
+    max_supply_growth: "×2.0",
+  });
+  assert.deepEqual(formatCheckValues({ history_days: 3, min_history_days: 5, relist_cap: null }), { history_days: 3, min_history_days: 5, relist_cap: null });
+});
+
+test("items: every check of a named item, pass or fail", async () => {
+  const { deps, store } = setup();
+  hourlySeries(store, 7 * 24, (h) => (h >= 120 ? 1000 : Math.round(600 + (400 * h) / 120)), [[400, 1], [700, 9]]);
+  const r: any = await findFlips(deps, { house: 113, items: ["Copper Bar"] });
+  assert.equal(r.flips, undefined);
+  assert.equal(r.rejected, undefined);
+  assert.deepEqual(r.params.items, ["Copper Bar"]);
+  assert.ok("as_of" in r && "prices_from" in r && "next_blizzard_prices" in r && r.note);
+  assert.equal(r.items.length, 1);
+  const e = r.items[0];
+  assert.equal(e.name, "Copper Bar");
+  assert.equal(e.id, 2840);
+  assert.equal(e.result, "falling");
+  assert.equal(e.checks.length, 10);
+  assert.equal(e.checks.find((c: any) => !c.pass).gate, "falling");
+  assert.match(e.checks.find((c: any) => c.gate === "falling").change_5d, /^-\d+%$/);
+});
+
+test("items: a flip by id gives its row and all checks passing", async () => {
+  const { deps, store } = setup();
+  hourlySeries(store, 7 * 24, () => 2_000_000, [[1_000_000, 1], [2_000_000, 9]]);
+  seedYourSales(store);
+  const r: any = await findFlips(deps, { house: 113, items: [2840], max_days_to_sell: 7 });
+  const e = r.items[0];
+  assert.equal(e.result, "flip");
+  assert.equal(e.name, "Copper Bar");
+  // The entry head names the item; the flip row does not repeat it.
+  for (const k of ["name", "id", "variant"]) assert.ok(!(k in e.flip), k);
+  assert.equal(e.flip.relist_at, fmt.money(1_999_999));
+  assert.ok(e.flip.buy.steps.length >= 1);
+  assert.equal(e.checks.length, 10);
+  assert.ok(e.checks.every((c: any) => c.pass));
+  const compact: any = await findFlips(deps, { house: 113, items: [2840], max_days_to_sell: 7, compact: false });
+  assert.equal(compact.items[0].result, "flip");
+});
+
+test("items: every variant of an item, or only the named suffix", async () => {
+  const { deps, store } = setup();
+  mergeSuffixes(store, { "12718": { name: "of the Defender", stats: { Stamina: 5 } }, "12719": { name: "of the Bear", stats: { Stamina: 5 } } });
+  const ladder: [number, number][] = [[1_000_000, 1], [2_000_000, 9]];
+  hourlyItems(store, 7 * 24, [
+    { key: "2840:12718", median: () => 2_000_000, lastLadder: ladder },
+    { key: "2840", median: () => 2_000_000, lastLadder: ladder },
+  ]);
+  seedYourSales(store);
+  const all: any = await findFlips(deps, { house: 113, items: [2840], max_days_to_sell: 7 });
+  assert.equal(all.items.length, 2);
+  assert.deepEqual(all.items.map((e: any) => e.variant).sort(), ["of the Defender (Stamina)", undefined].sort());
+  const one: any = await findFlips(deps, { house: 113, items: ["Copper Bar of the Defender"], max_days_to_sell: 7 });
+  assert.equal(one.items.length, 1);
+  assert.equal(one.items[0].variant, "of the Defender (Stamina)");
+  assert.equal(one.items[0].note, undefined);
+  const unseen: any = await findFlips(deps, { house: 113, items: ["Copper Bar of the Bear"], max_days_to_sell: 7 });
+  assert.equal(unseen.items.length, 2);
+  assert.match(unseen.items[0].note, /no "of the bear" version/i);
+  assert.equal(unseen.items[1].note, undefined, "the note appears once per item");
+});
+
+/** One commodities snapshot well before hourlyItems' series: its keys are seen on the house but not listed now. */
+const seenEarlier = (store: AuctionStore, keys: string[]) =>
+  store.saveSnapshot(113, "commodities", Date.now() - 400 * HOUR, {
+    items: keys.map((k) => ({ itemKey: k, itemId: parseInt(k, 10), low: 500, median: 500, quantity: 1, listings: 1 })),
+    ladders: new Map(keys.map((k) => [k, [{ price: 500, quantity: 1 }]])),
+  });
+
+test("items: only listed variants get an entry; the first counts the unlisted ones", async () => {
+  const { deps, store } = setup();
+  mergeSuffixes(store, { "12718": { name: "of the Defender", stats: { Stamina: 5 } }, "12719": { name: "of the Bear", stats: { Stamina: 5 } } });
+  seenEarlier(store, ["2840:12719", "2840:12720"]);
+  const ladder: [number, number][] = [[1_000_000, 1], [2_000_000, 9]];
+  hourlyItems(store, 7 * 24, [
+    { key: "2840:12718", median: () => 2_000_000, lastLadder: ladder },
+    { key: "2840", median: () => 2_000_000, lastLadder: ladder },
+  ]);
+  seedYourSales(store);
+  // The key is known on the house (keysFor returns it) but has no current ladder.
+  assert.ok(store.itemKeysForItem(113, 2840).includes("2840:12719"));
+  assert.equal(store.ladders(113, ["2840:12719"]).get("2840:12719"), undefined);
+  const r: any = await findFlips(deps, { house: 113, items: [2840], max_days_to_sell: 7 });
+  assert.equal(r.items.length, 2);
+  assert.ok(r.items.every((e: any) => e.result !== "not_listed"));
+  assert.equal(r.items[0].not_listed_variants, 2);
+  assert.equal(r.items[1].not_listed_variants, undefined);
+  // A named suffix seen on the house but not listed now: one not_listed entry for the item.
+  const bear: any = await findFlips(deps, { house: 113, items: ["Copper Bar of the Bear"], max_days_to_sell: 7 });
+  assert.deepEqual(bear.items, [{ name: "Copper Bar", id: 2840, result: "not_listed" }]);
+});
+
+test("items: an item none of whose variants is listed gives one not_listed entry", async () => {
+  const { deps, store } = setup();
+  mergeSuffixes(store, { "12718": { name: "of the Defender", stats: { Stamina: 5 } }, "12799": { name: "of the Bear", stats: { Stamina: 5 } } });
+  seenEarlier(store, ["2840", "2840:12718", "2840:12719"]);
+  hourlyItems(store, 7 * 24, [{ key: "5", median: () => 1000, lastLadder: [[1000, 1]] }]);
+  const r: any = await findFlips(deps, { house: 113, items: [2840] });
+  assert.deepEqual(r.items, [{ name: "Copper Bar", id: 2840, result: "not_listed" }]);
+  const named: any = await findFlips(deps, { house: 113, items: ["Copper Bar of the Bear"] });
+  assert.equal(named.items.length, 1);
+  assert.equal(named.items[0].result, "not_listed");
+  assert.equal(named.items[0].variant, undefined);
+  assert.match(named.items[0].note, /no "of the bear" version/i);
+});
+
+test("items: unknown names, unlisted items and unseen suffixes give an entry, not an error", async () => {
+  const { deps, store } = setup();
+  hourlySeries(store, 7 * 24, () => 2_000_000, [[1_000_000, 1], [2_000_000, 9]]);
+  const r: any = await findFlips(deps, { house: 113, items: ["No Such Thing", 99999, 2840] });
+  assert.equal(r.items.length, 3);
+  assert.deepEqual(r.items[0], { input: "No Such Thing", result: "unresolved" });
+  assert.equal(r.items[1].id, 99999);
+  assert.equal(r.items[1].result, "not_listed");
+  assert.equal(r.items[1].checks, undefined);
+  assert.equal(r.items[2].id, 2840);
+});
+
+test("items skips the candidate pass and limit", async () => {
+  const { deps, store } = setup();
+  hourlySeries(store, 7 * 24, () => 1000, [[1000, 1], [1000, 9]]);
+  const none: any = await findFlips(deps, { house: 113, include_rejected: true });
+  assert.deepEqual(none.rejected, []);
+  const r: any = await findFlips(deps, { house: 113, items: [2840], limit: 1, include_rejected: true, rejected_limit: 1 });
+  assert.equal(r.items.length, 1);
+  assert.equal(r.items[0].result, "no_discount");
+  assert.equal(r.flips, undefined);
+  assert.equal(r.rejected, undefined);
+  assert.equal(r.items[0].checks.length, 10);
 });

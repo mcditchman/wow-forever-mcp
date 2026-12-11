@@ -295,3 +295,63 @@ test("the rolled-day probes seek on the full left_days primary key", () => {
     db.close();
   });
 });
+
+/** A comparison whose only content is the early leavers' sale prices of one key. */
+function soldCmp(key: string, sold: [price: number, qty: number, auctions: number][]): Comparison {
+  return {
+    ...cmp(3600, { [key]: { earlyQty: 1, earlyListings: 1 } }),
+    sold: new Map([[key, new Map(sold.map(([p, qty, auctions]) => [p, { qty, auctions }]))]]),
+  };
+}
+
+test("soldSince gives the lower quantity-weighted median and auction count since a day", () => {
+  withStore((_p, open) => {
+    const s = open();
+    s.saveLeftInterval(110, "main", D0 + HOUR, [auc(1)], "first");
+    s.saveLeftInterval(110, "main", D0 + 2 * HOUR, [auc(2)], soldCmp("2840", [[100, 1, 1]]));
+    s.saveLeftInterval(110, "main", D0 + 3 * HOUR, [auc(3)], soldCmp("2840", [[300, 3, 1]]));
+    s.saveLeftInterval(110, "main", D0 + DAY + HOUR, [auc(4)], soldCmp("2840", [[200, 1, 1]]));
+    const d = Math.floor(D0 / DAY);
+    assert.deepEqual(s.soldSince(110, ["2840"], d).get("2840"), { median: 300, count: 3 });
+    assert.deepEqual(s.soldSince(110, ["2840"], d + 1).get("2840"), { median: 200, count: 1 });
+    assert.equal(s.soldSince(110, ["2840", "9999"], d).has("9999"), false);
+    assert.equal(s.soldSince(111, ["2840"], d).size, 0);
+  });
+});
+
+test("oldestSoldDay is the house's first UTC day with a recorded sale price, else null", () => {
+  withStore((_p, open) => {
+    const s = open();
+    assert.equal(s.oldestSoldDay(110), null);
+    s.saveLeftInterval(110, "main", D0 + HOUR, [auc(1)], "first");
+    s.saveLeftInterval(110, "main", D0 + DAY + HOUR, [auc(2)], soldCmp("2840", [[100, 1, 1]]));
+    s.saveLeftInterval(110, "main", D0 + 3 * DAY, [auc(3)], soldCmp("6000", [[300, 3, 1]]));
+    assert.equal(s.oldestSoldDay(110), Math.floor(D0 / DAY) + 1);
+    assert.equal(s.oldestSoldDay(111), null);
+  });
+});
+
+test("a re-rolled day does not double-count sold rows", () => {
+  withStore((_p, open) => {
+    const s = open();
+    seedTwoDays(s);
+    s.rollupAndPrune(D0 + DAY + 2 * HOUR, 14, 0);
+    s.saveLeftInterval(110, "commodities", D0 + 4 * HOUR, [auc(1, "6000")], "first");
+    s.saveLeftInterval(110, "commodities", D0 + 5 * HOUR, [auc(2, "6000")], soldCmp("6000", [[50, 4, 2]]));
+    s.rollupAndPrune(D0 + 2 * DAY, 14, 0);
+    assert.deepEqual(s.soldSince(110, ["6000"], Math.floor(D0 / DAY)).get("6000"), { median: 50, count: 2 });
+  });
+});
+
+test("left_sold_daily is pruned with left_daily", () => {
+  withStore((dbPath, open) => {
+    const s = open();
+    s.saveLeftInterval(110, "main", D0 + HOUR, [auc(1)], "first");
+    s.saveLeftInterval(110, "main", D0 + 2 * HOUR, [auc(2)], soldCmp("2840", [[100, 1, 1]]));
+    s.saveLeftInterval(110, "main", D0 + 2 * DAY, [auc(3)], soldCmp("2840", [[200, 1, 1]]));
+    assert.equal(count(dbPath, "left_sold_daily"), 2);
+    s.rollupAndPrune(D0 + 3 * DAY + HOUR, 0, 2); // days before today - 2 go
+    assert.equal(count(dbPath, "left_sold_daily"), 1);
+    assert.deepEqual(s.soldSince(110, ["2840"], 0).get("2840"), { median: 200, count: 1 });
+  });
+});

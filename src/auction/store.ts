@@ -1,7 +1,7 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { mkdirSync, existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import type { ItemSummary, LadderStep, SnapshotSummary } from "./summarize.js";
+import { weightedPercentile, type ItemSummary, type LadderStep, type SnapshotSummary } from "./summarize.js";
 import type { CommodityFlag } from "./gameFormat.js";
 import { overlayLadder, type CheapestRow, type MappedRow } from "./cheapest.js";
 import { SALES_DDL, SalesTables } from "./salesStore.js";
@@ -52,7 +52,7 @@ const EP_NAME: Endpoint[] = ["main", "commodities"]; // indexed by EP_CODE
  * created in place instead (GAME_DDL), so existing history survives without a bump.
  */
 export const SCHEMA_VERSION = "2";
-const OUR_TABLES = ["meta", "snapshots", "keys", "hourly", "daily", "ladder", "game_scans", "game_hourly", "game_ladder", "game_captures", "game_cheapest", "left_prev", "left_intervals", "left_hourly", "left_daily", "left_days"];
+const OUR_TABLES = ["meta", "snapshots", "keys", "hourly", "daily", "ladder", "game_scans", "game_hourly", "game_ladder", "game_captures", "game_cheapest", "left_prev", "left_intervals", "left_hourly", "left_daily", "left_days", "left_sold_daily"];
 /**
  * In-game AH scans, beside the Blizzard tables; run on every open so a v2 DB gains them in place.
  * `main_keys`/`commodity_keys` count the scan's keys per endpoint: a scan observed only the endpoints it
@@ -108,6 +108,8 @@ const GAME_SCAN_KEY_COLUMNS = ENDPOINTS.map((ep) => ({
  * the rest on a schema bump (they are in OUR_TABLES). `left_prev` is the last snapshot's auctions per endpoint (see
  * encodePrev); `left_intervals` one row per compared interval; `left_hourly` its per-key counts; `left_daily` and
  * `left_days` the same summed per UTC day (a day with a `left_days` row reads from them, not from the hourly rows).
+ * `left_sold_daily` is what early leavers were listed at, per key, UTC day and unit price; it is written once per
+ * interval and never rolled, so a re-rolled day cannot double-count it.
  */
 const LEFT_DDL = `
   CREATE TABLE IF NOT EXISTS left_prev (
@@ -129,6 +131,10 @@ const LEFT_DDL = `
   CREATE TABLE IF NOT EXISTS left_days (
     house INTEGER NOT NULL, ep INTEGER NOT NULL, day INTEGER NOT NULL, covered_s INTEGER NOT NULL, intervals INTEGER NOT NULL,
     PRIMARY KEY (house, ep, day)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS left_sold_daily (
+    key_id INTEGER NOT NULL, day INTEGER NOT NULL, price INTEGER NOT NULL, qty INTEGER NOT NULL, auctions INTEGER NOT NULL,
+    PRIMARY KEY (key_id, day, price)
   ) WITHOUT ROWID;
 `;
 
@@ -332,6 +338,12 @@ export const STORE_SQL = {
   pruneLeftHourly: "DELETE FROM left_hourly WHERE key_id IN (SELECT id FROM keys WHERE house=?1) AND at_s<?2",
   pruneLeftIntervals: "DELETE FROM left_intervals WHERE house=?1 AND at_s<?2",
   pruneLeftDaily: "DELETE FROM left_daily WHERE key_id IN (SELECT id FROM keys WHERE house=?1) AND day<?2",
+  pruneLeftSoldDaily: "DELETE FROM left_sold_daily WHERE key_id IN (SELECT id FROM keys WHERE house=?1) AND day<?2",
+  /** Sale prices of the keys in JSON array ?3 since day ?2, ascending by price. */
+  soldSince: `SELECT k.item_key AS item_key, s.price AS price, SUM(s.qty) AS qty, SUM(s.auctions) AS auctions
+    FROM keys k JOIN left_sold_daily s ON s.key_id=k.id AND s.day>=?2
+    WHERE k.house=?1 AND k.item_key IN (SELECT value FROM json_each(?3)) GROUP BY k.id, s.price ORDER BY k.id, s.price`,
+  oldestSoldDay: "SELECT MIN(s.day) AS d FROM keys k JOIN left_sold_daily s ON s.key_id=k.id WHERE k.house=?1",
   pruneLeftDays: "DELETE FROM left_days WHERE house=?1 AND day<?2",
   /** Rolls closed day ?2 (rows in [?3, ?4)) of house ?1 into left_daily / left_days; replaces what is there. */
   leftRollDaily: `INSERT OR REPLACE INTO left_daily (key_id, day, early_qty, early_listings, early_cheap_qty, late_qty, late_listings, partial_qty)
@@ -1238,6 +1250,7 @@ export class AuctionStore {
       const pruneLI = this.st(STORE_SQL.pruneLeftIntervals);
       const pruneLD = this.st(STORE_SQL.pruneLeftDaily);
       const pruneLDays = this.st(STORE_SQL.pruneLeftDays);
+      const pruneLS = this.st(STORE_SQL.pruneLeftSoldDaily);
       for (const house of houses) {
         this.db.exec("BEGIN IMMEDIATE");
         try {
@@ -1250,6 +1263,7 @@ export class AuctionStore {
           if (dailyDays > 0) {
             deleted += Number(pruneD.run(house, today - dailyDays).changes);
             deleted += Number(pruneLD.run(house, today - dailyDays).changes);
+            deleted += Number(pruneLS.run(house, today - dailyDays).changes);
             deleted += Number(pruneLDays.run(house, today - dailyDays).changes);
           }
           this.db.exec("COMMIT");
@@ -1325,6 +1339,19 @@ export class AuctionStore {
           }
           ins.run(k.id, atS, c.earlyQty, c.earlyListings, c.earlyCheapQty, c.lateQty, c.lateListings, c.partialQty, c.prevQty);
         }
+        const soldIns = this.st(
+          `INSERT INTO left_sold_daily (key_id, day, price, qty, auctions) VALUES (?,?,?,?,?)
+           ON CONFLICT(key_id, day, price) DO UPDATE SET qty = qty + excluded.qty, auctions = auctions + excluded.auctions`,
+        );
+        for (const [key, prices] of outcome.sold ?? []) {
+          let k = keys.get(key);
+          if (!k) {
+            const r = newKey.get(house, key, parseInt(key, 10), ep) as Row;
+            k = { id: Number(r.id), ep };
+            keys.set(key, k);
+          }
+          for (const [price, v] of prices) soldIns.run(k.id, Math.floor(atS / DAY_S), price, v.qty, v.auctions);
+        }
         const check = JSON.parse(this.getMeta("left_bucket_check") ?? "{}") as Record<string, [number, number]>;
         for (const [name, [ok, bad]] of outcome.check) {
           const t = (check[name] ??= [0, 0]);
@@ -1392,6 +1419,35 @@ export class AuctionStore {
       }
     }
     return { covered, keys: out };
+  }
+
+  /**
+   * Sale prices of early leavers of the given keys since UTC day `fromDay` (inclusive): the lower quantity-weighted
+   * median unit price and the number of auctions. Keys with no rows are absent.
+   */
+  soldSince(house: number, itemKeys: string[], fromDay: number): Map<string, { median: number; count: number }> {
+    const out = new Map<string, { median: number; count: number }>();
+    if (itemKeys.length === 0) return out;
+    const rows = new Map<string, LadderStep[]>();
+    const counts = new Map<string, number>();
+    for (const r of this.st(STORE_SQL.soldSince).iterate(house, fromDay, JSON.stringify(itemKeys)) as Iterable<Row>) {
+      const key = String(r.item_key);
+      let steps = rows.get(key);
+      if (!steps) rows.set(key, (steps = []));
+      steps.push({ price: Number(r.price), quantity: Number(r.qty) });
+      counts.set(key, (counts.get(key) ?? 0) + Number(r.auctions));
+    }
+    for (const [key, steps] of rows) {
+      const total = steps.reduce((n, s) => n + s.quantity, 0);
+      out.set(key, { median: weightedPercentile(steps, total, 0.5), count: counts.get(key)! });
+    }
+    return out;
+  }
+
+  /** The house's oldest UTC day with a recorded sale price (left_sold_daily), or null when it has none. */
+  oldestSoldDay(house: number): number | null {
+    const r = this.st(STORE_SQL.oldestSoldDay).get(house) as Row | undefined;
+    return r?.d === null || r?.d === undefined ? null : Number(r.d);
   }
 
   /** What the comparison has seen so far: oldest interval (ms), interval and long-gap counts, and the bucket-rule check. */
