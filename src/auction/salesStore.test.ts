@@ -57,7 +57,7 @@ function inv(itemKey: string, count: number): InventoryItem {
   return { itemKey, itemId: Number.parseInt(itemKey, 10), count };
 }
 
-const five =(shift = 0) => Array.from({ length: 5 }, (_, i) => mail({ sentMs: T0 + shift + i * 1000 }));
+const five = (shift = 0) => Array.from({ length: 5 }, (_, i) => mail({ sentMs: T0 + shift + i * 1000 }));
 
 test("the same file read again adds nothing", () => {
   withStore((s) => {

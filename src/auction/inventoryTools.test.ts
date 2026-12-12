@@ -111,3 +111,53 @@ test("no inventory yet", async () => {
   const { deps } = setup();
   assert.deepEqual(await getInventory(deps, {}), { status: "no inventory yet", notes: [EMPTY_NOTE] });
 });
+
+function twoAccounts() {
+  const s = setup();
+  s.deps.characters = [{ name: "Hero", surname: "Main" }, { name: "Hero", surname: "Other" }] as any;
+  prices(s.store, 110, { "100": 1000 });
+  s.store.sales.noteCharacter("acc1", "Hero", "Main", NOW);
+  s.store.sales.replaceInventory("acc1", "Hero", "bags", 110, NOW - HOUR, [it("100", 1)]);
+  s.store.sales.replaceInventory("acc2", "Hero", "bags", 110, NOW - HOUR, [it("100", 2)]);
+  s.store.sales.replaceInventory("acc1", "Twin", "bags", 110, NOW - HOUR, [it("100", 3)]);
+  s.store.sales.replaceInventory("acc2", "Twin", "bags", 110, NOW - HOUR, [it("100", 4)]);
+  return s;
+}
+
+test("same-named characters on two accounts stay distinguishable", async () => {
+  const { deps } = twoAccounts();
+  const r: any = await getInventory(deps, {});
+  const snap = r.snapshots.map((x: any) => [x.character, x.account]);
+  assert.deepEqual(snap, [["Hero Main", undefined], ["Twin", "acc1"], ["Hero", undefined], ["Twin", "acc2"]]);
+  const where = r.items[0].where.map((w: any) => [w.character, w.account, w.count]);
+  assert.deepEqual(where, [["Hero Main", undefined, 1], ["Twin", "acc1", 3], ["Hero", undefined, 2], ["Twin", "acc2", 4]]);
+  const full: any = await getInventory(deps, { character: "hero main" });
+  assert.deepEqual(full.snapshots.map((x: any) => x.character), ["Hero Main"]);
+  const first: any = await getInventory(deps, { character: "Hero" });
+  assert.deepEqual(first.snapshots.map((x: any) => x.character), ["Hero Main", "Hero"]);
+});
+
+test("all-unpriced result has null total_value; a partly priced item counts as unpriced", async () => {
+  const { store, deps } = setup();
+  store.sales.replaceInventory("acc", "Hero", "bags", 110, NOW - HOUR, [it("300", 1)]);
+  const none: any = await getInventory(deps, {});
+  assert.equal(none.total_value, null);
+  assert.equal(none.unpriced_items, 1);
+  prices(store, 110, { "100": 1000 });
+  store.sales.replaceInventory("acc", "Hero", "bags", 110, NOW, [it("100", 2)]);
+  store.sales.replaceInventory("acc", "Alt", "bags", 112, NOW - HOUR, [it("100", 5)]);
+  const part: any = await getInventory(deps, {});
+  assert.equal(part.unpriced_items, 1);
+  assert.equal(part.items[0].total_value, fmt.money(2000));
+  assert.equal(part.total_value, fmt.money(2000));
+});
+
+test("a filter that matches nothing says which and who is known", async () => {
+  const { deps } = seed();
+  const c: any = await getInventory(deps, { character: "Nobody" });
+  assert.ok(c.notes.includes('no snapshot for character "Nobody"; known: Alt, Hero'));
+  const i: any = await getInventory(deps, { item: "100", character: "Alt", location: "bank" });
+  assert.ok(i.notes.some((n: string) => n.startsWith("no snapshot for")));
+  const x: any = await getInventory(deps, { item: 777 });
+  assert.ok(x.notes.includes('no "777" in any bags or bank'));
+});

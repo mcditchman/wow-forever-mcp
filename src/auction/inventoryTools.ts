@@ -1,7 +1,7 @@
 import { z } from "zod";
 import * as fmt from "../format.js";
 import type { ToolFn } from "../toolkit.js";
-import { itemMatcher } from "./salesTools.js";
+import { characterDisplay, itemMatcher } from "./salesTools.js";
 import { loadSuffixes, variantLabel } from "./suffixes.js";
 import type { AuctionDeps } from "./tools.js";
 
@@ -17,7 +17,7 @@ export interface InventoryArgs {
   limit?: number;
 }
 
-type Where = { character: string; location: string; count: number; raw: number | null };
+type Where = { character: string; account?: string; location: string; count: number; raw: number | null };
 
 /** What the user's characters carry: per character and location, valued at the latest median on each one's own house. */
 export async function getInventory(deps: AuctionDeps, args: InventoryArgs): Promise<unknown> {
@@ -28,7 +28,22 @@ export async function getInventory(deps: AuctionDeps, args: InventoryArgs): Prom
   const now = Date.now();
   const limit = Math.min(Math.max(args.limit ?? 50, 1), 500);
   const who = args.character?.trim().toLowerCase();
-  const views = all.filter((v) => (!who || v.character.toLowerCase() === who) && (!args.location || v.location === args.location));
+  const display = characterDisplay(deps);
+  const shown_ = (v: { account: string; character: string }) => display(v.account, v.character);
+  // A display name shared by several accounts still needs the account to tell the rows apart.
+  const accountsOf = new Map<string, Set<string>>();
+  for (const v of all) {
+    const d = shown_(v);
+    if (!accountsOf.has(d)) accountsOf.set(d, new Set());
+    accountsOf.get(d)!.add(v.account);
+  }
+  const who_ = (v: { account: string; character: string }) => {
+    const d = shown_(v);
+    return { character: d, ...((accountsOf.get(d)?.size ?? 0) > 1 ? { account: v.account } : {}) };
+  };
+  const known = [...new Set(all.map(shown_))].sort((a, b) => a.localeCompare(b));
+  const byWho = all.filter((v) => !who || v.character.toLowerCase() === who || shown_(v).toLowerCase() === who);
+  const views = byWho.filter((v) => !args.location || v.location === args.location);
 
   const ids = [...new Set(views.flatMap((v) => v.items.map((i) => i.itemId)))];
   const names = ids.length > 0 ? await items.names(ids) : new Map<number, string>();
@@ -54,7 +69,7 @@ export async function getInventory(deps: AuctionDeps, args: InventoryArgs): Prom
       let a = byKey.get(i.itemKey);
       if (!a) byKey.set(i.itemKey, (a = { itemId: i.itemId, itemKey: i.itemKey, total: 0, where: [] }));
       a.total += i.count;
-      a.where.push({ character: v.character, location: v.location, count: i.count, raw });
+      a.where.push({ ...who_(v), location: v.location, count: i.count, raw });
     }
   }
 
@@ -72,11 +87,15 @@ export async function getInventory(deps: AuctionDeps, args: InventoryArgs): Prom
     const v = variantLabel(k, suffixes);
     return v === "base" ? {} : { version: v };
   };
-  const shownSum = shown.reduce((s, r) => s + (r.sum ?? 0), 0);
+  const shownSum = shown.some((r) => r.sum !== null) ? shown.reduce((s, r) => s + (r.sum ?? 0), 0) : null;
+  const notes = [BAGS_NOTE, VALUE_NOTE];
+  if (args.character && byWho.length === 0) notes.push(`no snapshot for character "${args.character}"; known: ${known.join(", ")}`);
+  else if (args.location && views.length === 0) notes.push(`no snapshot for location "${args.location}"; known: ${known.join(", ")}`);
+  else if (args.item !== undefined && args.item !== "" && rows.length === 0) notes.push(`no "${args.item}" in any bags or bank`);
 
   return {
     snapshots: views.map((v) => ({
-      character: v.character,
+      ...who_(v),
       location: v.location,
       house: v.house,
       as_of: new Date(v.atMs).toISOString(),
@@ -89,12 +108,12 @@ export async function getInventory(deps: AuctionDeps, args: InventoryArgs): Prom
       ...version(r.a.itemKey),
       total: r.a.total,
       total_value: r.sum === null ? null : fmt.money(r.sum),
-      where: r.a.where.map((w) => ({ character: w.character, location: w.location, count: w.count, value: w.raw === null ? null : fmt.money(w.raw) })),
+      where: r.a.where.map((w) => ({ character: w.character, ...(w.account ? { account: w.account } : {}), location: w.location, count: w.count, value: w.raw === null ? null : fmt.money(w.raw) })),
     })),
     ...(rows.length > shown.length ? { truncated: true } : {}),
-    total_value: fmt.money(shownSum),
+    total_value: shownSum === null ? null : fmt.money(shownSum),
     unpriced_items: shown.filter((r) => r.unpriced).length,
-    notes: [BAGS_NOTE, VALUE_NOTE],
+    notes,
   };
 }
 
@@ -104,7 +123,7 @@ export function registerInventoryTools(tool: ToolFn, deps: AuctionDeps): void {
     "Your characters' bags and bank from the in-game addon: counts per character and location, how old each snapshot is, and what each stack is worth at the latest median on that character's faction house.",
     {
       item: z.union([z.number().int(), z.string()]).optional().describe("Only this item: an id or a name"),
-      character: z.string().optional().describe("Only this character, by first name (default: all your characters)"),
+      character: z.string().optional().describe("Only this character, by first name or full name (default: all your characters)"),
       location: z.enum(["bags", "bank"]).optional().describe("Only bags or only bank (default: both)"),
       limit: z.number().int().min(1).max(500).optional().describe("Most items to list (default 50)"),
     },

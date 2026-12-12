@@ -102,14 +102,16 @@ local function ReadLocation(location)
     end
   end
   local data = WFM.InventoryData(slots, total)
+  local items = nil
   if data then
-    local items = 0
+    items = 0
     if data ~= "" then
       local _, semis = string.gsub(data, ";", "")
       items = semis + 1
     end
-    lastRead[location] = { containers = containers, items = items }
   end
+  -- Recorded on every attempt so /wf bags shows wrong container ids (0 slots) too.
+  lastRead[location] = { containers = containers, items = items }
   return data
 end
 
@@ -126,7 +128,7 @@ local function Save(location)
     return
   end
   local meta = WFM.RecordMeta()
-  if not meta.character then
+  if not meta.character or meta.character == "" then
     return
   end
   local entry = {
@@ -269,7 +271,10 @@ function WFM.BagsCommand()
         end
         parts[#parts + 1] = string.format("%.0f", bag) .. "=" .. n
       end
-      local items = read and (string.format("%.0f", read.items) .. " distinct items read") or "not read this session"
+      local items = "not read this session"
+      if read then
+        items = read.items and (string.format("%.0f", read.items) .. " distinct items read") or "read attempted, no data returned"
+      end
       Out(location .. ": containers " .. table.concat(parts, ", ") .. " (id=slots); " .. items)
     end
     local ages = WFM.InventoryAges()

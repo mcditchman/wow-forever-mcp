@@ -143,6 +143,8 @@ Blizzard's data only shows what is listed now, so Claude learns how fast items s
 
 **Your own record.** With the addon installed, it writes down what you post, reads your auction house mail (sold, bought, expired, cancelled) without taking it, and notes your open listings when you open the Auctions tab. The `Record my auctions and AH mail` setting turns this on or off, and the WF window shows `Sales record: N new since last send`. It travels with **Send to Claude** like the scans, and the tray logs "Imported sales record · N posts · N mail". Without the tray, the next auction tool call imports it.
 
+**Your bags and bank.** The addon also records what each character carries; the `Record my bags and bank` setting turns this on or off. The WF window shows `Inventory: bags … · bank …`, and `/wf bags` prints the containers and slot counts it read, to diagnose an empty record. The bank is recorded only while it is open, so open it once per character. It travels with **Send to Claude** like the scans, and the tray logs "Imported bags and bank · N snapshots".
+
 `/wf spike` is a read-only diagnostic. It prints and saves what the game reports about AH mail, post hooks, owned auctions and character names, and `/wf spike reset` clears the saved lines. It changes nothing.
 
 **Your characters.** Set `WOW_CHARACTERS` in `.env` to `Name Surname, Name Surname`. Claude uses it for the record and to know which recipes your characters can craft.
