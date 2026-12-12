@@ -174,5 +174,6 @@ export function gameImportSummary(r: GameImportResult, nowMs: number) {
     skipped: r.skipped.map((k) => ({ reason: k.reason })),
     captures: r.captures.map((c) => ({ faction: cap(c.house.faction), house: c.house.id, items: c.items, ageMin: ageMin(c.atMs, nowMs), partial: c.coverage === "partial", gearNotMatched: c.gearSetAside })),
     sales: { posts: r.sales.posts, mail: r.sales.mail },
+    inventory: r.inventory,
   };
 }

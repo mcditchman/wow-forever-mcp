@@ -318,6 +318,10 @@ function Finish-Collect {
           Write-TrayLog ("Imported sales record $Dot {0} posts $Dot {1} mail" -f $s.sales.posts, $s.sales.mail)
         }
       }
+      # An older collect.js prints no bags and bank.
+      if ($null -ne $s.inventory -and [int]$s.inventory -gt 0) {
+        Write-TrayLog ("Imported bags and bank $Dot {0} snapshots" -f $s.inventory)
+      }
     }
     return
   }

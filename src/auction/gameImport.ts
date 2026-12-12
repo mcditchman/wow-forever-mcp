@@ -6,10 +6,12 @@ import { learnSuffixMap, mapCaptureKeys } from "./cheapest.js";
 import {
   IncompleteFileError,
   decodeCaptureData,
+  decodeInventoryData,
   decodeScanData,
   parseSavedVariables,
   type GameCaptureRecord,
   type GameCharacterRecord,
+  type GameInventoryRecord,
   type GameItem,
   type GameMailRecord,
   type GameOwnedRecord,
@@ -51,6 +53,8 @@ export interface GameImportResult {
   learned: number;
   /** Sales-record rows new or changed in this call (posts, mail entries, owned lists replaced, characters noted). */
   sales: { posts: number; mail: number; owned: number; characters: number };
+  /** Bag and bank snapshots stored in this call (a snapshot not newer than the stored one doesn't count). */
+  inventory: number;
   /** Gear suffix names (bonus ids -> "of the Defender") new or filled in by this call; absent when none. */
   suffixNames?: number;
 }
@@ -78,11 +82,11 @@ export interface SaveFileStat {
 
 const fileKey = (f: SaveFileStat) => `game_file:${f.path}`;
 /**
- * What `game_file:<path>` holds once the file is read. The `f4` tag (f3: the sales record; f4: suffix names) makes a server
+ * What `game_file:<path>` holds once the file is read. The `f5` tag (f3: the sales record; f4: suffix names; f5: bags and bank) makes a server
  * that couldn't read it, and so marked the file read, read every file once more; re-importing is a
  * no-op (hasGameScan / hasCheapestCapture, post ids, nearest-time mail matching, owned views).
  */
-const fileSig = (f: SaveFileStat) => `${f.mtimeMs}:${f.size}:f4`;
+const fileSig = (f: SaveFileStat) => `${f.mtimeMs}:${f.size}:f5`;
 
 /** The account folder of a save file: the one after `Account` in its path ("" when the path has none). */
 export function accountOf(path: string): string {
@@ -140,7 +144,7 @@ function isDbBusy(e: unknown): boolean {
 export function importGameScans(o: GameImportOptions): GameImportResult {
   const { store } = o;
   const nowMs = o.nowMs ?? Date.now();
-  const result: GameImportResult = { imported: [], skipped: [], captures: [], learned: 0, sales: { posts: 0, mail: 0, owned: 0, characters: 0 } };
+  const result: GameImportResult = { imported: [], skipped: [], captures: [], learned: 0, sales: { posts: 0, mail: 0, owned: 0, characters: 0 }, inventory: 0 };
   let suffixMap: Map<number, number> | undefined; // loaded from meta on first use
 
   const skip = (scanId: string, reason: string) => {
@@ -360,6 +364,19 @@ export function importGameScans(o: GameImportOptions): GameImportResult {
     });
   };
 
+  const importInventory = (account: string, rec: GameInventoryRecord) => {
+    const key = `inventory:${String(rec.character)}:${String(rec.location)}`;
+    if (!nonEmpty(rec.character) || !isNum(rec.at) || (rec.location !== "bags" && rec.location !== "bank") || !isStr(rec.data)) {
+      return skip(key, "inventory record is incomplete; not imported");
+    }
+    const house = salesHouse(rec.faction, rec.region, rec.ruleset);
+    if (typeof house === "string") return skip(key, house);
+    const location = rec.location;
+    guarded(key, "inventory snapshot", () => {
+      if (store.sales.replaceInventory(account, rec.character, location, house.id, rec.at * 1000, decodeInventoryData(rec.data))) result.inventory++;
+    });
+  };
+
   const importCharacters = (account: string, chars: GameCharacterRecord[]) => {
     const known = new Map(store.sales.characters().filter((c) => c.account === account).map((c) => [c.name, c.surname]));
     for (const c of chars) {
@@ -416,6 +433,7 @@ export function importGameScans(o: GameImportOptions): GameImportResult {
     for (const p of parsed.posts) importPost(account, p);
     importMailFile(f.path, account, parsed.mail);
     for (const ow of parsed.owned) importOwned(account, ow);
+    for (const rec of parsed.inventory) importInventory(account, rec);
     importCharacters(account, parsed.characters);
     const named = mergeSuffixes(store, parsed.suffixes);
     if (named > 0) result.suffixNames = (result.suffixNames ?? 0) + named;
