@@ -42,6 +42,11 @@ export interface GameOwnedItem {
 export interface GameOwnedRecord {
   character: string; at: number; ahFaction: string; region: string; ruleset: string; items: GameOwnedItem[];
 }
+/** One character's bags or bank, replaced on each read. `data` is `itemKey|count` rows joined by `;`. */
+export interface GameInventoryRecord {
+  character: string; location: string; at: number; faction: string; region: string; ruleset: string; data: string;
+}
+export interface InventoryItem { itemKey: string; itemId: number; count: number }
 export interface GameCharacterRecord { name: string; surname: string; faction: string; at: number }
 /** One gear version's suffix, keyed by its bonus ids as in a variant key ("12718", "12701.12742"). Unchecked: see suffixes.ts. */
 export interface GameSuffixRecord { name?: unknown; item?: unknown; stats?: unknown }
@@ -49,6 +54,7 @@ export interface GameSuffixRecord { name?: unknown; item?: unknown; stats?: unkn
 export interface ParsedSavedVariables {
   version: number; scans: GameScanRecord[]; cheapest: GameCaptureRecord[];
   posts: GamePostRecord[]; mail: GameMailRecord[]; owned: GameOwnedRecord[]; characters: GameCharacterRecord[];
+  inventory: GameInventoryRecord[];
   suffixes: Record<string, GameSuffixRecord>;
 }
 
@@ -204,12 +210,13 @@ export function parseSavedVariables(text: string): ParsedSavedVariables {
   const mail = tables(db["mail"]) as unknown as GameMailRecord[];
   const owned = tables(db["owned"]).map((o) => ({ ...o, items: tables(o["items"]) })) as unknown as GameOwnedRecord[];
   const characters = tables(db["characters"]) as unknown as GameCharacterRecord[];
+  const inventory = tables(db["inventory"]) as unknown as GameInventoryRecord[];
   const sx = db["suffixes"];
   const suffixes: Record<string, GameSuffixRecord> = {};
   if (sx !== null && typeof sx === "object") {
     for (const [k, v] of Object.entries(sx)) if (v !== null && typeof v === "object") suffixes[k] = v;
   }
-  return { version, scans, cheapest, posts, mail, owned, characters, suffixes };
+  return { version, scans, cheapest, posts, mail, owned, characters, inventory, suffixes };
 }
 
 export function decodeScanData(data: string): GameItem[] {
@@ -236,4 +243,18 @@ export function decodeCaptureData(data: string, startedAt: number): CheapestRaw[
     const [itemId, itemLevel, suffix, petSpecies] = rawKey.split(":").map(Number);
     return { rawKey, itemId, itemLevel, suffix, petSpecies, minPrice: Number(price), totalQty: Number(qty), seenAt: startedAt + Number(offset) };
   });
+}
+
+/** Decodes a snapshot's `itemKey|count` rows; drops rows with a non-numeric id or a count below 1. */
+export function decodeInventoryData(data: string): InventoryItem[] {
+  if (!data) return [];
+  const out: InventoryItem[] = [];
+  for (const entry of data.split(";")) {
+    const [itemKey, c] = entry.split("|");
+    const itemId = parseInt(itemKey, 10);
+    const count = Number(c);
+    if (!Number.isFinite(itemId) || !Number.isFinite(count) || count < 1) continue;
+    out.push({ itemKey, itemId, count });
+  }
+  return out;
 }

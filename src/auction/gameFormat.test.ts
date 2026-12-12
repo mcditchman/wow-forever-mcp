@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { IncompleteFileError, decodeCaptureData, decodeScanData, parseSavedVariables } from "./gameFormat.js";
+import { IncompleteFileError, decodeCaptureData, decodeInventoryData, decodeScanData, parseSavedVariables } from "./gameFormat.js";
 import { variantKey } from "./summarize.js";
 
 const require = createRequire(import.meta.url);
@@ -879,4 +879,44 @@ test("a Lua sales record round-trips", () => {
   assert.equal(r.mail[1].itemID, 3576);
   assert.equal(r.owned[0].items[0].buyout, 150);
   assert.equal(r.characters[0].surname, "Gee");
+});
+
+// ---- Inventory (save format 2, additive key)
+
+test("a v2 file with inventory parses it", () => {
+  const r = parseSavedVariables(`WOWFOREVERMCP_DB = {
+	["version"] = 2,
+	["inventory"] = {
+		{ ["character"] = "Zuggy", ["location"] = "bags", ["at"] = 1763205000, ["faction"] = "Horde", ["region"] = "us", ["ruleset"] = "Classic Anniversary", ["data"] = "2840|25;9000:12701.12742|1" },
+		{ ["character"] = "Zuggy", ["location"] = "bank", ["at"] = 1763205100, ["faction"] = "Horde", ["region"] = "us", ["ruleset"] = "Classic Anniversary", ["data"] = "" },
+		"junk",
+	},
+}
+`);
+  assert.equal(r.inventory.length, 2);
+  assert.deepEqual(r.inventory[0], {
+    character: "Zuggy", location: "bags", at: 1763205000, faction: "Horde", region: "us", ruleset: "Classic Anniversary", data: "2840|25;9000:12701.12742|1",
+  });
+  assert.equal(r.inventory[1].location, "bank");
+  assert.equal(r.inventory[1].data, "");
+});
+
+test("a file without inventory gives an empty list", () => {
+  assert.deepEqual(parseSavedVariables(SALES_FIXTURE).inventory, []);
+  assert.deepEqual(parseSavedVariables(`WOWFOREVERMCP_DB = { ["version"] = 2, ["scans"] = {}, ["cheapest"] = {} }`).inventory, []);
+});
+
+test("decodeInventoryData decodes rows and drops broken ones", () => {
+  assert.deepEqual(decodeInventoryData(""), []);
+  assert.deepEqual(decodeInventoryData("2840|25;9000:12701.12742|1;x|3;2841|0"), [
+    { itemKey: "2840", itemId: 2840, count: 25 },
+    { itemKey: "9000:12701.12742", itemId: 9000, count: 1 },
+  ]);
+});
+
+test("a Lua inventory snapshot round-trips", () => {
+  const data = runSettings(`return WFM.InventoryData({ { itemID = 9000, count = 1, link = ${CHEST} }, { itemID = 2840, count = 20 }, { itemID = 2840, count = 5 } }, 16)`);
+  const rows = decodeInventoryData(data);
+  assert.deepEqual(rows.map((x) => [x.itemKey, x.count]), [["2840", 25], [variantKey({ id: 9000, bonus_lists: [12742, 12701] }), 1]]);
+  assert.equal(rows[1].itemId, 9000);
 });
