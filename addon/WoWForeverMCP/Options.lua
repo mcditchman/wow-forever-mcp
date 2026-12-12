@@ -153,7 +153,8 @@ local minimapBox = CheckBox(passiveBox, "Show minimap button", "showMinimap", fu
     WFM.UpdateMinimapButton()
   end
 end)
-local chatRow = ChoiceRow(minimapBox, "Chat messages:", CHAT_CHOICES, "chat")
+local inventoryBox = CheckBox(minimapBox, "Record my bags and bank", "recordInventory")
+local chatRow = ChoiceRow(inventoryBox, "Chat messages:", CHAT_CHOICES, "chat")
 ChoiceRow(chatRow, "Keep up to N unsent scans and captures (each):", KEEP_CHOICES, "keep")
 
 ---------------------------------------------------------------- refreshing

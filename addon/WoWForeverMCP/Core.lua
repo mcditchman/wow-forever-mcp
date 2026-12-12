@@ -290,6 +290,10 @@ local function NewRecordMeta()
     addon = AddonVersion(),
   }
 end
+WFM.RecordMeta = NewRecordMeta
+WFM.DB = function()
+  return db
+end
 
 ---------------------------------------------------------------- recording browse results
 
@@ -488,7 +492,11 @@ end
 function WFM.UnsentCount()
   local scans = db and db.scans or {}
   local caps = db and db.cheapest or {}
-  return math.min(session.unsent, #scans) + math.min(session.unsentCaptures, #caps)
+  local n = math.min(session.unsent, #scans) + math.min(session.unsentCaptures, #caps)
+  if WFM.InventoryUnsent and WFM.InventoryUnsent() then
+    n = n + 1
+  end
+  return n
 end
 -- Tags the next SendBrowseQuery as ours. The sender clears the mark after the send (see SendOwn):
 -- the hook doesn't run when the send throws, and the user's next query mustn't count as ours.
@@ -1374,6 +1382,7 @@ function WFM.WindowStatusLines()
     unsent = WFM.UnsentCount(),
     cheapScan = WFM.CheapScanState(),
     fullReading = read and { next = read.next, total = read.total, waiting = Waiting(read) } or nil,
+    inventory = db.settings.recordInventory and WFM.InventoryAges and WFM.InventoryAges() or nil,
   })
 end
 WFM.FullScan = FullScan
@@ -1423,6 +1432,12 @@ SlashCmdList["WOWFOREVERMCP"] = function(msg)
     else
       Say("the spike diagnostics aren't available", "reply")
     end
+  elseif cmd == "bags" then
+    if WFM.BagsCommand then
+      WFM.BagsCommand()
+    else
+      Say("the bags diagnostics aren't available", "reply")
+    end
   elseif cmd == "suffixes" then
     DumpSuffixes(string.match(msg or "", "^%s*%S+%s*(.*)$") or "")
   elseif cmd == "options" then
@@ -1432,7 +1447,7 @@ SlashCmdList["WOWFOREVERMCP"] = function(msg)
       Say("the options panel isn't available", "reply")
     end
   else
-    Say("/wf (the window), /wf status, /wf cheap (cheapest scan: start or stop), /wf scan (full scan), /wf send (save and reload, so Claude gets it), /wf suffixes [from-to] [item id] (read gear suffix names), /wf debug (what the search hook saw), /wf spike (read-only diagnostics), /wf options", "reply")
+    Say("/wf (the window), /wf status, /wf cheap (cheapest scan: start or stop), /wf scan (full scan), /wf send (save and reload, so Claude gets it), /wf suffixes [from-to] [item id] (read gear suffix names), /wf bags (what the bag and bank record saw), /wf debug (what the search hook saw), /wf spike (read-only diagnostics), /wf options", "reply")
   end
 end
 

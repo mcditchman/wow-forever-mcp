@@ -14,6 +14,7 @@ Sales.lua
 Inventory.lua
 Core.lua
 Spike.lua
+InventoryRecord.lua
 Window.lua
 Minimap.lua
 Options.lua
