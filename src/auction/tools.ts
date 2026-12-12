@@ -28,6 +28,7 @@ import type { Sells } from "./sales.js";
 import type { LadderStep } from "./summarize.js";
 import { findMovers, moverCandidates, moverRanges, TYPICAL_FLOOR, WINDOW_HOURS, type MoverOpts, type MoverWindow } from "./movers.js";
 import { registerCraftTools } from "./craftTools.js";
+import { registerInventoryTools } from "./inventoryTools.js";
 import { registerSalesTools, sellsFor, SELLS_DESCRIPTION, SELLS_NOTE } from "./salesTools.js";
 import type { ItemNames } from "./items.js";
 import type { RecipeBook } from "./recipes.js";
@@ -1519,4 +1520,5 @@ export function registerAuctionTools(untracked: ToolFn, deps: AuctionDeps): void
 
   registerCraftTools(tool, deps);
   registerSalesTools(tool, deps);
+  registerInventoryTools(tool, deps);
 }

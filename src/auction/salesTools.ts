@@ -85,6 +85,16 @@ function configured(deps: AuctionDeps): Who[] {
   return deps.characters ?? (deps.defaultCharacter ? [deps.defaultCharacter] : []);
 }
 
+/** How a saved character is shown: "Name Surname" when the surname is known, else the first name. */
+export function characterDisplay(deps: AuctionDeps): (account: string, name: string) => string {
+  const conf = configured(deps);
+  const seen = deps.store.sales.characters();
+  return (account, name) => {
+    const surname = surnameFor(account, name, conf, seen);
+    return surname ? `${name} ${surname}` : name;
+  };
+}
+
 /** The characters whose recipes count: the configured ones, plus every character seen in a save with a surname. */
 function crafters(deps: AuctionDeps): Who[] {
   const conf = configured(deps);
@@ -270,7 +280,7 @@ function itemRows(costed: CostedSale[]): Record<string, unknown>[] {
 type Named = { itemId: number | null; itemName: string };
 
 /** An id (or digits) matches the item id; a name matches the name ignoring case, or the id `items.find` gives for it. */
-async function itemMatcher(deps: AuctionDeps, item: number | string | undefined): Promise<(x: Named) => boolean> {
+export async function itemMatcher(deps: AuctionDeps, item: number | string | undefined): Promise<(x: Named) => boolean> {
   if (item === undefined) return () => true;
   if (typeof item === "number" || /^\d+$/.test(item.trim())) {
     const id = Number(typeof item === "number" ? item : item.trim());
@@ -306,12 +316,7 @@ export async function getSalesRecord(deps: AuctionDeps, args: SalesRecordArgs): 
   const wantWho = (character: string) => !who || character.toLowerCase() === who;
   const keep = (x: Named & { character: string; sentMs: number }) => x.sentMs >= from && wantWho(x.character) && wantItem(x);
 
-  const conf = configured(deps);
-  const seen = store.sales.characters();
-  const display = (account: string, name: string) => {
-    const surname = surnameFor(account, name, conf, seen);
-    return surname ? `${name} ${surname}` : name;
-  };
+  const display = characterDisplay(deps);
   const named = <T extends { account: string; character: string }>(x: T): T => ({ ...x, character: display(x.account, x.character) });
 
   const sold = record.outcomes.filter((o) => o.kind === "sold");

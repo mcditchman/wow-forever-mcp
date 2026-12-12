@@ -8,7 +8,7 @@ local KEEP_MIN, KEEP_MAX = 1, 5
 function WFM.DefaultSettings()
   return {
     passive = true, chat = "results", keep = 3,
-    recordSearches = true, recordSales = true, cheapOnOpen = false, showMinimap = true, minimapAngle = 200,
+    recordSearches = true, recordSales = true, recordInventory = true, cheapOnOpen = false, showMinimap = true, minimapAngle = 200,
     windowPos = nil, windowOpen = false,
   }
 end
@@ -18,7 +18,7 @@ function WFM.NormalizeSettings(t)
   t = type(t) == "table" and t or {}
   local d = WFM.DefaultSettings()
   t.autoScan = nil -- gone: a full scan only runs on request
-  for _, name in ipairs({ "passive", "recordSearches", "recordSales", "cheapOnOpen", "showMinimap", "windowOpen" }) do
+  for _, name in ipairs({ "passive", "recordSearches", "recordSales", "recordInventory", "cheapOnOpen", "showMinimap", "windowOpen" }) do
     if type(t[name]) ~= "boolean" then
       t[name] = d[name]
     end
@@ -48,7 +48,7 @@ function WFM.UpgradeDB(t)
   if type(t.cheapest) ~= "table" then
     t.cheapest = {}
   end
-  for _, name in ipairs({ "posts", "mail", "owned", "characters", "suffixes" }) do
+  for _, name in ipairs({ "posts", "mail", "owned", "characters", "suffixes", "inventory" }) do
     if type(t[name]) ~= "table" then
       t[name] = {}
     end
@@ -202,7 +202,7 @@ end
 
 -- The WF window's status lines. info = { ahFaction, capture = { endedAt, items, coverage, fullSource,
 -- open = true while it is the open capture } or nil, now, lastFullAt, cooldownLeft, unsent,
--- cheapScan = { pages, items } or nil, fullReading = { next, total, waiting } or nil }.
+-- inventory = { bagsAt, bankAt } or nil, cheapScan = { pages, items } or nil, fullReading = { next, total, waiting } or nil }.
 function WFM.WindowLines(info)
   local dot = " \194\183 "
   local lines = {}
@@ -214,6 +214,13 @@ function WFM.WindowLines(info)
   lines[4] = string.format("Unsent: %.0f", info.unsent or 0)
   if info.salesNew ~= nil then
     lines[#lines + 1] = string.format("Sales record: %.0f new since last send", info.salesNew)
+  end
+  if info.inventory then
+    local now = info.now or 0
+    local function seen(at)
+      return at and WindowAge(now - at) or "not seen yet"
+    end
+    lines[#lines + 1] = "Inventory: bags " .. seen(info.inventory.bagsAt) .. dot .. "bank " .. seen(info.inventory.bankAt)
   end
   if info.cheapScan then
     lines[#lines + 1] = string.format("Cheapest scan: page %.0f%s%s items", info.cheapScan.pages or 0, dot, WFM.Thousands(info.cheapScan.items or 0))

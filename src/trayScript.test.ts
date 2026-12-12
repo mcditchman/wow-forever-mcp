@@ -65,3 +65,11 @@ test("tray.ps1 logs the imported sales record", { skip: !windows && "Windows onl
   }
   assert.ok(/^[\x00-\x7F]*$/.test(src), "the script stays ASCII");
 });
+
+test("tray.ps1 logs the imported bags and bank snapshots", { skip: !windows && "Windows only" }, () => {
+  const src = readFileSync(script, "utf8");
+  for (const s of ["Imported bags and bank $Dot", "$null -ne $s.inventory", "$s.inventory"]) {
+    assert.ok(src.includes(s), s);
+  }
+  assert.ok(/^[\x00-\x7F]*$/.test(src), "the script stays ASCII");
+});

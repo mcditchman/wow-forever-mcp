@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { IncompleteFileError, decodeCaptureData, decodeScanData, parseSavedVariables } from "./gameFormat.js";
+import { IncompleteFileError, decodeCaptureData, decodeInventoryData, decodeScanData, parseSavedVariables } from "./gameFormat.js";
 import { variantKey } from "./summarize.js";
 
 const require = createRequire(import.meta.url);
@@ -14,6 +14,7 @@ const ENCODE_LUA = fileURLToPath(new URL("../../addon/WoWForeverMCP/Encode.lua",
 const SETTINGS_LUA = fileURLToPath(new URL("../../addon/WoWForeverMCP/Settings.lua", import.meta.url));
 const CHEAPEST_LUA = fileURLToPath(new URL("../../addon/WoWForeverMCP/Cheapest.lua", import.meta.url));
 const SALES_LUA = fileURLToPath(new URL("../../addon/WoWForeverMCP/Sales.lua", import.meta.url));
+const INVENTORY_LUA = fileURLToPath(new URL("../../addon/WoWForeverMCP/Inventory.lua", import.meta.url));
 
 /** Runs a Lua chunk after loading Encode.lua; the chunk's `return` value (a string) comes back. */
 function runLua(chunk: string): string {
@@ -198,11 +199,11 @@ test("encoder prints prices above 2^31 copper as plain integers", () => {
 
 // ---- Settings.lua: pure defaults, retention and chat rules
 
-/** Runs a Lua chunk after loading Encode.lua, Settings.lua, Cheapest.lua and Sales.lua; the chunk returns a string. */
+/** Runs a Lua chunk after loading Encode.lua, Settings.lua, Cheapest.lua, Sales.lua and Inventory.lua; the chunk returns a string. */
 function runSettings(chunk: string): string {
   const L = lauxlib.luaL_newstate();
   lualib.luaL_openlibs(L);
-  const source = readFileSync(ENCODE_LUA, "utf8") + "\n" + readFileSync(SETTINGS_LUA, "utf8") + "\n" + readFileSync(CHEAPEST_LUA, "utf8") + "\n" + readFileSync(SALES_LUA, "utf8") + "\n" + chunk;
+  const source = readFileSync(ENCODE_LUA, "utf8") + "\n" + readFileSync(SETTINGS_LUA, "utf8") + "\n" + readFileSync(CHEAPEST_LUA, "utf8") + "\n" + readFileSync(SALES_LUA, "utf8") + "\n" + readFileSync(INVENTORY_LUA, "utf8") + "\n" + chunk;
   const status = lauxlib.luaL_dostring(L, to_luastring(source));
   if (status !== lua.LUA_OK) throw new Error(to_jsstring(lua.lua_tostring(L, -1)));
   return to_jsstring(lua.lua_tostring(L, -1));
@@ -372,7 +373,7 @@ test("every addon Lua file listed in the .toc compiles", () => {
     .split(/\r?\n/)
     .filter((line) => /\.lua$/.test(line.trim()))
     .map((line) => line.trim());
-  assert.deepEqual(files, ["Encode.lua", "Settings.lua", "Cheapest.lua", "Sales.lua", "Core.lua", "Spike.lua", "Window.lua", "Minimap.lua", "Options.lua"]);
+  assert.deepEqual(files, ["Encode.lua", "Settings.lua", "Cheapest.lua", "Sales.lua", "Inventory.lua", "Core.lua", "Spike.lua", "InventoryRecord.lua", "Window.lua", "Minimap.lua", "Options.lua"]);
   for (const file of files) {
     const L = lauxlib.luaL_newstate();
     const status = lauxlib.luaL_loadstring(L, to_luastring(readFileSync(dir + file, "utf8")));
@@ -496,6 +497,78 @@ test("WindowLines gives the WF window's status lines", () => {
   // under 120 minutes keeps the minutes form, from 120 on whole hours
   assert.equal(runSettings(`return WFM.WindowLines({ ${base}, lastFullAt = 10000 - 7199 })[3]`), "Full scan: 119 min ago \u00b7 next allowed now");
   assert.equal(runSettings(`return WFM.WindowLines({ ${base}, lastFullAt = 10000 - 7200 })[3]`), "Full scan: 2 h ago \u00b7 next allowed now");
+});
+
+test("ContainerIDs reads the game's globals with classic defaults", () => {
+  const f = (g: string) => runSettings(`local c = WFM.ContainerIDs(${g}) return table.concat(c.bags, ",") .. "|" .. table.concat(c.bank, ",")`);
+  assert.equal(f("{}"), "0,1,2,3,4|-1,5,6,7,8,9,10");
+  assert.equal(
+    f("{ NUM_REAGENTBAG_SLOTS = 1, NUM_BANKBAGSLOTS = 7, REAGENTBANK_CONTAINER = -3 }"),
+    "0,1,2,3,4,5|-1,6,7,8,9,10,11,12,-3",
+  );
+});
+
+const CHEST = `"|cff1eff00|Hitem:9000::::::::20::::2:12742:12701:::|h[x]|h|r"`;
+
+test("InventoryData sums stacks per version key, sorted", () => {
+  assert.equal(
+    runSettings(`return WFM.InventoryData({ { itemID = 9000, count = 1, link = ${CHEST} }, { itemID = 2840, count = 20 }, { itemID = 2840, count = 5 } }, 16)`),
+    "2840|25;9000:12701.12742|1",
+  );
+});
+
+test("a read of 0 slots saves nothing; empty bags with slots save an empty snapshot", () => {
+  assert.equal(runSettings(`return tostring(WFM.InventoryData({}, 0))`), "nil");
+  assert.equal(runSettings(`return WFM.InventoryData({}, 16)`), "");
+});
+
+test("InventoryData skips slots with no item or no count", () => {
+  assert.equal(runSettings(`return WFM.InventoryData({ { count = 3 }, { itemID = 2840, count = 0 }, { itemID = 2840, count = 2 } }, 4)`), "2840|2");
+});
+
+test("PutInventory replaces one character's location and says when it changed", () => {
+  const out = runSettings(`
+    local l = {}
+    local function put(c, loc, at, data) return tostring(WFM.PutInventory(l, { character = c, location = loc, at = at, data = data })) end
+    local r = { put("Hero", "bags", 1, "a|1") }
+    r[#r + 1] = put("Hero", "bags", 2, "a|1")
+    r[#r + 1] = l[1].at
+    r[#r + 1] = put("Hero", "bags", 3, "a|2")
+    r[#r + 1] = #l
+    r[#r + 1] = put("Hero", "bank", 3, "a|2")
+    r[#r + 1] = #l
+    r[#r + 1] = put("Other", "bags", 3, "a|2")
+    r[#r + 1] = #l
+    return table.concat(r, ",")`);
+  assert.equal(out, "true,false,2,true,1,true,2,true,3");
+});
+
+test("WindowLines adds the inventory line only when given", () => {
+  const f = (extra: string) =>
+    runSettings(`local l = WFM.WindowLines({ now = 10000, unsent = 0, ahFaction = "Horde", ${extra} }) return table.concat(l, string.char(10))`);
+  assert.equal(
+    f(`inventory = { bagsAt = 10000 - 120 }`),
+    "Horde AH\nCheapest prices: none yet\nFull scan: none yet \u00b7 next allowed now\nUnsent: 0\nInventory: bags 2 min ago \u00b7 bank not seen yet",
+  );
+  assert.equal(
+    f(`salesNew = 3, inventory = { bagsAt = 10000 - 120, bankAt = 10000 - 7200 }`),
+    "Horde AH\nCheapest prices: none yet\nFull scan: none yet \u00b7 next allowed now\nUnsent: 0\nSales record: 3 new since last send\nInventory: bags 2 min ago \u00b7 bank 2 h ago",
+  );
+  assert.equal(runSettings(`return #WFM.WindowLines({ now = 1, unsent = 0 })`), "4");
+});
+
+test("UpgradeDB adds the inventory table and keeps the rest", () => {
+  assert.equal(
+    runSettings(`local t = WFM.UpgradeDB({ version = 2, inventory = { { character = "A" } }, owned = { 1 } }) return #t.inventory .. "|" .. #t.owned`),
+    "1|1",
+  );
+  assert.equal(runSettings(`return #WFM.UpgradeDB({ version = 2 }).inventory`), "0");
+});
+
+test("NormalizeSettings defaults recordInventory to true and keeps an explicit false", () => {
+  assert.equal(runSettings(`return tostring(WFM.DefaultSettings().recordInventory) .. tostring(WFM.NormalizeSettings({}).recordInventory)`), "truetrue");
+  assert.equal(runSettings(`return tostring(WFM.NormalizeSettings({ recordInventory = false }).recordInventory)`), "false");
+  assert.equal(runSettings(`return tostring(WFM.NormalizeSettings({ recordInventory = "no" }).recordInventory)`), "true");
 });
 
 test("WindowLines adds the running scan's line", () => {
@@ -806,4 +879,44 @@ test("a Lua sales record round-trips", () => {
   assert.equal(r.mail[1].itemID, 3576);
   assert.equal(r.owned[0].items[0].buyout, 150);
   assert.equal(r.characters[0].surname, "Gee");
+});
+
+// ---- Inventory (save format 2, additive key)
+
+test("a v2 file with inventory parses it", () => {
+  const r = parseSavedVariables(`WOWFOREVERMCP_DB = {
+	["version"] = 2,
+	["inventory"] = {
+		{ ["character"] = "Zuggy", ["location"] = "bags", ["at"] = 1763205000, ["faction"] = "Horde", ["region"] = "us", ["ruleset"] = "Classic Anniversary", ["data"] = "2840|25;9000:12701.12742|1" },
+		{ ["character"] = "Zuggy", ["location"] = "bank", ["at"] = 1763205100, ["faction"] = "Horde", ["region"] = "us", ["ruleset"] = "Classic Anniversary", ["data"] = "" },
+		"junk",
+	},
+}
+`);
+  assert.equal(r.inventory.length, 2);
+  assert.deepEqual(r.inventory[0], {
+    character: "Zuggy", location: "bags", at: 1763205000, faction: "Horde", region: "us", ruleset: "Classic Anniversary", data: "2840|25;9000:12701.12742|1",
+  });
+  assert.equal(r.inventory[1].location, "bank");
+  assert.equal(r.inventory[1].data, "");
+});
+
+test("a file without inventory gives an empty list", () => {
+  assert.deepEqual(parseSavedVariables(SALES_FIXTURE).inventory, []);
+  assert.deepEqual(parseSavedVariables(`WOWFOREVERMCP_DB = { ["version"] = 2, ["scans"] = {}, ["cheapest"] = {} }`).inventory, []);
+});
+
+test("decodeInventoryData decodes rows and drops broken ones", () => {
+  assert.deepEqual(decodeInventoryData(""), []);
+  assert.deepEqual(decodeInventoryData("2840|25;9000:12701.12742|1;x|3;2841|0"), [
+    { itemKey: "2840", itemId: 2840, count: 25 },
+    { itemKey: "9000:12701.12742", itemId: 9000, count: 1 },
+  ]);
+});
+
+test("a Lua inventory snapshot round-trips", () => {
+  const data = runSettings(`return WFM.InventoryData({ { itemID = 9000, count = 1, link = ${CHEST} }, { itemID = 2840, count = 20 }, { itemID = 2840, count = 5 } }, 16)`);
+  const rows = decodeInventoryData(data);
+  assert.deepEqual(rows.map((x) => [x.itemKey, x.count]), [["2840", 25], [variantKey({ id: 9000, bonus_lists: [12742, 12701] }), 1]]);
+  assert.equal(rows[1].itemId, 9000);
 });

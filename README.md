@@ -143,12 +143,15 @@ Blizzard's data only shows what is listed now, so Claude learns how fast items s
 
 **Your own record.** With the addon installed, it writes down what you post, reads your auction house mail (sold, bought, expired, cancelled) without taking it, and notes your open listings when you open the Auctions tab. The `Record my auctions and AH mail` setting turns this on or off, and the WF window shows `Sales record: N new since last send`. It travels with **Send to Claude** like the scans, and the tray logs "Imported sales record · N posts · N mail". Without the tray, the next auction tool call imports it.
 
+**Your bags and bank.** The addon also records what each character carries; the `Record my bags and bank` setting turns this on or off. The WF window shows `Inventory: bags … · bank …`, and `/wf bags` prints the containers and slot counts it read, to diagnose an empty record. The bank is recorded only while it is open, so open it once per character. It travels with **Send to Claude** like the scans, and the tray logs "Imported bags and bank · N snapshots".
+
 `/wf spike` is a read-only diagnostic. It prints and saves what the game reports about AH mail, post hooks, owned auctions and character names, and `/wf spike reset` clears the saved lines. It changes nothing.
 
 **Your characters.** Set `WOW_CHARACTERS` in `.env` to `Name Surname, Name Surname`. Claude uses it for the record and to know which recipes your characters can craft.
 
 **Tools.**
 - `get_sales_record` shows what you sold and bought, AH cut, deposits lost, estimated cost and profit, per item, day or character, per house, plus the share of your listings that sold, median time to sell and your open listings.
+- `get_inventory` shows your characters' bags and bank from the addon: counts per character and location, how old each snapshot is, and what each stack is worth at the latest median on that character's faction house; items with no price there are counted apart, never as 0. Try asking: *What's in my bags and bank, and what's it worth?*
 - `get_market_report` compares up to 25 items over a window (default 30 days): prices now and at the start, daily medians, quantity listed and how fast each leaves the AH. Use `search_items` first to find groups like ores.
 - Item results also carry `sells`, how fast the item sells. It is yours when you have 3 or more listings of it in the last 30 days on that house, otherwise the market estimate.
 
