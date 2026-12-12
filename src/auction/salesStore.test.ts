@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { AuctionStore } from "./store.js";
+import type { InventoryItem } from "./gameFormat.js";
 import type { MailRow, OwnedRow, PostRow } from "./salesStore.js";
 
 const T0 = Date.UTC(2026, 0, 10, 12);
@@ -52,7 +53,11 @@ function owned(id: number): OwnedRow {
   return { auctionId: id, itemId: 1, itemKey: "1", quantity: 1, buyout: 100, bid: null, timeLeftS: 3600, status: 0 };
 }
 
-const five = (shift = 0) => Array.from({ length: 5 }, (_, i) => mail({ sentMs: T0 + shift + i * 1000 }));
+function inv(itemKey: string, count: number): InventoryItem {
+  return { itemKey, itemId: Number.parseInt(itemKey, 10), count };
+}
+
+const five =(shift = 0) => Array.from({ length: 5 }, (_, i) => mail({ sentMs: T0 + shift + i * 1000 }));
 
 test("the same file read again adds nothing", () => {
   withStore((s) => {
@@ -140,6 +145,11 @@ test("writes bump the store's change stamp; a no-op does not", () => {
     assert.notEqual(c, b);
     s.sales.saveMailRead("acc", [mail()]);
     assert.equal(s.changeStamp(), c);
+    assert.equal(s.sales.replaceInventory("acc", "Hero", "bags", 110, T0, [inv("1", 1)]), true);
+    const d = s.changeStamp();
+    assert.notEqual(d, c);
+    assert.equal(s.sales.replaceInventory("acc", "Hero", "bags", 110, T0, [inv("1", 1)]), false);
+    assert.equal(s.changeStamp(), d);
   });
 });
 
@@ -230,5 +240,67 @@ test("sales tables survive a schema rebuild", () => {
     }
     assert.equal(t.sales.replaceOwned("acc", "Hero", 110, T0 - MIN, [owned(1)]), false);
     assert.equal(t.sales.owned()[0].atMs, T0);
+  });
+  // inventory tables survive a schema rebuild
+  withStore((s, dbPath, open) => {
+    s.sales.replaceInventory("acc", "Hero", "bags", 110, T0, [inv("2840", 5)]);
+    s.close();
+    const db = new DatabaseSync(dbPath);
+    db.prepare("UPDATE meta SET v = '1' WHERE k = 'schema_version'").run();
+    db.close();
+    const err = console.error;
+    console.error = () => {};
+    let t: AuctionStore;
+    try {
+      t = open();
+    } finally {
+      console.error = err;
+    }
+    assert.equal(t.sales.replaceInventory("acc", "Hero", "bags", 110, T0 - MIN, [inv("1", 1)]), false);
+    const [v] = t.sales.inventory();
+    assert.equal(v.atMs, T0);
+    assert.deepEqual(v.items, [inv("2840", 5)]);
+  });
+});
+
+test("replaceInventory keeps the newer snapshot", () => {
+  withStore((s) => {
+    const first = [inv("2840", 5), inv("2841", 1)];
+    const later = [inv("2842", 7)];
+    assert.equal(s.sales.replaceInventory("acc", "Hero", "bags", 110, T0, first), true);
+    assert.equal(s.sales.replaceInventory("acc", "Hero", "bags", 111, T0 + 60 * MIN, later), true);
+    assert.deepEqual(s.sales.inventory(), [
+      { account: "acc", character: "Hero", location: "bags", house: 111, atMs: T0 + 60 * MIN, items: later },
+    ]);
+    assert.equal(s.sales.replaceInventory("acc", "Hero", "bags", 110, T0, first), false);
+    assert.deepEqual(s.sales.inventory()[0].items, later);
+  });
+});
+
+test("an empty snapshot keeps its view and time", () => {
+  withStore((s) => {
+    assert.equal(s.sales.replaceInventory("acc", "Hero", "bags", 110, T0, [inv("1", 1)]), true);
+    assert.equal(s.sales.replaceInventory("acc", "Hero", "bags", 110, T0 + MIN, []), true);
+    assert.deepEqual(s.sales.inventory(), [
+      { account: "acc", character: "Hero", location: "bags", house: 110, atMs: T0 + MIN, items: [] },
+    ]);
+  });
+});
+
+test("accounts, characters and locations stay apart", () => {
+  withStore((s) => {
+    s.sales.replaceInventory("acc2", "Hero", "bags", 110, T0, [inv("4", 4)]);
+    s.sales.replaceInventory("acc1", "Hero", "bank", 110, T0, [inv("2", 2)]);
+    s.sales.replaceInventory("acc1", "Hero", "bags", 110, T0, [inv("1", 1)]);
+    s.sales.replaceInventory("acc1", "Alt", "bags", 110, T0, [inv("3", 3)]);
+    assert.deepEqual(
+      s.sales.inventory().map((v) => [v.account, v.character, v.location, v.items.map((i) => i.itemKey)]),
+      [
+        ["acc1", "Alt", "bags", ["3"]],
+        ["acc1", "Hero", "bags", ["1"]],
+        ["acc1", "Hero", "bank", ["2"]],
+        ["acc2", "Hero", "bags", ["4"]],
+      ],
+    );
   });
 });

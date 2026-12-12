@@ -1,4 +1,7 @@
 import type { DatabaseSync, StatementSync } from "node:sqlite";
+import type { InventoryItem } from "./gameFormat.js";
+
+export type InventoryLocation = "bags" | "bank";
 
 /**
  * The user's own sales record, beside the market tables. Run on every open like GAME_DDL, but these tables are NOT in
@@ -28,6 +31,15 @@ export const SALES_DDL = `
   CREATE TABLE IF NOT EXISTS ah_owned_views (
     account TEXT NOT NULL, character TEXT NOT NULL, house INTEGER NOT NULL, at_s INTEGER NOT NULL,
     PRIMARY KEY (account, character, house)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS ah_inventory_views (
+    account TEXT NOT NULL, character TEXT NOT NULL, location TEXT NOT NULL, house INTEGER NOT NULL, at_s INTEGER NOT NULL,
+    PRIMARY KEY (account, character, location)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS ah_inventory (
+    account TEXT NOT NULL, character TEXT NOT NULL, location TEXT NOT NULL, item_key TEXT NOT NULL, item_id INTEGER NOT NULL,
+    count INTEGER NOT NULL,
+    PRIMARY KEY (account, character, location, item_key)
   ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS ah_characters (
     account TEXT NOT NULL, name TEXT NOT NULL, surname TEXT NOT NULL, at_s INTEGER NOT NULL,
@@ -246,6 +258,63 @@ export class SalesTables {
     });
     if (done) this.onWrite();
     return done;
+  }
+
+  /** Replaces one character's snapshot of one location; false when the stored snapshot is as new or newer. */
+  replaceInventory(
+    account: string,
+    character: string,
+    location: InventoryLocation,
+    house: number,
+    atMs: number,
+    items: InventoryItem[],
+  ): boolean {
+    const atS = secs(atMs);
+    const done = this.tx(() => {
+      const cur = this.stmt(
+        "SELECT at_s FROM ah_inventory_views WHERE account = ? AND character = ? AND location = ?",
+      ).get(account, character, location) as Row | undefined;
+      if (cur !== undefined && Number(cur.at_s) >= atS) return false;
+      this.stmt(
+        `INSERT INTO ah_inventory_views (account, character, location, house, at_s) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (account, character, location) DO UPDATE SET house = excluded.house, at_s = excluded.at_s`,
+      ).run(account, character, location, house, atS);
+      this.stmt("DELETE FROM ah_inventory WHERE account = ? AND character = ? AND location = ?").run(account, character, location);
+      const ins = this.stmt(
+        `INSERT OR REPLACE INTO ah_inventory (account, character, location, item_key, item_id, count) VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      for (const i of items) ins.run(account, character, location, i.itemKey, i.itemId, i.count);
+      return true;
+    });
+    if (done) this.onWrite();
+    return done;
+  }
+
+  inventory(): {
+    account: string;
+    character: string;
+    location: InventoryLocation;
+    house: number;
+    atMs: number;
+    items: InventoryItem[];
+  }[] {
+    const views = this.stmt("SELECT * FROM ah_inventory_views ORDER BY account, character, location").all() as Row[];
+    const out = views.map((v) => ({
+      account: String(v.account),
+      character: String(v.character),
+      location: String(v.location) as InventoryLocation,
+      house: Number(v.house),
+      atMs: Number(v.at_s) * 1000,
+      items: [] as InventoryItem[],
+    }));
+    const byKey = new Map(out.map((o) => [JSON.stringify([o.account, o.character, o.location]), o]));
+    const rows = this.stmt("SELECT * FROM ah_inventory ORDER BY account, character, location, item_key").all() as Row[];
+    for (const r of rows) {
+      const g = byKey.get(JSON.stringify([String(r.account), String(r.character), String(r.location)]));
+      if (!g) continue;
+      g.items.push({ itemKey: String(r.item_key), itemId: Number(r.item_id), count: Number(r.count) });
+    }
+    return out;
   }
 
   noteCharacter(account: string, name: string, surname: string, atMs: number): void {
