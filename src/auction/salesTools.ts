@@ -270,7 +270,7 @@ function itemRows(costed: CostedSale[]): Record<string, unknown>[] {
 type Named = { itemId: number | null; itemName: string };
 
 /** An id (or digits) matches the item id; a name matches the name ignoring case, or the id `items.find` gives for it. */
-async function itemMatcher(deps: AuctionDeps, item: number | string | undefined): Promise<(x: Named) => boolean> {
+export async function itemMatcher(deps: AuctionDeps, item: number | string | undefined): Promise<(x: Named) => boolean> {
   if (item === undefined) return () => true;
   if (typeof item === "number" || /^\d+$/.test(item.trim())) {
     const id = Number(typeof item === "number" ? item : item.trim());

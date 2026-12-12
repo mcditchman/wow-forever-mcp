@@ -149,6 +149,7 @@ Blizzard's data only shows what is listed now, so Claude learns how fast items s
 
 **Tools.**
 - `get_sales_record` shows what you sold and bought, AH cut, deposits lost, estimated cost and profit, per item, day or character, per house, plus the share of your listings that sold, median time to sell and your open listings.
+- `get_inventory` shows your characters' bags and bank from the addon: counts per character and location, how old each snapshot is, and what each stack is worth at the latest median on that character's faction house; items with no price there are counted apart, never as 0. Try asking: *What's in my bags and bank, and what's it worth?*
 - `get_market_report` compares up to 25 items over a window (default 30 days): prices now and at the start, daily medians, quantity listed and how fast each leaves the AH. Use `search_items` first to find groups like ores.
 - Item results also carry `sells`, how fast the item sells. It is yours when you have 3 or more listings of it in the last 30 days on that house, otherwise the market estimate.
 
