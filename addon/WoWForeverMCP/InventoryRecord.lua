@@ -179,7 +179,13 @@ local handlers = {
   PLAYER_LOGOUT = function()
     Save("bags")
   end,
-  BAG_UPDATE_DELAYED = Throttled,
+  BAG_UPDATE_DELAYED = function()
+    if bankOpen then
+      ReadAll() -- no throttle: the bank may close within 2 s
+    else
+      Throttled()
+    end
+  end,
   BANKFRAME_OPENED = function()
     bankOpen = true
     ReadAll()
@@ -189,7 +195,7 @@ local handlers = {
   end,
   PLAYERBANKSLOTS_CHANGED = function()
     if bankOpen then
-      Throttled()
+      ReadAll()
     end
   end,
 }
